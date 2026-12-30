@@ -268,6 +268,7 @@ export interface DeepLinkSwitchPrompt {
 }
 
 export interface DeepLinkOpenPayload {
+  event_id: string;
   open_cloud_pull: boolean;
   project_id?: number | null;
   episode_id?: number | null;

@@ -1,6 +1,6 @@
 """将同级慧梦仓库的纯配乐单源规则同步为桌面端离线快照，不连接数据库。
 
-在 huimeng-desktop 执行：
+在 huimeng-editor 执行：
 ../huimeng-main/web-backend/.venv/bin/python scripts/sync-score-rules.py [--check]
 """
 import argparse

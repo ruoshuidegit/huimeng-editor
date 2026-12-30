@@ -1,6 +1,6 @@
 """生成桌面端与在线版共享的编辑器契约常量快照（分栏比例、配乐/剧情色板、画幅与快捷键）。
 
-在 huimeng-desktop 执行：
+在 huimeng-editor 执行：
 python3 scripts/sync-editor-contract.py [--check]
 """
 import argparse

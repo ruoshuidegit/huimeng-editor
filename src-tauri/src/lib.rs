@@ -316,8 +316,15 @@ pub fn run() {
     let locale = DesktopLocale::detect();
     let builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
         let _ = show_local_editor(app);
+        let urls = deep_link::extract_deep_link_urls_from_args(&argv);
+        if !urls.is_empty() {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                deep_link::process_deep_link_urls(handle, urls).await;
+            });
+        }
     }));
     builder
         .plugin(tauri_plugin_deep_link::init())
@@ -334,6 +341,7 @@ pub fn run() {
             get_proxy_settings,
             save_proxy_settings,
             deep_link::editor_consume_pending_deep_link,
+            deep_link::editor_ack_deep_link,
             deep_link::editor_confirm_deep_link_switch,
             deep_link::editor_cancel_deep_link_switch,
             editor_bridge::editor_get_bootstrap,
@@ -576,13 +584,22 @@ pub fn run() {
                 eprintln!("[editor] 启动本地剪辑窗口失败：{err}");
             }
 
-            if let Ok(Some(urls)) = app.deep_link().get_current() {
-                if !urls.is_empty() {
-                    let handle = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        deep_link::process_deep_link_urls(handle, urls).await;
-                    });
+            let mut initial_urls = app
+                .deep_link()
+                .get_current()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            for extra in deep_link::extract_deep_link_urls_from_args(std::env::args()) {
+                if !initial_urls.iter().any(|u| u.as_str() == extra.as_str()) {
+                    initial_urls.push(extra);
                 }
+            }
+            if !initial_urls.is_empty() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    deep_link::process_deep_link_urls(handle, initial_urls).await;
+                });
             }
 
             let update_handle = app.handle().clone();

@@ -247,9 +247,16 @@ export default function CloudPullModal({
   const selectedProjectId = selectedProject?.id ?? null;
 
   useEffect(() => {
-    if (open && loggedIn) {
-      void loadProjects(1, false, keyword);
+    if (!open || !loggedIn) return;
+    const hasUnhandledDeepLink =
+      Boolean(deepLinkTarget) && deepLinkTarget!.seq !== lastDeepLinkSeqRef.current;
+    if (
+      hasUnhandledDeepLink &&
+      (deepLinkTarget!.switchPrompt || deepLinkTarget!.projectId || deepLinkTarget!.episodeId)
+    ) {
+      return;
     }
+    void loadProjects(1, false, keyword);
     // Load when modal opens or login succeeds; keyword searches are triggered explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, loggedIn]);
@@ -317,7 +324,10 @@ export default function CloudPullModal({
     if (prompt) {
       await invoke("editor_cancel_deep_link_switch", { switchId: prompt.switch_id }).catch(() => {});
     }
-  }, [activeSwitchPrompt]);
+    if (loggedIn && projects.length === 0) {
+      void loadProjects(1, false, keyword);
+    }
+  }, [activeSwitchPrompt, keyword, loadProjects, loggedIn, projects.length]);
 
   const loadEntitlementAndDevices = useCallback(async () => {
     setDevicesLoading(true);

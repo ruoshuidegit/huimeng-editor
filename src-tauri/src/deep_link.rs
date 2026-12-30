@@ -21,6 +21,7 @@ const PROD_BASE_URL: &str = "https://tapxflow.com";
 #[cfg(not(all(not(debug_assertions), feature = "commercial-gui")))]
 const LOCAL_BASE_URL: &str = "http://localhost:5011";
 const SWITCH_TICKET_TTL: Duration = Duration::from_secs(60);
+const URL_DEDUP_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeepLinkSwitchPrompt {
@@ -31,11 +32,31 @@ pub struct DeepLinkSwitchPrompt {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeepLinkOpenPayload {
+    pub event_id: String,
     pub open_cloud_pull: bool,
     pub project_id: Option<i64>,
     pub episode_id: Option<i64>,
     pub switch_prompt: Option<DeepLinkSwitchPrompt>,
     pub auth_error: Option<String>,
+}
+
+impl DeepLinkOpenPayload {
+    pub fn new(
+        open_cloud_pull: bool,
+        project_id: Option<i64>,
+        episode_id: Option<i64>,
+        switch_prompt: Option<DeepLinkSwitchPrompt>,
+        auth_error: Option<String>,
+    ) -> Self {
+        Self {
+            event_id: Uuid::new_v4().to_string(),
+            open_cloud_pull,
+            project_id,
+            episode_id,
+            switch_prompt,
+            auth_error,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,6 +80,45 @@ struct PendingAccountSwitch {
 pub struct DeepLinkState {
     pending_open: Mutex<Option<DeepLinkOpenPayload>>,
     pending_switch: Mutex<Option<PendingAccountSwitch>>,
+    recent_urls: Mutex<Vec<(String, Instant)>>,
+}
+
+impl DeepLinkState {
+    pub fn claim_raw_url(&self, raw_url: &str, now: Instant) -> bool {
+        let normalized = raw_url.trim();
+        if normalized.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.recent_urls.lock() else {
+            return true;
+        };
+        guard.retain(|(_, ts)| now.saturating_duration_since(*ts) < URL_DEDUP_TTL);
+        if guard.iter().any(|(seen, _)| seen == normalized) {
+            return false;
+        }
+        guard.push((normalized.to_string(), now));
+        true
+    }
+}
+
+pub fn extract_deep_link_urls_from_args<I, S>(args: I) -> Vec<Url>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in args.into_iter().skip(1) {
+        let candidate = raw.as_ref().trim().trim_matches('"').trim();
+        if !candidate.starts_with("huimeng-editor://") {
+            continue;
+        }
+        if let Ok(url) = Url::parse(candidate) {
+            if url.scheme() == DEEP_LINK_SCHEME && !out.iter().any(|u: &Url| u.as_str() == url.as_str()) {
+                out.push(url);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,9 +301,17 @@ pub async fn process_deep_link_urls(app: AppHandle, urls: Vec<Url>) {
     } else {
         Some(current.base_url.as_str())
     };
-    let Some(req) = urls.iter().find_map(|u| parse_deep_link(u, current_base)) else {
+    let Some((matched_url, req)) = urls
+        .iter()
+        .find_map(|u| parse_deep_link(u, current_base).map(|r| (u, r)))
+    else {
         return;
     };
+    if let Some(state) = app.try_state::<DeepLinkState>() {
+        if !state.claim_raw_url(matched_url.as_str(), Instant::now()) {
+            return;
+        }
+    }
 
     let _ = crate::show_local_editor(&app);
     let proxy = crate::resolve_proxy_settings(&app).proxy_url().ok().flatten();
@@ -254,39 +322,27 @@ pub async fn process_deep_link_urls(app: AppHandle, urls: Vec<Url>) {
         DeepLinkAction::InvalidTicket => {
             dispatch_open_payload(
                 &app,
-                DeepLinkOpenPayload {
-                    open_cloud_pull: true,
-                    project_id: req.project_id,
-                    episode_id: req.episode_id,
-                    switch_prompt: None,
-                    auth_error: Some("唤起链接中的授权票据格式无效，请从网页端重试或直接登录。".to_string()),
-                },
+                DeepLinkOpenPayload::new(
+                    true,
+                    req.project_id,
+                    req.episode_id,
+                    None,
+                    Some("唤起链接中的授权票据格式无效，请从网页端重试或直接登录。".to_string()),
+                ),
             );
         }
         DeepLinkAction::OpenOnly => {
             if has_target {
                 dispatch_open_payload(
                     &app,
-                    DeepLinkOpenPayload {
-                        open_cloud_pull: true,
-                        project_id: req.project_id,
-                        episode_id: req.episode_id,
-                        switch_prompt: None,
-                        auth_error: None,
-                    },
+                    DeepLinkOpenPayload::new(true, req.project_id, req.episode_id, None, None),
                 );
             }
         }
         DeepLinkAction::ReuseAndOpen => {
             dispatch_open_payload(
                 &app,
-                DeepLinkOpenPayload {
-                    open_cloud_pull: has_target,
-                    project_id: req.project_id,
-                    episode_id: req.episode_id,
-                    switch_prompt: None,
-                    auth_error: None,
-                },
+                DeepLinkOpenPayload::new(has_target, req.project_id, req.episode_id, None, None),
             );
         }
         DeepLinkAction::ExchangeAndOpen { ticket } => {
@@ -301,25 +357,19 @@ pub async fn process_deep_link_urls(app: AppHandle, urls: Vec<Url>) {
                     crate::notify_editor_auth_changed(&app, &status);
                     dispatch_open_payload(
                         &app,
-                        DeepLinkOpenPayload {
-                            open_cloud_pull: true,
-                            project_id: req.project_id,
-                            episode_id: req.episode_id,
-                            switch_prompt: None,
-                            auth_error: None,
-                        },
+                        DeepLinkOpenPayload::new(true, req.project_id, req.episode_id, None, None),
                     );
                 }
                 Err(err) => {
                     dispatch_open_payload(
                         &app,
-                        DeepLinkOpenPayload {
-                            open_cloud_pull: true,
-                            project_id: req.project_id,
-                            episode_id: req.episode_id,
-                            switch_prompt: None,
-                            auth_error: Some(err.message),
-                        },
+                        DeepLinkOpenPayload::new(
+                            true,
+                            req.project_id,
+                            req.episode_id,
+                            None,
+                            Some(err.message),
+                        ),
                     );
                 }
             }
@@ -345,13 +395,13 @@ pub async fn process_deep_link_urls(app: AppHandle, urls: Vec<Url>) {
             );
             dispatch_open_payload(
                 &app,
-                DeepLinkOpenPayload {
-                    open_cloud_pull: true,
-                    project_id: req.project_id,
-                    episode_id: req.episode_id,
-                    switch_prompt: Some(prompt),
-                    auth_error: None,
-                },
+                DeepLinkOpenPayload::new(
+                    true,
+                    req.project_id,
+                    req.episode_id,
+                    Some(prompt),
+                    None,
+                ),
             );
         }
     }
@@ -365,6 +415,27 @@ pub fn editor_consume_pending_deep_link(
     require_editor_window(&window)?;
     let mut slot = state.pending_open.lock().map_err(|_| "读取唤起状态失败".to_string())?;
     Ok(slot.take())
+}
+
+#[tauri::command]
+pub fn editor_ack_deep_link(
+    window: WebviewWindow,
+    state: State<'_, DeepLinkState>,
+    event_id: String,
+) -> Result<(), String> {
+    require_editor_window(&window)?;
+    let clean = event_id.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let mut slot = state
+        .pending_open
+        .lock()
+        .map_err(|_| "更新唤起状态失败".to_string())?;
+    if slot.as_ref().is_some_and(|p| p.event_id == clean) {
+        *slot = None;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -552,5 +623,31 @@ mod tests {
             expires_at: Instant::now() - Duration::from_secs(1),
         });
         assert!(take_pending_switch(&state, "sw-expired").is_none());
+    }
+
+    #[test]
+    fn extracts_deep_link_urls_from_multi_arg_invocations() {
+        let urls = extract_deep_link_urls_from_args([
+            "huimeng-editor://ignored-as-argv0",
+            "--editor-styles",
+            "\"huimeng-editor://open?project_id=5&episode_id=9\"",
+            "https://tapxflow.com/download",
+            "huimeng-editor://open?project_id=5&episode_id=9",
+            "--flag",
+            "huimeng-editor://open?project_id=6",
+        ]);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].as_str(), "huimeng-editor://open?project_id=5&episode_id=9");
+        assert_eq!(urls[1].as_str(), "huimeng-editor://open?project_id=6");
+    }
+
+    #[test]
+    fn deduplicates_recent_raw_urls_within_ttl_window() {
+        let state = DeepLinkState::default();
+        let t0 = Instant::now();
+        let url = "huimeng-editor://open?ticket=hm_sso_abcdefghijklmnopqrstuvwxyz123456";
+        assert!(state.claim_raw_url(url, t0));
+        assert!(!state.claim_raw_url(url, t0 + Duration::from_secs(1)));
+        assert!(state.claim_raw_url(url, t0 + Duration::from_secs(4)));
     }
 }

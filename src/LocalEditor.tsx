@@ -1155,6 +1155,7 @@ export default function LocalEditor() {
   const [deepLinkTarget, setDeepLinkTarget] = useState<DeepLinkTargetState | null>(null);
   const [deepLinkOpenSeq, setDeepLinkOpenSeq] = useState<number>(0);
   const deepLinkSeqRef = useRef<number>(0);
+  const handledDeepLinkIdsRef = useRef<Set<string>>(new Set());
   const [livePointer, setLivePointer] = useState<LivePointer | null>(null);
   const [selectedLiveVersionId, setSelectedLiveVersionId] = useState<string | null>(null);
   const [liveVersionPreview, setLiveVersionPreview] = useState<{ entry: LiveVersionEntry; path: string } | null>(null);
@@ -1339,8 +1340,26 @@ export default function LocalEditor() {
         void invoke("editor_entitlement_refresh").catch(() => {});
       }
     });
-    const applyDeepLink = (payload: DeepLinkOpenPayload | null | undefined) => {
+    const applyDeepLink = (
+      payload: DeepLinkOpenPayload | null | undefined,
+      fromLiveEvent = false,
+    ) => {
       if (!active || !payload) return;
+      if (payload.event_id) {
+        if (fromLiveEvent) {
+          void invoke("editor_ack_deep_link", { eventId: payload.event_id }).catch(() => {});
+        }
+        if (handledDeepLinkIdsRef.current.has(payload.event_id)) {
+          return;
+        }
+        handledDeepLinkIdsRef.current.add(payload.event_id);
+        if (handledDeepLinkIdsRef.current.size > 64) {
+          const oldest = handledDeepLinkIdsRef.current.values().next().value;
+          if (oldest !== undefined) {
+            handledDeepLinkIdsRef.current.delete(oldest);
+          }
+        }
+      }
       const nextSeq = ++deepLinkSeqRef.current;
       setDeepLinkTarget({
         seq: nextSeq,
@@ -1356,13 +1375,14 @@ export default function LocalEditor() {
         }
       }
     };
-    void invoke<DeepLinkOpenPayload | null>("editor_consume_pending_deep_link")
-      .then((payload) => applyDeepLink(payload))
-      .catch(() => {});
     const unlistenDeepLinkPromise = listen<DeepLinkOpenPayload>(
       "editor-deep-link-open",
-      (event) => applyDeepLink(event.payload),
+      (event) => applyDeepLink(event.payload, true),
     );
+    void unlistenDeepLinkPromise
+      .then(() => invoke<DeepLinkOpenPayload | null>("editor_consume_pending_deep_link"))
+      .then((payload) => applyDeepLink(payload, false))
+      .catch(() => {});
     const unlistenLivePromise = listen<LivePointer>(
       "local-editor-live-state",
       (event) => {

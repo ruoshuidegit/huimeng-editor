@@ -28,20 +28,20 @@ pub fn built_in_skill_markdown(bin_path: &str) -> String {
     format!(
         r#"---
 name: hm-edit
-description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对本地视频执行零模型程序化去废片、9 宫格安全区抽帧看图、避脸花字包装、-16 LUFS 响度归一导出及一键直写剪映草稿。当用户使用 Codex、WorkBuddy 或 Claude Code 剪辑本地视频或与慧梦桌面端实时协同时使用。
+description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对本地视频执行零模型程序化去废片、9 宫格安全区抽帧看图、避脸花字包装、-16 LUFS 响度归一导出及一键直写剪映草稿。当用户使用 Codex、WorkBuddy 或 Claude Code 剪辑本地视频或与慧梦剪辑实时协同时使用。
 ---
 
 # 慧梦本地自动剪辑引擎（`hm-edit`）
 
-> 零本地模型、原片不上传、CLI/MCP 与 `huimeng-desktop` 本地剪辑工作台实时联动。
+> 零本地模型、原片不上传、CLI/MCP 与 `huimeng-editor`（慧梦剪辑）本地工作台实时联动。
 
 可执行命令：`{bin_path}`（或直接 `hm-edit`）
 
 ## 标准执行流程（严格遵守顺序）
 
-1. **环境检查**：调用 `hm_doctor`（CLI：`hm-edit doctor`），确认 `ffmpeg`/`ffprobe`、本机硬件编码器、剪映草稿目录及桌面端联机状态（`gui_session_alive`）。
+1. **环境检查**：调用 `hm_doctor`（CLI：`hm-edit doctor`），确认 `ffmpeg`/`ffprobe`、本机硬件编码器、剪映草稿目录及慧梦剪辑联机状态（`gui_session_alive`）。
 2. **绑定或初始化工程**：
-   - 桌面端已打开视频时，直接 `hm_project_inspect` 读取当前 `revision` 与 `tracks`；
+   - 慧梦剪辑已打开视频时，直接 `hm_project_inspect` 读取当前 `revision` 与 `tracks`；
    - 否则用 `hm_project_init --video <绝对路径>` 创建 `.hmproj.json`。
 3. **程序去废初筛（0 费用本地）**：
    - 执行 `hm_media_analyze`（建议 `auto_draft: true`），识别切镜头、黑屏、冻结帧、超短夹帧（`<200ms`）、片头/片尾死寂及原始响度；

@@ -27,7 +27,7 @@ bash scripts/security/obfuscate-security-core.sh
 
 ```bash
 python3 scripts/security/audit-release-binary.py \
-  --binary src-tauri/target/release/huimeng-desktop \
+  --binary src-tauri/target/release/huimeng-editor \
   --bundle-dir src-tauri/target/release/bundle/macos
 ```
 

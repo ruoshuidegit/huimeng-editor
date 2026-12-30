@@ -1,6 +1,6 @@
 """将同级慧梦仓库的内置时间轴样式同步为桌面端离线快照，不连接数据库。
 
-在 huimeng-desktop 执行：
+在 huimeng-editor 执行：
 ../huimeng-main/web-backend/.venv/bin/python scripts/sync-editor-styles.py [--check]
 """
 import argparse

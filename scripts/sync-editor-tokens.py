@@ -1,6 +1,6 @@
 """将同级慧梦仓库的 design-tokens.json 暗色体系同步为桌面端冷黑灰 + 蓝色 CSS 变量。
 
-在 huimeng-desktop 执行：
+在 huimeng-editor 执行：
 python3 scripts/sync-editor-tokens.py [--check]
 """
 import argparse
