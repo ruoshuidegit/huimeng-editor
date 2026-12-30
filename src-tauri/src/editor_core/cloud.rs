@@ -1217,9 +1217,13 @@ async fn login_with_password_at(
         "device_name": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "Desktop".into()),
     }))
     .map_err(|_| EditorError::invalid_input("构造登录请求失败"))?;
+    let ver_hdr = hm_security_core::hm_obf!("X-HM-Client-Ver");
+    let app_hdr = hm_security_core::hm_obf!("X-HM-Client-App");
     let desk_resp = client
         .post(&desk_endpoint)
         .header(CONTENT_TYPE, "application/json")
+        .header(ver_hdr.as_str(), env!("CARGO_PKG_VERSION"))
+        .header(app_hdr.as_str(), "huimeng-editor")
         .body(desk_body)
         .send()
         .await
@@ -1271,6 +1275,8 @@ async fn login_with_password_at(
     let resp = client
         .post(&endpoint)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("X-HM-Client-Ver", env!("CARGO_PKG_VERSION"))
+        .header("X-HM-Client-App", "huimeng-editor")
         .body(form_body)
         .send()
         .await
@@ -1379,9 +1385,13 @@ async fn login_with_email_code_at(
         "device_name": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "Desktop".into()),
     }))
     .map_err(|_| EditorError::invalid_input("构造登录请求失败"))?;
+    let ver_hdr = hm_security_core::hm_obf!("X-HM-Client-Ver");
+    let app_hdr = hm_security_core::hm_obf!("X-HM-Client-App");
     let desk_resp = client
         .post(&desk_endpoint)
         .header(CONTENT_TYPE, "application/json")
+        .header(ver_hdr.as_str(), env!("CARGO_PKG_VERSION"))
+        .header(app_hdr.as_str(), "huimeng-editor")
         .body(desk_body)
         .send()
         .await
@@ -6044,6 +6054,14 @@ mod tests {
             let reqs = recorded.lock().unwrap();
             assert_eq!(reqs.len(), 1);
             assert_eq!(reqs[0].target, "/api/v1/desktop/auth/login");
+            assert_eq!(
+                reqs[0].headers.get("x-hm-client-app").map(String::as_str),
+                Some("huimeng-editor")
+            );
+            assert_eq!(
+                reqs[0].headers.get("x-hm-client-ver").map(String::as_str),
+                Some(env!("CARGO_PKG_VERSION"))
+            );
             return;
         }
         let status = login_with_password_at(&sess_path, &base_url, "ruoshui", "secret", None)
@@ -6075,6 +6093,14 @@ mod tests {
             .find(|r| r.target == "/api/v1/desktop/auth/login")
             .expect("desktop login attempted first");
         assert!(desk_req.body.contains("device_id_hash"));
+        assert_eq!(
+            desk_req.headers.get("x-hm-client-app").map(String::as_str),
+            Some("huimeng-editor")
+        );
+        assert_eq!(
+            desk_req.headers.get("x-hm-client-ver").map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         let login_req = reqs
             .iter()
             .find(|r| r.target == "/api/v1/auth/login")
@@ -6084,6 +6110,10 @@ mod tests {
             .find(|r| r.target == "/api/v1/auth/refresh")
             .expect("refresh request");
         assert_eq!(login_req.method, "POST");
+        assert_eq!(
+            login_req.headers.get("x-hm-client-app").map(String::as_str),
+            Some("huimeng-editor")
+        );
         assert_eq!(login_req.headers.get("user-agent").unwrap(), CLOUD_USER_AGENT);
         assert_eq!(refresh_req.headers.get("user-agent").unwrap(), CLOUD_USER_AGENT);
         assert!(login_req.body.contains("username=ruoshui"));

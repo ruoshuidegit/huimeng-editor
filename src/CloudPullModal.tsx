@@ -106,6 +106,8 @@ export default function CloudPullModal({
   const [switchBusy, setSwitchBusy] = useState<boolean>(false);
   const pendingDeepLinkRef = useRef<{ projectId: number | null; episodeId: number | null } | null>(null);
   const lastDeepLinkSeqRef = useRef<number>(0);
+  const [episodeReloadSeq, setEpisodeReloadSeq] = useState<number>(0);
+  const deepLinkProjectsInFlightRef = useRef<boolean>(false);
 
   // Entitlement & device management states
   const [modalTab, setModalTab] = useState<"projects" | "security">("projects");
@@ -174,6 +176,7 @@ export default function CloudPullModal({
         setProjPage(loadedPage);
         setProjTotal(res.total);
         setProjects((prev) => (append ? [...prev, ...items] : items));
+        deepLinkProjectsInFlightRef.current = false;
         if (!append && items.length > 0) {
           const matchedTarget =
             targetProjectId !== null ? items.find((i) => i.id === targetProjectId) : undefined;
@@ -184,6 +187,8 @@ export default function CloudPullModal({
           });
           if (targetProjectId !== null && !matchedTarget) {
             pendingDeepLinkRef.current = null;
+          } else if (pendingDeepLinkRef.current) {
+            setEpisodeReloadSeq((n) => n + 1);
           }
         } else if (!append && items.length === 0) {
           setSelectedProject(null);
@@ -199,6 +204,7 @@ export default function CloudPullModal({
         }
       } finally {
         if (mountedRef.current && seq === projReqSeqRef.current) {
+          deepLinkProjectsInFlightRef.current = false;
           setProjLoading(false);
         }
       }
@@ -280,6 +286,7 @@ export default function CloudPullModal({
         episodeId: deepLinkTarget.episodeId ?? null,
       };
       if (loggedIn && !deepLinkTarget.switchPrompt) {
+        deepLinkProjectsInFlightRef.current = true;
         void loadProjects(1, false, "");
         setKeyword("");
       }
@@ -308,6 +315,9 @@ export default function CloudPullModal({
       setSelectedEpIds(new Set());
       onAuthChange(res.auth_status);
       setNoticeMsg("已切换账号并同步云端登录态");
+      if (pendingDeepLinkRef.current) {
+        deepLinkProjectsInFlightRef.current = true;
+      }
       void loadProjects(1, false, "");
     } catch (err) {
       if (!mountedRef.current) return;
@@ -321,6 +331,7 @@ export default function CloudPullModal({
     const prompt = activeSwitchPrompt;
     setActiveSwitchPrompt(null);
     pendingDeepLinkRef.current = null;
+    deepLinkProjectsInFlightRef.current = false;
     if (prompt) {
       await invoke("editor_cancel_deep_link_switch", { switchId: prompt.switch_id }).catch(() => {});
     }
@@ -412,10 +423,19 @@ export default function CloudPullModal({
   }, [open, loggedIn, modalTab, loadEntitlementAndDevices]);
 
   useEffect(() => {
-    if (open && loggedIn && selectedProjectId !== null) {
-      void loadEpisodes(selectedProjectId);
+    if (!open || !loggedIn || selectedProjectId === null) return;
+    if (deepLinkProjectsInFlightRef.current || activeSwitchPrompt) return;
+    const hasUnhandledDeepLink =
+      Boolean(deepLinkTarget) && deepLinkTarget!.seq !== lastDeepLinkSeqRef.current;
+    if (
+      hasUnhandledDeepLink &&
+      (deepLinkTarget!.switchPrompt || deepLinkTarget!.projectId || deepLinkTarget!.episodeId)
+    ) {
+      return;
     }
-  }, [open, loggedIn, selectedProjectId, loadEpisodes]);
+    void loadEpisodes(selectedProjectId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, loggedIn, selectedProjectId, episodeReloadSeq, activeSwitchPrompt, loadEpisodes]);
 
   const summary = useMemo(
     () => computeSelectionSummary(episodes, selectedEpIds, clipScope, pullMode),

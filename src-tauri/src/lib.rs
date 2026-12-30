@@ -110,8 +110,8 @@ fn require_settings_window(window: &WebviewWindow) -> Result<(), String> {
     } else {
         Err(app_locale(window.app_handle())
             .text(
-                "请从桌面端的“设置 → 网络代理”打开配置窗口。",
-                "Open Settings → Network Proxy from the desktop app menu.",
+                "请从慧梦剪辑菜单“设置 → 网络代理”打开配置窗口。",
+                "Open Settings → Network Proxy from the Huimeng Editor menu.",
             )
             .to_string())
     }
