@@ -437,9 +437,10 @@ fn compose_with_policy(
     }
 
     let mix = project.audio_mix.clone();
-    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_state(project, "a1");
-    let (a2_muted, a2_vol, _) = super::model::effective_audio_track_state(project, "a2");
-    let (a3_muted, a3_vol, _) = super::model::effective_audio_track_state(project, "a3");
+    // 导出严格忽略预览监听的独听（Solo）状态，仅遵守静音（Mute）
+    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+    let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
+    let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
     let has_original_audio = any_audio && !a1_muted && a1_vol > 0.001;
     let mut dub_clips: Vec<AudioClip> = if a2_muted || a2_vol <= 0.001 {
         Vec::new()
@@ -468,9 +469,9 @@ fn compose_with_policy(
     }
     bgm_clips.sort_by_key(|c| (c.start_ms, c.clip_id.clone()));
 
-    let (a4_muted, a4_vol, _) = super::model::effective_audio_track_state(project, "a4");
-    let (a5_muted, a5_vol, _) = super::model::effective_audio_track_state(project, "a5");
-    let (a6_muted, a6_vol, _) = super::model::effective_audio_track_state(project, "a6");
+    let (a4_muted, a4_vol, _) = super::model::effective_audio_track_export_state(project, "a4");
+    let (a5_muted, a5_vol, _) = super::model::effective_audio_track_export_state(project, "a5");
+    let (a6_muted, a6_vol, _) = super::model::effective_audio_track_export_state(project, "a6");
     let collect_extra = |tid: &str, muted: bool, vol: f64| -> Vec<AudioClip> {
         if muted || vol <= 0.001 {
             return Vec::new();
@@ -902,6 +903,11 @@ fn compose_with_policy(
             let vol = (clip.volume * track_vol).clamp(0.0, 5.0);
             let rendered_dur_s = ((src_end - src_start) / clip.speed.max(0.1)).max(0.01);
             let mut auto_filter = build_audio_automation_filter(clip, rendered_dur_s);
+            let has_speech_overlap = ducking
+                .spans
+                .iter()
+                .any(|&(s, e)| s < clip.end_ms() && e > clip.start_ms);
+            auto_filter.push_str(super::dialogue::bgm_eq_prefix(clip, &mix, has_speech_overlap));
             auto_filter.push_str(&ducking.filter(clip));
             let delay = if clip.start_ms > 0 {
                 format!(",adelay={}:all=1", clip.start_ms)

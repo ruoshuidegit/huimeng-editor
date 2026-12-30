@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { parseExecutableReviewNote, type ExecutableReviewAction } from "./reviewNoteParser";
 
 export interface ReviewNote {
   note_id: string;
@@ -20,6 +21,7 @@ interface ReviewNotesPanelProps {
   projectPath: string | null;
   notes: ReviewNote[];
   playheadMs: number;
+  totalDurationMs?: number;
   defaultRange?: { startMs: number; endMs: number } | null;
   defaultTarget?: { type: string; id: string } | null;
   quickOpen: boolean;
@@ -34,6 +36,9 @@ interface ReviewNotesPanelProps {
     comment: string;
   }) => Promise<void>;
   onResolveNote: (noteId: string, status: "open" | "addressed" | "dismissed") => Promise<void>;
+  onApplyExecutableNotes?: (
+    items: Array<{ note: ReviewNote; action: ExecutableReviewAction }>,
+  ) => Promise<void>;
   onCopyPendingSummary: (text: string) => void;
   onSendToAi?: (openNotes: ReviewNote[]) => void;
 }
@@ -66,6 +71,7 @@ export function ReviewNotesPanel({
   projectPath,
   notes,
   playheadMs,
+  totalDurationMs = 0,
   defaultRange,
   defaultTarget,
   quickOpen,
@@ -73,6 +79,7 @@ export function ReviewNotesPanel({
   onJumpMs,
   onAddNote,
   onResolveNote,
+  onApplyExecutableNotes,
   onCopyPendingSummary,
   onSendToAi,
 }: ReviewNotesPanelProps) {
@@ -86,6 +93,28 @@ export function ReviewNotesPanel({
     [notes, filter],
   );
   const openNotes = useMemo(() => notes.filter((n) => n.status === "open"), [notes]);
+  const parsedById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof parseExecutableReviewNote>>();
+    for (const n of notes) {
+      map.set(
+        n.note_id,
+        parseExecutableReviewNote(n.comment, {
+          startMs: n.start_ms,
+          endMs: n.end_ms,
+          durationMs: totalDurationMs,
+        }),
+      );
+    }
+    return map;
+  }, [notes, totalDurationMs]);
+  const executableOpen = useMemo(() => {
+    const list: Array<{ note: ReviewNote; action: ExecutableReviewAction }> = [];
+    for (const n of openNotes) {
+      const parsed = parsedById.get(n.note_id);
+      if (parsed?.ok) list.push({ note: n, action: parsed.action });
+    }
+    return list;
+  }, [openNotes, parsedById]);
 
   const handleSubmit = async () => {
     const clean = comment.trim();
@@ -137,6 +166,15 @@ export function ReviewNotesPanel({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
         <strong>审片批注（{openNotes.length} 待处理）</strong>
         <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+          {onApplyExecutableNotes && executableOpen.length > 0 && (
+            <button
+              type="button"
+              className="hm-btn hm-btn-sm hm-btn-primary"
+              onClick={() => void onApplyExecutableNotes(executableOpen)}
+            >
+              ⚡ 应用可执行配乐意见（{executableOpen.length}）
+            </button>
+          )}
           {onSendToAi && (
             <button
               type="button"
@@ -251,9 +289,26 @@ export function ReviewNotesPanel({
                 </span>
               </div>
               <div style={{ color: "#dce1ea", lineHeight: 1.4 }}>{n.comment}</div>
+              {n.status === "open" && parsedById.get(n.note_id)?.ok && (
+                <div style={{ color: "#75e4c0", fontSize: "11px" }}>
+                  可执行 · {(parsedById.get(n.note_id) as { ok: true; summary: string }).summary}
+                </div>
+              )}
               <div style={{ display: "flex", gap: "6px" }}>
                 {n.status === "open" ? (
                   <>
+                    {onApplyExecutableNotes && parsedById.get(n.note_id)?.ok && (
+                      <button
+                        type="button"
+                        className="hm-btn hm-btn-sm hm-btn-primary"
+                        onClick={() => {
+                          const p = parsedById.get(n.note_id);
+                          if (p?.ok) void onApplyExecutableNotes([{ note: n, action: p.action }]);
+                        }}
+                      >
+                        ⚡ 秒级应用
+                      </button>
+                    )}
                     <button type="button" className="hm-btn hm-btn-sm" onClick={() => void onResolveNote(n.note_id, "addressed")}>
                       标为已处理
                     </button>

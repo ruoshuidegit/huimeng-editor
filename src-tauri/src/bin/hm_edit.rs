@@ -53,11 +53,18 @@ fn usage_text() -> &'static str {
   hm-edit review add [--project <HMPROJ>] --start-ms <MS> [--end-ms <MS>] [--target-type range|clip|subtitle|score_cue|marker] [--target-id <ID>] [--category pacing|cut|subtitle|audio|music|visual|other] --comment <TEXT>
   hm-edit review resolve [--project <HMPROJ>] --note-id <ID> [--status addressed|dismissed|open]
   hm-edit export jianying [--project <HMPROJ>] [--write-local] [--out-dir <DIR>]
-  hm-edit export stems [--project <HMPROJ>] [--format wav|mp3] [--output <ZIP_FILE>] [--target-lufs -16.0] [--no-duck] [--no-subtitles]
+  hm-edit export stems [--project <HMPROJ>] [--mode full_zip|jianying_bgm] [--format wav|mp3] [--output <ZIP_FILE>] [--target-lufs -16.0] [--no-duck] [--no-subtitles]
   hm-edit export clips-zip [--project <HMPROJ>] [--output <ZIP_FILE>] [--no-audio]
+  hm-edit library status
+  hm-edit library add-root --path <DIR> [--policy auto_and_manual|highlight_and_manual_only] [--label <TEXT>]
+  hm-edit library remove-root --path <DIR>
+  hm-edit library set-root-state --path <DIR> [--policy auto_and_manual|highlight_and_manual_only] [--enable | --disable]
+  hm-edit library rescan
+  hm-edit library search [--query <TEXT>] [--style <TEXT>] [--mood <ID>] [--vocal-filter all|instrumental|vocal] [--era guzhuang|modern|period] [--limit 24] [--exclude-highlight-roots]
+  hm-edit library audition --items <BANK@MS,...> [--seconds 8.0]
   hm-edit score status
-  hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--music-dir <DIR>]
-  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--music-dir <DIR>] --confirm
+  hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>]
+  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>] --confirm
   hm-edit music audit [--project <HMPROJ>] [--video <MP4_FILE>] [--density diegetic_only|restrained|standard|dense|adaptive]
   hm-edit score profiles
   hm-edit score jobs
@@ -125,7 +132,7 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "no-duck" | "mute-original" | "unmute-original" | "auto-import" | "no-subtitles"
             | "keep-a3"
             | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed"
-            | "purge-cloud-cache" => {
+            | "purge-cloud-cache" | "enable" | "disable" | "exclude-highlight-roots" => {
                 booleans.insert(key.to_string());
                 i += 1;
             }
@@ -143,6 +150,7 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "reuse-mode" | "series-key" | "max-unique" | "drafts"
             | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz"
             | "density" | "music-density" | "music-dir"
+            | "path" | "policy" | "query" | "vocal-filter" | "era" | "limit" | "items" | "seconds" | "vocal-policy"
             | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
@@ -891,6 +899,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                 "apply_ducking": !parsed.booleans.contains("no-duck"),
                 "include_subtitles": !parsed.booleans.contains("no-subtitles"),
             });
+            if let Some(mode) = parsed.flags.get("mode") {
+                params["mode"] = json!(mode);
+            }
             if let Some(out) = parsed.flags.get("output") {
                 params["output_path"] = json!(out);
             }
@@ -919,6 +930,12 @@ fn run() -> Result<Option<Value>, EditorError> {
             if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
                 params["music_density"] = json!(d);
             }
+            if let Some(vp) = parsed.flags.get("vocal-policy") {
+                params["vocal_policy"] = json!(vp);
+            }
+            if let Some(sk) = parsed.flags.get("series-key") {
+                params["series_key"] = json!(sk);
+            }
             if let Some(dir) = parsed.flags.get("music-dir") {
                 params["music_dir"] = json!(dir);
             }
@@ -933,6 +950,12 @@ fn run() -> Result<Option<Value>, EditorError> {
             let mut params = json!({"expected_revision": rev});
             if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
                 params["music_density"] = json!(d);
+            }
+            if let Some(vp) = parsed.flags.get("vocal-policy") {
+                params["vocal_policy"] = json!(vp);
+            }
+            if let Some(sk) = parsed.flags.get("series-key") {
+                params["series_key"] = json!(sk);
             }
             if let Some(dir) = parsed.flags.get("music-dir") {
                 params["music_dir"] = json!(dir);
@@ -1233,6 +1256,111 @@ fn run() -> Result<Option<Value>, EditorError> {
                 params["end_ms"] = json!(ms);
             }
             dispatch_smart("score.separate_local", &params, proj_ref)?
+        }
+        ("library", "status") => dispatch_smart("library.status", &json!({}), None)?,
+        ("library", "add-root") => {
+            let path = parsed
+                .flags
+                .get("path")
+                .or_else(|| parsed.positionals.first())
+                .cloned()
+                .ok_or_else(|| EditorError::invalid_input("缺少 --path <DIR>"))?;
+            let mut params = json!({
+                "action": "add_root",
+                "path": path,
+            });
+            if let Some(p) = parsed.flags.get("policy") {
+                params["policy"] = json!(p);
+            }
+            if let Some(l) = parsed.flags.get("label") {
+                params["label"] = json!(l);
+            }
+            dispatch_smart("library.configure", &params, None)?
+        }
+        ("library", "remove-root") => {
+            let path = parsed
+                .flags
+                .get("path")
+                .or_else(|| parsed.positionals.first())
+                .cloned()
+                .ok_or_else(|| EditorError::invalid_input("缺少 --path <DIR>"))?;
+            dispatch_smart(
+                "library.configure",
+                &json!({ "action": "remove_root", "path": path }),
+                None,
+            )?
+        }
+        ("library", "set-root-state") => {
+            let path = parsed
+                .flags
+                .get("path")
+                .or_else(|| parsed.positionals.first())
+                .cloned()
+                .ok_or_else(|| EditorError::invalid_input("缺少 --path <DIR>"))?;
+            let mut params = json!({
+                "action": "set_root_state",
+                "path": path,
+            });
+            if let Some(p) = parsed.flags.get("policy") {
+                params["policy"] = json!(p);
+            }
+            if parsed.booleans.contains("enable") && parsed.booleans.contains("disable") {
+                return Err(EditorError::invalid_input("不能同时指定 --enable 和 --disable"));
+            }
+            if parsed.booleans.contains("enable") {
+                params["enabled"] = json!(true);
+            } else if parsed.booleans.contains("disable") {
+                params["enabled"] = json!(false);
+            }
+            dispatch_smart("library.configure", &params, None)?
+        }
+        ("library", "rescan") => dispatch_smart("library.configure", &json!({ "action": "rescan" }), None)?,
+        ("library", "search") => {
+            let mut params = json!({
+                "include_highlight_only_roots": !parsed.booleans.contains("exclude-highlight-roots"),
+            });
+            if let Some(q) = parsed.flags.get("query") {
+                params["query"] = json!(q);
+            }
+            if let Some(s) = parsed.flags.get("style") {
+                params["style"] = json!(s);
+            }
+            if let Some(m) = parsed.flags.get("mood") {
+                params["mood"] = json!(m);
+            }
+            if let Some(vf) = parsed.flags.get("vocal-filter") {
+                params["vocal_filter"] = json!(vf);
+            }
+            if let Some(e) = parsed.flags.get("era") {
+                params["era"] = json!(e);
+            }
+            if let Some(lim_raw) = parsed.flags.get("limit") {
+                let lim = lim_raw
+                    .parse::<u64>()
+                    .map_err(|_| EditorError::invalid_input("limit 必须为正整数"))?;
+                params["limit"] = json!(lim);
+            }
+            dispatch_smart("library.search", &params, None)?
+        }
+        ("library", "audition") => {
+            let items_raw = parsed
+                .flags
+                .get("items")
+                .cloned()
+                .ok_or_else(|| EditorError::invalid_input("缺少 --items <BANK@MS,...>"))?;
+            let items: Vec<String> = items_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut params = json!({ "items": items });
+            if let Some(sec_raw) = parsed.flags.get("seconds") {
+                let sec = sec_raw
+                    .parse::<f64>()
+                    .map_err(|_| EditorError::invalid_input("seconds 必须为数字"))?;
+                params["seconds"] = json!(sec);
+            }
+            dispatch_smart("library.audition", &params, None)?
         }
         _ => {
             return Err(EditorError::invalid_input(format!(

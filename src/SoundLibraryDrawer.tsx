@@ -46,6 +46,25 @@ interface SoundLibraryDrawerProps {
   onError: (msg: string) => void;
 }
 
+interface LocalSoundEntry {
+  bank_id: number;
+  path: string;
+  title: string;
+  vocal_class: "instrumental" | "vocal_foreign_or_hum" | "vocal_chinese" | string;
+  paired_bank_id?: number | null;
+  duration_ms: number;
+  active_start_ms: number;
+  chorus_entry_ms: number;
+  bpm?: number | null;
+  mood_tags: string[];
+  era?: string | null;
+}
+
+interface LocalLibrarySearchResponse {
+  count: number;
+  items: LocalSoundEntry[];
+}
+
 export function SoundLibraryDrawer({
   mediaBaseUrl,
   mediaToken,
@@ -56,6 +75,9 @@ export function SoundLibraryDrawer({
   onOpenCloudLogin,
   onError,
 }: SoundLibraryDrawerProps) {
+  const [sourceTab, setSourceTab] = useState<"local" | "cloud">("local");
+  const [localFilter, setLocalFilter] = useState<"all" | "instrumental" | "vocal">("all");
+  const [localItems, setLocalItems] = useState<LocalSoundEntry[]>([]);
   const [kind, setKind] = useState<"all" | "bgm" | "sfx">("all");
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<CloudSoundLibraryItem[]>([]);
@@ -78,6 +100,22 @@ export function SoundLibraryDrawer({
   }, []);
 
   useEffect(() => stopPreview, [stopPreview]);
+
+  const loadLocal = useCallback(async (q: string, vf: "all" | "instrumental" | "vocal") => {
+    setLoading(true);
+    setErrorText("");
+    try {
+      const res = await invoke<LocalLibrarySearchResponse>("editor_library_search", {
+        params: { query: q.trim(), vocal_filter: vf, limit: 40 },
+      });
+      setLocalItems(Array.isArray(res.items) ? res.items : []);
+    } catch (err) {
+      setErrorText(publicErr(err, "读取本地曲库失败，请先挂载本地曲库目录"));
+      setLocalItems([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   const loadLibrary = useCallback(async (q: string, k: "all" | "bgm" | "sfx") => {
     setLoading(true);
@@ -106,10 +144,93 @@ export function SoundLibraryDrawer({
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void loadLibrary(search, kind);
+      if (sourceTab === "local") {
+        void loadLocal(search, localFilter);
+      } else {
+        void loadLibrary(search, kind);
+      }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [search, kind, loadLibrary]);
+  }, [sourceTab, search, kind, localFilter, loadLocal, loadLibrary]);
+
+  const handleToggleLocalPreview = useCallback(
+    async (entry: LocalSoundEntry) => {
+      const pid = `local:${entry.bank_id}`;
+      if (previewingId === pid) {
+        stopPreview();
+        return;
+      }
+      if (!mediaBaseUrl || !mediaToken) {
+        onError("本地媒体服务尚未就绪，暂无法试听");
+        return;
+      }
+      stopPreview();
+      setPreviewLoadingId(pid);
+      try {
+        const handle = await invoke<string | null>("editor_register_media_handle", { path: entry.path });
+        if (handle) registerMediaHandle(entry.path, handle);
+        const src = buildMediaUrl(mediaBaseUrl, mediaToken, entry.path);
+        const el = audioRef.current ?? new Audio();
+        audioRef.current = el;
+        el.src = src;
+        const seekMs =
+          entry.vocal_class !== "instrumental" && entry.chorus_entry_ms > 0
+            ? entry.chorus_entry_ms
+            : entry.active_start_ms;
+        el.onloadedmetadata = () => {
+          if (seekMs > 0) {
+            try { el.currentTime = seekMs / 1000; } catch {}
+          }
+        };
+        el.onended = () => setPreviewingId(null);
+        el.onerror = () => {
+          setPreviewingId(null);
+          onError("试听本地音频失败");
+        };
+        await el.play();
+        setPreviewingId(pid);
+      } catch (err) {
+        onError(publicErr(err, "暂时无法试听该本地音频"));
+      } finally {
+        setPreviewLoadingId(null);
+      }
+    },
+    [mediaBaseUrl, mediaToken, onError, previewingId, stopPreview],
+  );
+
+  const handleImportLocal = useCallback(
+    async (entry: LocalSoundEntry) => {
+      if (!hasProject || disabled || importingId) return;
+      stopPreview();
+      const iid = `local:${entry.bank_id}`;
+      setImportingId(iid);
+      try {
+        const prof = entry.mood_tags[0] || "suspense";
+        const stemOrigin =
+          entry.vocal_class === "vocal_chinese"
+            ? `vocal_song_cn:${prof}`
+            : entry.vocal_class === "vocal_foreign_or_hum"
+              ? `vocal_song_foreign:${prof}`
+              : `dramatic_bgm:${prof}`;
+        const res = await invoke<EditorActionResult>("editor_add_audio_clip", {
+          params: {
+            track_id: "a3",
+            path: entry.path,
+            label: entry.title,
+            start_ms: Math.max(0, Math.round(playheadMs)),
+            source_in_ms: entry.active_start_ms || 0,
+            stem_origin: stemOrigin,
+          },
+        });
+        onImportComplete(res, `已加入「${entry.title}」至 A3（跳过曲首空白）`);
+      } catch (err) {
+        onError(publicErr(err, "导入本地音乐失败"));
+      } finally {
+        setImportingId(null);
+      }
+    },
+    [disabled, hasProject, importingId, onError, onImportComplete, playheadMs, stopPreview],
+  );
 
   const visibleItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -189,47 +310,88 @@ export function SoundLibraryDrawer({
   );
 
   return (
-    <section className="hm-tool-card hm-sound-lib" aria-label="云端 CC0 音效与配乐库">
+    <section className="hm-tool-card hm-sound-lib" aria-label="本地曲库与云端 CC0 音效库">
       <div className="hm-inspector-head">
-        <h3>免费音效库</h3>
+        <h3>{sourceTab === "local" ? "本地音乐 / 歌曲库" : "免费云端音效库"}</h3>
         <button
           type="button"
           className="hm-icon-btn"
           disabled={loading}
-          aria-label="刷新音效库"
-          title="刷新音效库"
-          onClick={() => void loadLibrary(search, kind)}
+          aria-label="刷新音库"
+          title="刷新音库"
+          onClick={() => void (sourceTab === "local" ? loadLocal(search, localFilter) : loadLibrary(search, kind))}
         >
           <Icon name="replay" size={14} />
         </button>
       </div>
 
-      <div className="hm-sound-lib__filters" role="group" aria-label="音频类型筛选">
-        {(
-          [
-            ["all", "全部"],
-            ["bgm", "配乐 BGM"],
-            ["sfx", "音效 SFX"],
-          ] as const
-        ).map(([val, label]) => (
-          <button
-            key={val}
-            type="button"
-            className={`hm-sound-lib__chip${kind === val ? " is-active" : ""}`}
-            aria-pressed={kind === val}
-            onClick={() => setKind(val)}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="hm-sound-lib__filters" role="group" aria-label="音源切换">
+        <button
+          type="button"
+          className={`hm-sound-lib__chip${sourceTab === "local" ? " is-active" : ""}`}
+          aria-pressed={sourceTab === "local"}
+          onClick={() => { stopPreview(); setSourceTab("local"); }}
+        >
+          本地曲库
+        </button>
+        <button
+          type="button"
+          className={`hm-sound-lib__chip${sourceTab === "cloud" ? " is-active" : ""}`}
+          aria-pressed={sourceTab === "cloud"}
+          onClick={() => { stopPreview(); setSourceTab("cloud"); }}
+        >
+          云端免费库
+        </button>
       </div>
+
+      {sourceTab === "local" ? (
+        <div className="hm-sound-lib__filters" role="group" aria-label="人声类型筛选">
+          {(
+            [
+              ["all", "全部音乐"],
+              ["instrumental", "纯器乐 BGM"],
+              ["vocal", "歌曲 / 插曲"],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className={`hm-sound-lib__chip${localFilter === val ? " is-active" : ""}`}
+              aria-pressed={localFilter === val}
+              onClick={() => setLocalFilter(val)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="hm-sound-lib__filters" role="group" aria-label="音频类型筛选">
+          {(
+            [
+              ["all", "全部"],
+              ["bgm", "配乐 BGM"],
+              ["sfx", "音效 SFX"],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className={`hm-sound-lib__chip${kind === val ? " is-active" : ""}`}
+              aria-pressed={kind === val}
+              onClick={() => setKind(val)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="hm-bin-search">
         <div>
           <Icon name="search" size={14} />
           <input
             type="text"
-            placeholder="搜索氛围、乐器或音效"
+            placeholder={sourceTab === "local" ? "搜索情绪/剧名/乐器（支持“不要电音”）" : "搜索氛围、乐器或音效"}
             aria-label="搜索音效库"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -250,7 +412,67 @@ export function SoundLibraryDrawer({
         </div>
       </div>
 
-      {needAuth ? (
+      {sourceTab === "local" ? (
+        errorText ? (
+          <div className="hm-sound-lib__empty">
+            <p role="alert">{errorText}</p>
+            <button type="button" className="hm-btn hm-btn-sm" onClick={() => void loadLocal(search, localFilter)}>重试</button>
+          </div>
+        ) : loading && localItems.length === 0 ? (
+          <p className="hm-muted-note">正在检索本地曲库…</p>
+        ) : localItems.length === 0 ? (
+          <div className="hm-sound-lib__empty">
+            <p>暂无匹配的本地音乐。请先在“配乐”面板挂载本地曲库目录（自动剔除音效目录与 &lt;15s 短音）。</p>
+          </div>
+        ) : (
+          <ul className="hm-sound-lib__list">
+            {localItems.map((entry) => {
+              const pid = `local:${entry.bank_id}`;
+              const isPlaying = previewingId === pid;
+              const isLoadingPreview = previewLoadingId === pid;
+              const isImporting = importingId === pid;
+              return (
+                <li key={pid} className="hm-sound-lib__item">
+                  <button
+                    type="button"
+                    className={`hm-sound-lib__play${isPlaying ? " is-playing" : ""}`}
+                    disabled={isLoadingPreview}
+                    aria-label={isPlaying ? `停止试听 ${entry.title}` : `试听 ${entry.title}`}
+                    title={entry.vocal_class !== "instrumental" ? "从副歌锚点试听" : "跳过空白试听"}
+                    onClick={() => void handleToggleLocalPreview(entry)}
+                  >
+                    <Icon name={isPlaying ? "pause" : "play"} size={13} />
+                  </button>
+                  <div className="hm-sound-lib__meta">
+                    <strong className="hm-ellipsis" title={entry.path}>{entry.title}</strong>
+                    <span className="hm-sound-lib__sub">
+                      <i className="hm-sound-lib__tag">
+                        {entry.vocal_class === "vocal_chinese"
+                          ? "中文歌"
+                          : entry.vocal_class === "vocal_foreign_or_hum"
+                            ? "外语/吟唱"
+                            : "纯BGM"}
+                      </i>
+                      {entry.paired_bank_id != null ? <span>有伴奏</span> : null}
+                      {entry.bpm ? <span>{Math.round(entry.bpm)} BPM</span> : null}
+                      {entry.duration_ms > 0 ? <span>{formatClock(entry.duration_ms)}</span> : null}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="hm-btn hm-btn-sm hm-sound-lib__add"
+                    disabled={!hasProject || disabled || isImporting}
+                    title="插入播放头位置（A3，自动跳过曲首空白）"
+                    onClick={() => void handleImportLocal(entry)}
+                  >
+                    {isImporting ? "…" : "+"}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )
+      ) : needAuth ? (
         <div className="hm-sound-lib__empty">
           <p>登录慧梦云端账号后，可试听并一键导入免费 CC0 配乐与音效。</p>
           <button type="button" className="hm-btn hm-btn-sm hm-btn-primary" onClick={onOpenCloudLogin}>

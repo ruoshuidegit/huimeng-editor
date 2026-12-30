@@ -1284,6 +1284,41 @@ pub fn effective_audio_track_state(project: &ProjectFile, track_id: &str) -> (bo
     (muted, base_vol, base_locked)
 }
 
+/// 导出专用轨道状态：仅遵守静音（Mute）与音量，绝不因预览监听遗留的独听（Solo）误静音其余轨道。
+pub fn effective_audio_track_export_state(project: &ProjectFile, track_id: &str) -> (bool, f64, bool) {
+    let meta = project.audio_tracks.iter().find(|t| t.track_id == track_id);
+    let meta_muted = meta.is_some_and(|m| m.muted);
+    let meta_locked = meta.is_some_and(|m| m.locked);
+
+    match track_id {
+        "a1" => {
+            let vtrack = project.primary_video_track();
+            (
+                project.audio_mix.mute_original_audio
+                    || vtrack.is_some_and(|t| t.muted)
+                    || meta_muted,
+                project.audio_mix.original_volume.clamp(0.0, 3.0),
+                vtrack.is_some_and(|t| t.locked) || meta_locked,
+            )
+        }
+        "a2" => (
+            meta_muted,
+            project.audio_mix.dub_volume.clamp(0.0, 3.0),
+            meta_locked,
+        ),
+        "a3" => (
+            meta_muted,
+            project.audio_mix.bgm_volume.clamp(0.0, 3.0),
+            meta_locked,
+        ),
+        _ => (
+            meta_muted,
+            meta.map_or(1.0, |m| m.volume.clamp(0.0, 3.0)),
+            meta_locked,
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GainPoint {
     /// Clip-relative timeline position in milliseconds (0..=clip.duration_ms).
@@ -1393,6 +1428,26 @@ pub struct AudioMixSettings {
     /// `"diegetic_only"` | `"restrained"` | `"standard"` | `"dense"` | `"adaptive"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music_density: Option<String>,
+    /// 自动配乐人声歌曲策略：
+    /// `"auto"` | `"instrumental_only"` | `"prefer_songs_on_highlights"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal_policy: Option<String>,
+    /// 是否为 A3 配乐默认挂载 2050 Hz 人声咬字让位 EQ（默认开启）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgm_vocal_pocket_eq: Option<bool>,
+}
+
+pub fn parse_vocal_policy_param(raw: Option<&str>) -> Result<Option<String>, EditorError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" | "instrumental_only" | "prefer_songs_on_highlights" => Ok(Some(lower)),
+        _ => Err(EditorError::invalid_input(format!(
+            "不支持的人声歌曲策略 {val}，仅支持 auto / instrumental_only / prefer_songs_on_highlights"
+        ))),
+    }
 }
 
 pub fn parse_music_density_param(raw: Option<&str>) -> Result<Option<String>, EditorError> {
@@ -1432,6 +1487,8 @@ impl Default for AudioMixSettings {
             dialogue_space_filter: None,
             ambient_bed_lpf_hz: None,
             music_density: None,
+            vocal_policy: None,
+            bgm_vocal_pocket_eq: None,
         }
     }
 }

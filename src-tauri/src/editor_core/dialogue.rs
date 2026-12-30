@@ -686,6 +686,26 @@ impl Ducking {
     }
 }
 
+/// 返回 A3 配乐的人声咬字频段让位 EQ 滤镜前缀（不影响 `Ducking::filter` 原有契约）。
+pub fn bgm_eq_prefix(
+    clip: &AudioClip,
+    mix: &AudioMixSettings,
+    has_speech_overlap: bool,
+) -> &'static str {
+    if clip.track_id != "a3" || mix.bgm_vocal_pocket_eq == Some(false) {
+        return "";
+    }
+    let is_vocal_song = clip
+        .stem_origin
+        .as_deref()
+        .is_some_and(|s| s.starts_with("vocal_song_"));
+    if is_vocal_song && has_speech_overlap {
+        ",highpass=f=40,equalizer=f=1950:t=q:w=0.75:g=-3.60"
+    } else {
+        ",highpass=f=40,equalizer=f=2050:t=q:w=0.82:g=-2.15"
+    }
+}
+
 pub fn manual_gain(clip: &AudioClip, t: u64) -> f64 {
     let pts = &clip.gain_points;
     if pts.is_empty() {

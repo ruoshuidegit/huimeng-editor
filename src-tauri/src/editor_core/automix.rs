@@ -170,6 +170,50 @@ pub fn collect_timeline_sound_context(
 
 /// Generate up to `MAX_GAIN_POINTS` (32) piecewise-linear keyframes with early speech
 /// attenuation (-160ms attack, +280ms recovery), ambient responsiveness, and pre-impact dip.
+/// 按实际截取乐段测算门限参考响度与 2.3s 慢速起伏限幅（[-4.0, +2.6] dB），避免前奏过轻、副歌炸麦。
+pub fn compute_phrase_swell_envelope_250ms(bgm_pcm_16k: &[i16]) -> (f64, Vec<f64>) {
+    let bins = compute_energy_bins_250ms(bgm_pcm_16k, 0, 1.0);
+    if bins.is_empty() {
+        return (-18.0, Vec::new());
+    }
+    let dbs: Vec<f64> = bins.iter().map(|(_, db)| *db).collect();
+    let powers: Vec<f64> = dbs.iter().map(|&db| 10.0_f64.powf(db / 10.0)).collect();
+    let mean_pow = powers.iter().sum::<f64>() / powers.len() as f64;
+    let active_pows: Vec<f64> = powers
+        .iter()
+        .copied()
+        .filter(|&p| p > 1e-7 && p > mean_pow * 0.1)
+        .collect();
+    let ref_pow = if active_pows.is_empty() {
+        mean_pow.max(1e-7)
+    } else {
+        active_pows.iter().sum::<f64>() / active_pows.len() as f64
+    };
+    let ref_db = 10.0 * ref_pow.log10();
+
+    // 9 格 × 250ms ≈ 2.25s 滑窗平滑 + 3 格（750ms）突发峰值抑制
+    let half = 4usize;
+    let trims: Vec<f64> = (0..dbs.len())
+        .map(|i| {
+            let lo = i.saturating_sub(half);
+            let hi = (i + half + 1).min(dbs.len());
+            let local_pow = powers[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
+            let local_db = 10.0 * local_pow.max(1e-7).log10();
+            let mut trim = ((ref_db - local_db) * 0.5).clamp(-4.0, 2.6);
+
+            let f_lo = i.saturating_sub(1);
+            let f_hi = (i + 2).min(dbs.len());
+            let fast_pow = powers[f_lo..f_hi].iter().sum::<f64>() / (f_hi - f_lo) as f64;
+            let fast_db = 10.0 * fast_pow.max(1e-7).log10();
+            if fast_db > ref_db + 3.0 {
+                trim -= ((fast_db - (ref_db + 3.0)) * 0.65).min(3.5);
+            }
+            trim.clamp(-6.5, 2.6)
+        })
+        .collect();
+    (ref_db, trims)
+}
+
 pub fn build_bgm_envelope_curve(
     duration_ms: u64,
     clip_start_ms: u64,
@@ -178,6 +222,31 @@ pub fn build_bgm_envelope_curve(
     profile: &str,
     duck_db: f64,
     impact_ms: Option<u64>,
+) -> (u64, u64, Vec<GainPoint>) {
+    build_bgm_envelope_curve_with_options(
+        duration_ms,
+        clip_start_ms,
+        background_db,
+        speech_spans,
+        profile,
+        duck_db,
+        impact_ms,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_bgm_envelope_curve_with_options(
+    duration_ms: u64,
+    clip_start_ms: u64,
+    background_db: &[(u64, f64)],
+    speech_spans: &[(u64, u64)],
+    profile: &str,
+    duck_db: f64,
+    impact_ms: Option<u64>,
+    is_vocal_song: bool,
+    phrase_swell_trim_db: Option<&[f64]>,
 ) -> (u64, u64, Vec<GainPoint>) {
     if duration_ms < 40 {
         return (0, 0, Vec::new());
@@ -269,7 +338,18 @@ pub fn build_bgm_envelope_curve(
             .iter()
             .any(|&(s, e)| abs_t.saturating_add(160) >= s && abs_t <= e.saturating_add(280));
         let weight = (0.35 * foreground_surge).max(if voice { 1.0 } else { 0.0 });
-        let target = 10.0_f64.powf(-clean_duck_db * weight / 20.0);
+        // 轻声台词自适应加深闪避（0 ~ +2.3 dB）；人声歌曲段偶发短台词额外多让 3.0 dB
+        let soft_extra_db = if voice && db > -70.0 && db < -22.0 {
+            ((-22.0 - db) * 0.36).clamp(0.0, 2.3)
+        } else {
+            0.0
+        };
+        let vocal_extra_db = if voice && is_vocal_song { 3.0 } else { 0.0 };
+        let swell_db = phrase_swell_trim_db
+            .and_then(|trims| trims.get((t / 250) as usize).copied())
+            .unwrap_or(0.0);
+        let eff_db = -(clean_duck_db + soft_extra_db + vocal_extra_db) * weight + swell_db;
+        let target = 10.0_f64.powf(eff_db.clamp(-24.0, 4.0) / 20.0);
         env = target.min(env + 0.14);
         let mut point = high * env;
 
@@ -408,6 +488,24 @@ pub fn run_project_automix(
     };
 
     let (speech_spans, background_db) = collect_timeline_sound_context(tools, project);
+    let normalize_bed = params["normalize_bed"].as_bool().unwrap_or(true);
+    let dialogue_med_db: Option<f64> = {
+        let mut active_dbs: Vec<f64> = background_db
+            .iter()
+            .filter(|&&(t, db)| {
+                db > -44.0 && speech_spans.iter().any(|&(s, e)| t + 250 > s && t < e)
+            })
+            .map(|&(_, db)| db)
+            .collect();
+        if active_dbs.len() >= 4 {
+            active_dbs.sort_by(|a, b| a.total_cmp(b));
+            Some(active_dbs[active_dbs.len() / 2].clamp(-28.0, -13.0))
+        } else {
+            None
+        }
+    };
+    let (_, a3_bus_vol, _) = super::model::effective_audio_track_state(project, "a3");
+    let a3_bus_vol = a3_bus_vol.max(0.05);
     let total_dur = project.total_duration_ms();
     let mut ops: Vec<EditOp> = Vec::with_capacity(targets.len());
     let mut updated_clips: Vec<Value> = Vec::with_capacity(targets.len());
@@ -422,7 +520,53 @@ pub fn run_project_automix(
             (t >= clip.start_ms && t < clip.start_ms.saturating_add(audible_dur))
                 .then(|| t - clip.start_ms)
         });
-        let (fade_in_ms, fade_out_ms, gain_points) = build_bgm_envelope_curve(
+        let is_vocal_song = clip
+            .stem_origin
+            .as_deref()
+            .is_some_and(|s| s.starts_with("vocal_song_"));
+        let bgm_pcm = if Path::new(&clip.path).is_file() {
+            decode_clip_pcm_16k(
+                tools,
+                Path::new(&clip.path),
+                clip.source_in_ms,
+                audible_dur.min(180_000),
+            )
+        } else {
+            Vec::new()
+        };
+        let (bgm_ref_option, swell_trims) = if bgm_pcm.len() >= 4000 {
+            let (r, t) = compute_phrase_swell_envelope_250ms(&bgm_pcm);
+            (Some(r), Some(t))
+        } else {
+            (None, None)
+        };
+        let new_volume: Option<f64> = if normalize_bed {
+            if let (Some(dlg_db), Some(bgm_ref_db)) = (dialogue_med_db, bgm_ref_option) {
+                let is_diegetic = clip
+                    .stem_origin
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("diegetic_music"));
+                let target_bed_db = if is_diegetic {
+                    (dlg_db - 6.0).clamp(-30.0, -20.0)
+                } else {
+                    (dlg_db - 9.5).clamp(-34.5, -24.5)
+                };
+                let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * a3_bus_vol).log10();
+                let delta_db = target_bed_db - cur_bed_db;
+                if delta_db < -1.0 || delta_db > 2.5 {
+                    let adj_db = (delta_db * 0.85).clamp(-7.5, 3.5);
+                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.24, 1.15);
+                    Some((v * 1000.0).round() / 1000.0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (fade_in_ms, fade_out_ms, gain_points) = build_bgm_envelope_curve_with_options(
             audible_dur,
             clip.start_ms,
             &background_db,
@@ -431,6 +575,8 @@ pub fn run_project_automix(
             &profile,
             effective_duck_db,
             rel_impact,
+            is_vocal_song,
+            swell_trims.as_deref(),
         );
         let (fade_in_ms, fade_out_ms, gain_points) = if seamless_bgm {
             let fi_t = project.audio_mix.bgm_fade_in_ms.unwrap_or(600).clamp(500, 800);
@@ -447,17 +593,27 @@ pub fn run_project_automix(
         updated_clips.push(json!({
             "clip_id": clip.clip_id,
             "label": clip.label,
+            "volume": new_volume.unwrap_or(clip.volume),
             "fade_in_ms": fade_in_ms,
             "fade_out_ms": fade_out_ms,
             "keypoint_count": gain_points.len()
         }));
         ops.push(EditOp::SetAudioEnvelope {
             clip_id: clip.clip_id.clone(),
-            volume: None,
+            volume: new_volume,
             fade_in_ms: Some(fade_in_ms),
             fade_out_ms: Some(fade_out_ms),
             gain_points: Some(gain_points),
         });
+    }
+
+    if apply && project.audio_mix.music_duck && params.get("duck_db").is_none() {
+        if let Some(dlg_db) = dialogue_med_db {
+            if dlg_db < -19.5 {
+                let target_duck = ((10.0 + (-19.5 - dlg_db) * 0.75).clamp(10.0, 13.0) * 10.0).round() / 10.0;
+                project.audio_mix.music_duck_db = project.audio_mix.music_duck_db.max(target_duck);
+            }
+        }
     }
 
     let profile_cn = match profile.as_str() {

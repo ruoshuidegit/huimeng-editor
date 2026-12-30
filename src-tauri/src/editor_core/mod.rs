@@ -46,6 +46,7 @@ mod codex_cut;
 mod codex_runner;
 pub(crate) mod script_analysis;
 pub mod smart_polish;
+pub mod sound_library;
 pub mod speed_apply;
 pub mod speed_media;
 pub mod speed_policy;

@@ -105,6 +105,10 @@ pub fn dispatch_smart(
                     | "score.config_save"
                     | "score.jobs"
                     | "score.profiles"
+                    | "library.status"
+                    | "library.configure"
+                    | "library.search"
+                    | "library.audition"
             ) {
                 true
             } else {
@@ -158,6 +162,18 @@ pub fn execute_headless(
         }
         "score.profiles" => {
             return Ok(scoring::list_scoring_profiles());
+        }
+        "library.status" => {
+            return super::sound_library::status_summary_json();
+        }
+        "library.configure" => {
+            return handle_library_configure(params);
+        }
+        "library.search" => {
+            return handle_library_search(params);
+        }
+        "library.audition" => {
+            return handle_library_audition(params);
         }
         "project.list" => {
             return serde_json::to_value(projects::list_projects())
@@ -287,6 +303,11 @@ pub fn should_skip_save(method: &str, params: &Value) -> bool {
             | "score.bank"
             | "music.plan"
             | "score.separate_local_status"
+            | "library.status"
+            | "library.configure"
+            | "library.search"
+            | "library.audition"
+            | "audio.audition_join"
     ) || (method == "music.audit" && !persist_audit)
         || (method == "score.auto_plan" && !persist)
         || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
@@ -653,18 +674,31 @@ pub fn execute_on_loaded_project(
         }
         "media.extract_frames" => {
             let tools = resolve_ffmpeg_tools()?;
-            let shots = if let Some(a) = &project.last_analysis {
-                a.shots.clone()
-            } else {
-                let summary = analyze_project_media(&tools, project)?;
-                summary.shots
-            };
-            let max_frames = params["max_frames"].as_u64().unwrap_or(16).clamp(1, 48) as usize;
             let frames_dir = opt_str(params, "out_dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| work_dir.join("contact_sheets"));
-            let (sheets, tiles) =
-                extract_contact_sheets(&tools, project, &shots, &frames_dir, max_frames)?;
+            let (sheets, tiles) = if let (Some(s_ms), Some(e_ms)) =
+                (params["start_ms"].as_u64(), params["end_ms"].as_u64())
+            {
+                let fps = params["fps"].as_u64().unwrap_or(8).clamp(1, 8) as u32;
+                super::graphics::extract_dense_window_sheet(
+                    &tools,
+                    project,
+                    &frames_dir,
+                    s_ms,
+                    e_ms,
+                    fps,
+                )?
+            } else {
+                let shots = if let Some(a) = &project.last_analysis {
+                    a.shots.clone()
+                } else {
+                    let summary = analyze_project_media(&tools, project)?;
+                    summary.shots
+                };
+                let max_frames = params["max_frames"].as_u64().unwrap_or(16).clamp(1, 48) as usize;
+                extract_contact_sheets(&tools, project, &shots, &frames_dir, max_frames)?
+            };
             project.last_contact_sheets = sheets.clone();
             project.touch();
             Ok(json!({
@@ -882,8 +916,8 @@ pub fn execute_on_loaded_project(
                 label: label.clone(),
                 path: clean_path,
                 start_ms,
-                duration_ms,
-                source_in_ms: 0,
+                duration_ms: duration_ms.min(probed_ms.saturating_sub(params["source_in_ms"].as_u64().unwrap_or(0).min(probed_ms.saturating_sub(40)))).max(40),
+                source_in_ms: params["source_in_ms"].as_u64().unwrap_or(0).min(probed_ms.saturating_sub(40)),
                 source_duration_ms: probed_ms,
                 speed: params["speed"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0),
                 volume: params["volume"].as_f64().unwrap_or(1.0).clamp(0.0, 2.0),
@@ -896,7 +930,12 @@ pub fn execute_on_loaded_project(
                 voice_name: opt_str(params, "voice_name").map(ToString::to_string),
                 provider: Some("local_file".to_string()),
                 stem_origin: opt_str(params, "stem_origin")
-                    .filter(|s| matches!(*s, "native" | "separated" | "foley" | "library"))
+                    .filter(|s| {
+                        matches!(*s, "native" | "separated" | "foley" | "library")
+                            || s.starts_with("dramatic_bgm:")
+                            || s.starts_with("vocal_song_cn:")
+                            || s.starts_with("vocal_song_foreign:")
+                    })
                     .map(ToString::to_string),
                 waveform_peaks,
             };
@@ -1021,6 +1060,29 @@ pub fn execute_on_loaded_project(
                     }
                 };
                 project.audio_mix.music_density = super::model::parse_music_density_param(raw)?;
+            }
+            if params.get("vocal_policy").is_some() {
+                let raw = match &params["vocal_policy"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.as_str()),
+                    _ => {
+                        return Err(EditorError::invalid_input(
+                            "vocal_policy 必须为字符串或 null",
+                        ))
+                    }
+                };
+                project.audio_mix.vocal_policy = super::model::parse_vocal_policy_param(raw)?;
+            }
+            if params.get("bgm_vocal_pocket_eq").is_some() {
+                project.audio_mix.bgm_vocal_pocket_eq = match &params["bgm_vocal_pocket_eq"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Bool(b) => Some(*b),
+                    _ => {
+                        return Err(EditorError::invalid_input(
+                            "bgm_vocal_pocket_eq 必须为布尔值或 null",
+                        ))
+                    }
+                };
             }
             if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
                 automix::enforce_bgm_seamless_non_overlap(&mut project.audio_clips, &project.audio_mix);
@@ -2166,8 +2228,188 @@ pub fn execute_on_loaded_project(
             serde_json::to_value(report)
                 .map_err(|e| EditorError::io_error(format!("序列化分镜打包报告失败: {e}")))
         }
+        "library.status" => super::sound_library::status_summary_json(),
+        "library.configure" => handle_library_configure(params),
+        "library.search" => handle_library_search(params),
+        "library.audition" => handle_library_audition(params),
+        "audio.audition_join" => handle_audio_audition_join(project, params),
         other => Err(EditorError::invalid_input(format!("未知命令: {other}"))),
     }
+}
+
+fn handle_library_configure(params: &Value) -> Result<Value, EditorError> {
+    let data_root = super::model::editor_data_root()?;
+    let action = opt_str(params, "action").unwrap_or("rescan");
+    let parse_policy = |raw: Option<&str>| -> super::sound_library::LibraryRootPolicy {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("highlight_and_manual_only") => {
+                super::sound_library::LibraryRootPolicy::HighlightAndManualOnly
+            }
+            _ => super::sound_library::LibraryRootPolicy::AutoAndManual,
+        }
+    };
+    let (cfg, idx) = match action {
+        "add_root" => {
+            let path = req_str(params, "path")?;
+            let policy = parse_policy(opt_str(params, "policy"));
+            let label = opt_str(params, "label");
+            super::sound_library::add_root_at(&data_root, path, policy, label)?
+        }
+        "remove_root" => {
+            let path = req_str(params, "path")?;
+            super::sound_library::remove_root_at(&data_root, path)?
+        }
+        "set_root_state" => {
+            let path = req_str(params, "path")?;
+            let enabled = params["enabled"].as_bool();
+            let policy = opt_str(params, "policy").map(|s| parse_policy(Some(s)));
+            super::sound_library::set_root_state_at(&data_root, path, enabled, policy)?
+        }
+        "rescan" => (
+            super::sound_library::load_config_at(&data_root),
+            super::sound_library::rescan_library_at(&data_root)?,
+        ),
+        other => {
+            return Err(EditorError::invalid_input(format!(
+                "不支持的音库配置操作: {other}"
+            )))
+        }
+    };
+    serde_json::to_value(super::sound_library::summarize_index(&cfg, &idx))
+        .map_err(|e| EditorError::io_error(format!("序列化音库状态失败: {e}")))
+}
+
+fn handle_library_search(params: &Value) -> Result<Value, EditorError> {
+    let data_root = super::model::editor_data_root()?;
+    let tools = resolve_ffmpeg_tools().ok();
+    let limit = params["limit"].as_u64().unwrap_or(24).clamp(1, 100) as usize;
+    let items = super::sound_library::search_music_library_at(
+        &data_root,
+        tools.as_ref(),
+        &super::sound_library::SearchRequest {
+            query: params["query"].as_str().unwrap_or(""),
+            style: params["style"].as_str().unwrap_or(""),
+            mood_filter: opt_str(params, "mood"),
+            vocal_filter: opt_str(params, "vocal_filter"),
+            era_hint: opt_str(params, "era"),
+            limit,
+            include_highlight_only_roots: params["include_highlight_only_roots"]
+                .as_bool()
+                .unwrap_or(true),
+        },
+    )?;
+    Ok(json!({
+        "count": items.len(),
+        "items": items
+    }))
+}
+
+fn handle_library_audition(params: &Value) -> Result<Value, EditorError> {
+    let data_root = super::model::editor_data_root()?;
+    let tools = resolve_ffmpeg_tools()?;
+    let items: Vec<String> = params["items"]
+        .as_array()
+        .ok_or_else(|| EditorError::invalid_input("缺少 items 数组（格式如 [\"12@0\", \"45@32000\"]）"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let seconds = params["seconds"].as_f64().unwrap_or(8.0);
+    let out_dir = data_root.join("scratch").join("auditions");
+    let out_path = out_dir.join(format!("bank_{}.mp3", uuid::Uuid::new_v4().simple()));
+    let mut res = super::sound_library::render_bank_audition_mp3(
+        &data_root,
+        &tools,
+        &items,
+        seconds,
+        &out_path,
+    )?;
+    if params["include_base64"].as_bool() == Some(true) {
+        if let Ok(bytes) = std::fs::read(&out_path) {
+            use base64::Engine;
+            res["base64_mp3"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    Ok(res)
+}
+
+fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<Value, EditorError> {
+    let data_root = super::model::editor_data_root()?;
+    let tools = resolve_ffmpeg_tools()?;
+    let seconds = params["seconds"].as_f64().unwrap_or(8.0).clamp(1.0, 30.0);
+    let prev_path = if let Some(vp) = opt_str(params, "prev_video_path") {
+        PathBuf::from(vp)
+    } else if let Some(pp) = opt_str(params, "prev_project_path") {
+        let prev_proj = load_project(Path::new(pp))?;
+        let rendered = prev_proj
+            .last_render
+            .as_ref()
+            .map(|r| PathBuf::from(&r.output_path))
+            .filter(|p| p.is_file());
+        rendered.or_else(|| {
+            prev_proj
+                .primary_video_track()
+                .and_then(|t| t.clips.last())
+                .and_then(|c| prev_proj.find_media(&c.media_id))
+                .map(|m| PathBuf::from(&m.path))
+                .filter(|p| p.is_file())
+        }).ok_or_else(|| EditorError::not_found("未找到上一集可试听成片或视频文件"))?
+    } else {
+        return Err(EditorError::invalid_input("请提供 prev_project_path 或 prev_video_path"));
+    };
+
+    let curr_path = project
+        .last_render
+        .as_ref()
+        .map(|r| PathBuf::from(&r.output_path))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            project
+                .primary_video_track()
+                .and_then(|t| t.clips.first())
+                .and_then(|c| project.find_media(&c.media_id))
+                .map(|m| PathBuf::from(&m.path))
+                .filter(|p| p.is_file())
+        })
+        .ok_or_else(|| EditorError::not_found("未找到本集可试听成片或视频文件"))?;
+
+    let prev_meta = probe_media(&tools, &prev_path)?;
+    let prev_start_s = (prev_meta.duration_ms as f64 / 1000.0 - seconds).max(0.0);
+    let out_dir = data_root.join("scratch").join("auditions");
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| EditorError::io_error(format!("创建接缝试听目录失败: {e}")))?;
+    let out_path = out_dir.join(format!("join_{}.mp3", uuid::Uuid::new_v4().simple()));
+
+    let filter = format!(
+        "[0:a]aresample=24000,aformat=sample_fmts=fltp:channel_layouts=mono[a0];\
+         [1:a]aresample=24000,aformat=sample_fmts=fltp:channel_layouts=mono[a1];\
+         [a0][a1]concat=n=2:v=0:a=1[out]"
+    );
+    let out = super::ffmpeg::make_command(&tools.ffmpeg_bin)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{prev_start_s:.3}"), "-t", &format!("{seconds:.3}"), "-i"])
+        .arg(dunce::simplified(&prev_path))
+        .args(["-ss", "0", "-t", &format!("{seconds:.3}"), "-i"])
+        .arg(dunce::simplified(&curr_path))
+        .args(["-filter_complex", &filter, "-map", "[out]", "-ar", "24000", "-ac", "1", "-b:a", "48k"])
+        .arg(dunce::simplified(&out_path))
+        .output()
+        .map_err(|e| EditorError::io_error(format!("生成跨集接缝试听 MP3 失败: {e}")))?;
+    if !out.status.success() || !out_path.is_file() {
+        return Err(EditorError::io_error("生成跨集接缝试听失败（请确认两集均包含音轨）"));
+    }
+    let mut res = json!({
+        "output_path": dunce::simplified(&out_path).display().to_string(),
+        "prev_path": dunce::simplified(&prev_path).display().to_string(),
+        "curr_path": dunce::simplified(&curr_path).display().to_string(),
+        "seconds_each": seconds,
+        "duration_ms": (seconds * 2000.0).round() as u64
+    });
+    if params["include_base64"].as_bool() == Some(true) {
+        if let Ok(bytes) = std::fs::read(&out_path) {
+            use base64::Engine;
+            res["base64_mp3"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    Ok(res)
 }
 
 fn is_overlay_track_locked(project: &ProjectFile) -> bool {

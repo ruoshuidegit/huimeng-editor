@@ -22,12 +22,37 @@ type Scene = {
   local_silence_tail_ms?: number; local_silence_head_ms?: number;
   picks: { name: string; bpm: number | null; offset_ms: number; duration_ms: number }[];
 };
+interface MicroFlag {
+  code: string;
+  level: string;
+  start_ms: number;
+  end_ms: number;
+  reduce_db?: number;
+  message: string;
+}
 interface MusicAuditSummary {
   audible_bgm_coverage_ratio?: number;
   bgm_coverage_ratio?: number;
   unique_track_count?: number;
   passed?: boolean;
   anomalies?: { code: string; severity: string; message: string }[];
+  micro_flags?: MicroFlag[];
+}
+interface LibraryRootSummary {
+  path: string;
+  enabled: boolean;
+  policy: "auto_and_manual" | "highlight_and_manual_only";
+  label: string;
+}
+interface LocalLibraryStatus {
+  roots: LibraryRootSummary[];
+  total_music: number;
+  instrumental_count: number;
+  vocal_cn_count: number;
+  vocal_foreign_count: number;
+  paired_song_count: number;
+  excluded_sfx_count: number;
+  offline_count: number;
 }
 interface Plan {
   project_id: string;
@@ -72,6 +97,7 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
   const id = project?.project_id;
   const paths = useMemo(() => library && library.id === id ? library.paths : [], [library, id]);
   const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
+  const vocalPolicy = mix.vocal_policy || "auto";
 
   useEffect(() => {
     if (!project) return;
@@ -79,14 +105,14 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
     setLoading(true);
     setError("");
     const timer = window.setTimeout(() => {
-      invoke<Plan>("editor_music_plan", { paths, musicDensity: density }).then((next) => {
+      invoke<Plan>("editor_music_plan", { paths, musicDensity: density, vocalPolicy }).then((next) => {
         if (current && next.project_id === project.project_id && next.revision === project.revision) setPlan(next);
       }).catch((err) => {
         if (current) setError(publicErr(err, "无法分析当前素材，请重新选择配乐"));
       }).finally(() => { if (current) setLoading(false); });
     }, 80);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [project, paths, density, scan]);
+  }, [project, paths, density, vocalPolicy, scan]);
 
   const valid = plan && plan.project_id === id && plan.revision === project?.revision ? plan : null;
   const ducking = useMemo<Ducking>(() => {
@@ -181,19 +207,92 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
   const { plan, ducking, error, loading, pick } = state;
   const active = plan?.scenes.find((row) => time >= row.start_ms && time < row.end_ms) ?? plan?.scenes[0];
   const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
+  const vocalPolicy = mix.vocal_policy || "auto";
   const audit = plan?.music_audit;
   const missingMoods = plan?.library_coverage?.missing_moods ?? [];
+  const microFlags = audit?.micro_flags ?? [];
+  const [mapMode, setMapMode] = useState<"mood" | "duck">("mood");
+  const [libStatus, setLibStatus] = useState<LocalLibraryStatus | null>(null);
+  const [libBusy, setLibBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    invoke<LocalLibraryStatus>("editor_library_status")
+      .then((res) => { if (alive) setLibStatus(res); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [plan?.tracks]);
+
+  const mountFolder = async () => {
+    setLibBusy(true);
+    try {
+      const next = await invoke<LocalLibraryStatus | null>("editor_library_pick_and_add_root", {
+        policy: "auto_and_manual",
+      });
+      if (next) {
+        setLibStatus(next);
+        state.retry();
+      }
+    } catch (err) {
+      window.alert(publicErr(err, "挂载本地曲库失败"));
+    } finally {
+      setLibBusy(false);
+    }
+  };
+
+  const toggleRootPolicy = async (root: LibraryRootSummary) => {
+    setLibBusy(true);
+    try {
+      const nextPolicy =
+        root.policy === "auto_and_manual" ? "highlight_and_manual_only" : "auto_and_manual";
+      const next = await invoke<LocalLibraryStatus>("editor_library_configure", {
+        params: { action: "set_root_state", path: root.path, policy: nextPolicy },
+      });
+      setLibStatus(next);
+      state.retry();
+    } catch {
+      // ignore transient error
+    } finally {
+      setLibBusy(false);
+    }
+  };
+
+  const rescanLib = async () => {
+    setLibBusy(true);
+    try {
+      const next = await invoke<LocalLibraryStatus>("editor_library_configure", {
+        params: { action: "rescan" },
+      });
+      setLibStatus(next);
+      state.retry();
+    } finally {
+      setLibBusy(false);
+    }
+  };
+
+  const totalDurMs = Math.max(1, plan?.scenes.reduce((m, s) => Math.max(m, s.end_ms), 0) ?? 1);
+
   return <>
     <section className="hm-tool-card hm-story-panel">
-      <div className="hm-inspector-head"><h3>剧情配乐</h3><small>{loading ? "本机分析中…" : (plan?.tracks ?? 0) + " 首候选"}</small></div>
-      <label className="hm-field">配乐密度（与剪辑力度独立）
-        <select aria-label="配乐密度" value={density} disabled={busy || loading}
-          onChange={(e) => change({ music_density: e.target.value as MusicDensity })}>
-          {(Object.entries(musicDensityNames) as [MusicDensity, string][]).map(([k, label]) => (
-            <option key={k} value={k}>{label}</option>
-          ))}
-        </select>
-      </label>
+      <div className="hm-inspector-head"><h3>剧情配乐（纯配乐 + 高光歌曲）</h3><small>{loading ? "本机分析中…" : (plan?.tracks ?? 0) + " 首候选"}</small></div>
+      <div className="hm-time-pair">
+        <label className="hm-field">配乐密度
+          <select aria-label="配乐密度" value={density} disabled={busy || loading}
+            onChange={(e) => change({ music_density: e.target.value as MusicDensity })}>
+            {(Object.entries(musicDensityNames) as [MusicDensity, string][]).map(([k, label]) => (
+              <option key={k} value={k}>{label}</option>
+            ))}
+          </select>
+        </label>
+        <label className="hm-field">人声歌曲策略
+          <select aria-label="人声歌曲策略" value={vocalPolicy} disabled={busy || loading}
+            onChange={(e) => change({ vocal_policy: e.target.value })}>
+            <option value="auto">智能混排（高光/集尾可用歌）</option>
+            <option value="instrumental_only">仅纯器乐配乐</option>
+            <option value="prefer_songs_on_highlights">高光优先歌曲</option>
+          </select>
+        </label>
+      </div>
       {audit && (
         <small>
           覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
@@ -219,14 +318,50 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
             {(active.local_silence_tail_ms ?? 0) > 0 ? ` · 尾段留白 ${(active.local_silence_tail_ms! / 1000).toFixed(1)}s` : ""}
           </span>
         </div>
-        <div className="hm-story-map" role="group" aria-label="剧情情绪分段">
-          {plan?.scenes.map((row) => (
-            <button type="button" key={row.start_ms} title={formatDurationShort(row.start_ms) + " · " + row.emotion + " · " + row.name + " · " + row.evidence}
-              aria-label={formatDurationShort(row.start_ms) + " " + row.name} aria-pressed={row === active}
-              style={{flexGrow: row.end_ms - row.start_ms, "--strength": row.intensity} as CSSProperties}
-              onClick={() => seek(row.start_ms)} />
-          ))}
+        <div className="hm-action-pair" style={{ gap: 4 }}>
+          <button type="button" className={`hm-btn hm-btn-sm ${mapMode === "mood" ? "hm-btn-primary" : ""}`}
+            onClick={() => setMapMode("mood")}>情绪分段</button>
+          <button type="button" className={`hm-btn hm-btn-sm ${mapMode === "duck" ? "hm-btn-primary" : ""}`}
+            onClick={() => setMapMode("duck")}>对白闪避梯形图</button>
         </div>
+        {mapMode === "mood" ? (
+          <div className="hm-story-map" role="group" aria-label="剧情情绪分段">
+            {plan?.scenes.map((row) => (
+              <button type="button" key={row.start_ms} title={formatDurationShort(row.start_ms) + " · " + row.emotion + " · " + row.name + " · " + row.evidence}
+                aria-label={formatDurationShort(row.start_ms) + " " + row.name} aria-pressed={row === active}
+                style={{flexGrow: row.end_ms - row.start_ms, "--strength": row.intensity} as CSSProperties}
+                onClick={() => seek(row.start_ms)} />
+            ))}
+          </div>
+        ) : (
+          <svg viewBox="0 0 240 42" style={{ width: "100%", height: 42, background: "#0f131a", borderRadius: 6 }} aria-label="对白闪避梯形图">
+            <rect x="0" y="0" width="240" height="42" fill="transparent" />
+            {ducking.spans.map(([a, b], i) => {
+              const x0 = Math.max(0, ((a - ducking.attack_ms) / totalDurMs) * 240);
+              const x1 = Math.max(x0, (a / totalDurMs) * 240);
+              const x2 = Math.min(240, (b / totalDurMs) * 240);
+              const x3 = Math.min(240, ((b + ducking.release_ms) / totalDurMs) * 240);
+              const dropY = 8 + (1 - ducking.gain) * 26;
+              return (
+                <path
+                  key={`${i}-${a}`}
+                  d={`M${x0.toFixed(1)},8 L${x1.toFixed(1)},${dropY.toFixed(1)} L${x2.toFixed(1)},${dropY.toFixed(1)} L${x3.toFixed(1)},8 Z`}
+                  fill="rgba(117,228,192,0.22)"
+                  stroke="#75e4c0"
+                  strokeWidth="1"
+                />
+              );
+            })}
+            <line
+              x1={Math.min(240, (time / totalDurMs) * 240)}
+              x2={Math.min(240, (time / totalDurMs) * 240)}
+              y1="0"
+              y2="42"
+              stroke="#fff"
+              strokeWidth="1"
+            />
+          </svg>
+        )}
         <div className="hm-story-range">
           <span>{formatDurationShort(active.start_ms)} – {formatDurationShort(active.end_ms)}</span>
           <span>{plan?.scenes.length} 个情绪段</span>
@@ -237,20 +372,62 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
             <small title={active.picks[0].bpm ? `${active.picks[0].bpm} BPM` : undefined}>
               从 {formatDurationShort(active.picks[0].offset_ms)} 起
             </small>
-          </> : <small>选择本地曲目，按情绪、速度和强弱匹配。</small>}
+          </> : <small>选择本地曲目，或挂载本地音乐/歌曲库目录。</small>}
         </div>
       </>}
+      {microFlags.length > 0 && (
+        <details className="hm-media-fold">
+          <summary>20ms 微观声学体检（{microFlags.length} 处待复听）</summary>
+          <ul style={{ listStyle: "none", margin: "6px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+            {microFlags.slice(0, 12).map((fl, i) => (
+              <li key={`${fl.code}-${fl.start_ms}-${i}`} style={{ fontSize: 11, color: fl.level === "high" ? "#fda4af" : "#fcd34d" }}>
+                <button type="button" className="hm-link-btn" onClick={() => seek(fl.start_ms)}>
+                  {formatDurationShort(fl.start_ms)}
+                </button>{" "}
+                {fl.message}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {error && <div className="hs-warning" role="alert">{error} <button type="button" className="hm-link-btn" onClick={state.retry}>重试</button></div>}
       <div className="hm-action-pair">
-        <button type="button" className="hm-btn hm-flex-1" onClick={pick} disabled={busy || loading}><Icon name="folder" size={14} />选择曲库</button>
+        <button type="button" className="hm-btn hm-flex-1" onClick={pick} disabled={busy || loading}><Icon name="folder" size={14} />临时选曲</button>
         <button type="button" className="hm-btn hm-btn-primary hm-flex-1" onClick={apply}
-          title="按情绪重排未静音的配乐，保留原始文件，可撤销"
+          title="按情绪重排 A3 配乐与高光歌曲（不加音效），可撤销"
           disabled={!plan?.tracks || !plan.scenes.some(s => s.picks.length > 0) || busy || loading || locked || !!error}>应用匹配</button>
       </div>
-      <small>{locked ? "请先解锁配乐片段" : plan?.tracks === 1 ? "按强弱选段，应用后可撤销" : "应用后会重排配乐，可撤销"}
-        {state.paths.length > 0 && <button type="button" className="hm-link-btn" onClick={state.reset}>用当前轨道</button>}
+      <small>{locked ? "请先解锁配乐片段" : plan?.tracks === 1 ? "按强弱选段，应用后可撤销" : "仅自动排布 A3 配乐与歌曲，不加音效"}
+        {state.paths.length > 0 && <button type="button" className="hm-link-btn" onClick={state.reset}>用曲库</button>}
       </small>
     </section>
+    <details className="hm-media-fold">
+      <summary>本地持久化曲库{libStatus ? `（纯配乐 ${libStatus.instrumental_count} · 歌曲 ${libStatus.vocal_cn_count + libStatus.vocal_foreign_count}）` : ""}</summary>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, fontSize: 11 }}>
+        {libStatus && (
+          <small>
+            已过滤音效 {libStatus.excluded_sfx_count} 条 · 成对伴奏 {libStatus.paired_song_count} 组
+            {libStatus.offline_count > 0 ? ` · 离线 ${libStatus.offline_count} 条` : ""}
+          </small>
+        )}
+        {libStatus?.roots?.map((r) => (
+          <div key={r.path} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span className="hm-ellipsis" title={r.path}>{r.label || r.path}</span>
+            <button type="button" className="hm-btn hm-btn-sm" disabled={libBusy} onClick={() => void toggleRootPolicy(r)}>
+              {r.policy === "auto_and_manual" ? "主力" : "仅高光"}
+            </button>
+          </div>
+        ))}
+        <div className="hm-action-pair">
+          <button type="button" className="hm-btn hm-btn-sm hm-flex-1" disabled={libBusy} onClick={() => void mountFolder()}>
+            ＋ 挂载目录
+          </button>
+          <button type="button" className="hm-btn hm-btn-sm" disabled={libBusy} onClick={() => void rescanLib()}>
+            重扫
+          </button>
+        </div>
+      </div>
+    </details>
     <details className="hm-media-fold">
       <summary>高级 · 对白避让</summary>
       <DuckControls curve={ducking} mix={mix} time={time} busy={busy} change={change} />

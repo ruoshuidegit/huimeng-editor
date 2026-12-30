@@ -79,12 +79,15 @@ pub fn mcp_tools_spec() -> Value {
         },
         {
             "name": "hm_media_extract_frames",
-            "description": "按真实镜头切点抽取带 9 宫格安全区标尺（UL/TC/UR/ML/C/MR/LL/BC/LR）的接触表 PNG，供 Agent 视觉查穿帮与选择避脸花字锚点。",
+            "description": "按真实镜头切点抽取带 9 宫格安全区标尺的接触表 PNG；传 start_ms/end_ms 时改为局部 1–8 fps 加密抽帧（<=15s 窗），供精卡动作与表情反转。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_path": { "type": "string" },
                     "max_frames": { "type": "integer", "minimum": 1, "maximum": 48, "description": "最大抽取镜头数，默认 16" },
+                    "start_ms": { "type": "integer", "minimum": 0 },
+                    "end_ms": { "type": "integer", "minimum": 100 },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 8 },
                     "out_dir": { "type": "string", "description": "可选：输出目录" }
                 },
                 "additionalProperties": false
@@ -499,12 +502,16 @@ pub fn mcp_tools_spec() -> Value {
         },
         {
             "name": "hm_music_plan",
-            "description": "按全剧情绪曲线、声音三层分离与独立配乐密度（diegetic_only/restrained/standard/dense/adaptive）离线规划剧情配乐，自动纠偏过度 silence，输出曲库分析、缺失曲风与配乐审计。",
+            "description": "按全剧情绪曲线、对白密度与独立配乐密度规划 A3 配乐与高光/集尾歌曲（绝不自动加音效），输出曲库分析、缺失曲风与 20ms 微观体检。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_path": { "type": "string" },
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "vocal_policy": { "type": "string", "enum": ["auto", "instrumental_only", "prefer_songs_on_highlights"] },
+                    "series_id": { "type": "string" },
+                    "episode_index": { "type": "integer", "minimum": 1 },
+                    "continue_tail": { "type": "boolean" },
                     "music_dir": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } }
                 },
@@ -513,7 +520,7 @@ pub fn mcp_tools_spec() -> Value {
         },
         {
             "name": "hm_music_arrange",
-            "description": "按情绪曲线与独立配乐密度将多种情绪曲目自动编排写入 A3 轨道并同步更新 score_plan（保留原文件、可撤销），同时返回自动配乐结果验收审计。",
+            "description": "按情绪曲线、配乐密度与人声策略将纯配乐/高光歌曲自动编排写入 A3（绝不自动加音效、可撤销），并记录跨集连续性账本与 20ms 微观体检。",
             "inputSchema": {
                 "type": "object",
                 "required": ["expected_revision"],
@@ -521,8 +528,57 @@ pub fn mcp_tools_spec() -> Value {
                     "project_path": { "type": "string" },
                     "expected_revision": { "type": "integer", "minimum": 0 },
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "vocal_policy": { "type": "string", "enum": ["auto", "instrumental_only", "prefer_songs_on_highlights"] },
+                    "series_id": { "type": "string" },
+                    "episode_index": { "type": "integer", "minimum": 1 },
+                    "continue_tail": { "type": "boolean" },
                     "music_dir": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_library_search",
+            "description": "在本地持久化音乐/歌曲库中检索纯器乐 BGM 或高光歌曲（自动剔除音效目录与 <15s 短音，支持否定词如“不要电音”与题材联想）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "style": { "type": "string" },
+                    "mood": { "type": "string" },
+                    "vocal_filter": { "type": "string", "enum": ["all", "instrumental", "vocal", "vocal_chinese", "vocal_foreign"] },
+                    "era": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_library_audition",
+            "description": "将多条本地音库候选（格式 bank_id@offset_ms）各切 seconds 秒并插入 0.5s 间隔拼成一条轻量 MP3，供一次试听比选。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                    "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 12 },
+                    "seconds": { "type": "number", "minimum": 1, "maximum": 30 },
+                    "include_base64": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_audio_audition_join",
+            "description": "将上一集末尾 seconds 秒与本集开头 seconds 秒拼接成一条轻量 MP3，供复听跨集配乐过渡。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "prev_project_path": { "type": "string" },
+                    "prev_video_path": { "type": "string" },
+                    "seconds": { "type": "number", "minimum": 1, "maximum": 30 },
+                    "include_base64": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -619,6 +675,9 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_music_audit" => Some("music.audit"),
         "hm_score_auto_plan" => Some("score.auto_plan"),
         "hm_review_resolve" => Some("review.resolve"),
+        "hm_library_search" => Some("library.search"),
+        "hm_library_audition" => Some("library.audition"),
+        "hm_audio_audition_join" => Some("audio.audition_join"),
         _ => None,
     }
 }
@@ -780,7 +839,10 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 38);
+        assert_eq!(tools.len(), 41);
+        assert!(tools.iter().any(|t| t["name"] == "hm_library_search"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_library_audition"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_audio_audition_join"));
         assert!(!tools.iter().any(|t| t["name"] == "hm_dub_generate"));
         assert!(tools.iter().any(|t| t["name"] == "hm_score_submit"));
         assert!(tools.iter().any(|t| t["name"] == "hm_subtitle_import"));

@@ -1977,7 +1977,7 @@ pub async fn editor_pick_music_pool(
 #[tauri::command]
 pub async fn editor_music_plan(
     window: WebviewWindow, state: State<'_, EditorBridgeState>, paths: Vec<String>,
-    music_density: Option<String>,
+    music_density: Option<String>, vocal_policy: Option<String>,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
@@ -1985,6 +1985,9 @@ pub async fn editor_music_plan(
         let mut params = json!({"paths": paths});
         if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
             params["music_density"] = json!(d);
+        }
+        if let Some(vp) = vocal_policy.filter(|s| !s.trim().is_empty()) {
+            params["vocal_policy"] = json!(vp);
         }
         run_active_rpc(&server, "music.plan", params, false).map(|r| r.data)
     }).await.map_err(|e| format!("配乐分析异常: {e}"))?
@@ -1994,6 +1997,7 @@ pub async fn editor_music_plan(
 pub async fn editor_arrange_music(
     window: WebviewWindow, state: State<'_, EditorBridgeState>, paths: Vec<String>,
     project_id: String, expected_revision: u64, music_density: Option<String>,
+    vocal_policy: Option<String>,
 ) -> Result<EditorActionResult, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
@@ -2004,8 +2008,85 @@ pub async fn editor_arrange_music(
         if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
             params["music_density"] = json!(d);
         }
+        if let Some(vp) = vocal_policy.filter(|s| !s.trim().is_empty()) {
+            params["vocal_policy"] = json!(vp);
+        }
         run_active_rpc(&server, "music.arrange", params, true)
     }).await.map_err(|e| format!("配乐铺轨异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_library_status(window: WebviewWindow) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::editor_core::sound_library::status_summary_json().map_err(map_editor_err)
+    })
+    .await
+    .map_err(|e| format!("读取本地音库状态异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_library_pick_and_add_root(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    policy: Option<String>,
+) -> Result<Option<Value>, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = app
+            .dialog()
+            .file()
+            .set_title("选择本地音乐 / 歌曲库目录（只读零拷贝挂载）")
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let path = folder
+            .into_path()
+            .map_err(|_| "无法解析所选目录".to_owned())?;
+        let path_str = dunce::simplified(&path).display().to_string();
+        let params = json!({
+            "action": "add_root",
+            "path": path_str,
+            "policy": policy.unwrap_or_else(|| "auto_and_manual".to_string())
+        });
+        run_active_rpc(&server, "library.configure", params, false)
+            .map(|r| Some(r.data))
+    })
+    .await
+    .map_err(|e| format!("挂载本地音库异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_library_configure(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    params: Value,
+) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(&server, "library.configure", params, false).map(|r| r.data)
+    })
+    .await
+    .map_err(|e| format!("更新本地音库配置异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_library_search(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    params: Value,
+) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(&server, "library.search", params, false).map(|r| r.data)
+    })
+    .await
+    .map_err(|e| format!("检索本地音库异常: {e}"))?
 }
 
 #[tauri::command]

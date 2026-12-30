@@ -507,6 +507,8 @@ export interface AudioMixSettings {
   music_duck: boolean;
   music_duck_db: number;
   music_release_ms: number;
+  vocal_policy?: string | null;
+  bgm_vocal_pocket_eq?: boolean | null;
   original_volume: number;
   dub_volume: number;
   bgm_volume: number;
@@ -1139,6 +1141,7 @@ export default function LocalEditor() {
     chunks: Array<{ index: number; start_ms: number; end_ms: number }>;
   } | null>(null);
   const [stemsFormat, setStemsFormat] = useState<"wav" | "mp3">("wav");
+  const [stemsMode, setStemsMode] = useState<"full_zip" | "jianying_bgm">("full_zip");
   const [stemsApplyDucking, setStemsApplyDucking] = useState<boolean>(true);
   const [stemsIncludeSubtitles, setStemsIncludeSubtitles] = useState<boolean>(true);
   const [clipsZipIncludeAudio, setClipsZipIncludeAudio] = useState<boolean>(true);
@@ -1629,9 +1632,14 @@ export default function LocalEditor() {
           auditionMode === "mix" && !origMuted && effectiveMix.duck_original_on_dub
             ? evalSmoothDuckFactor(dubClips, atMs, effectiveMix.duck_gain)
             : 1.0;
+        const lufsMeasured = project?.last_analysis?.measured_lufs;
+        const origLoudnessTrim =
+          lufsMeasured != null && lufsMeasured > -15.5
+            ? Math.pow(10, Math.max(-6, -16 - lufsMeasured) / 20)
+            : 1.0;
         const gain =
           auditionMode === "original"
-            ? (activeClip?.volume ?? 1.0)
+            ? (activeClip?.volume ?? 1.0) * (vTrack?.volume ?? 1.0) * effectiveMix.original_volume * origLoudnessTrim
             : (activeClip?.volume ?? 1.0) *
               (vTrack?.volume ?? 1.0) *
               effectiveMix.original_volume *
@@ -1669,13 +1677,12 @@ export default function LocalEditor() {
       }
 
       for (const clip of audioClips) {
-        const effMuted =
-          auditionMode === "original" ||
-          resolveEffectiveAudioMuted(project?.audio_tracks, clip.track_id, clip.muted);
+        const trackMuted = resolveEffectiveAudioMuted(project?.audio_tracks, clip.track_id, clip.muted);
+        const blindMuted = auditionMode === "original";
         const isActive =
-          !effMuted && atMs >= clip.start_ms && atMs < clip.start_ms + clip.duration_ms;
+          !trackMuted && atMs >= clip.start_ms && atMs < clip.start_ms + clip.duration_ms;
         const isUpcoming =
-          playing && !effMuted && clip.start_ms > atMs && clip.start_ms <= atMs + 2500;
+          playing && !trackMuted && clip.start_ms > atMs && clip.start_ms <= atMs + 2500;
         let el = pool.get(clip.clip_id);
 
         if (!isActive && !isUpcoming) {
@@ -1702,7 +1709,9 @@ export default function LocalEditor() {
               : (project?.audio_tracks?.find((t) => t.track_id === clip.track_id)?.volume ?? 1);
         const envGain = evalGainEnvelope(clip, Math.max(0, atMs - clip.start_ms));
         const dialogueGain = clip.track_id === "a3" ? autoLevel(ducking, atMs) : 1;
-        el.volume = Math.max(0, Math.min(1, clip.volume * envGain * trackGain * dialogueGain));
+        // 盲切原声时保持音频管线静音续播（不 pause），切回混音实现零卡顿瞬时切换
+        el.muted = blindMuted;
+        el.volume = blindMuted ? 0 : Math.max(0, Math.min(1, clip.volume * envGain * trackGain * dialogueGain));
         const spd = Math.max(0.25, Math.min(4, clip.speed || 1));
         if (Math.abs(el.playbackRate - spd) > 0.01) {
           el.playbackRate = spd;
@@ -3014,6 +3023,11 @@ export default function LocalEditor() {
         toggleLoopPlayback();
         return;
       }
+      if ((e.key === "c" || e.key === "C") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setAuditionMode((prev) => (prev === "original" ? "mix" : "original"));
+        return;
+      }
       if ((e.key === "[" || e.key.toLowerCase() === "i") && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         handleSetLoopIn();
@@ -3521,9 +3535,10 @@ export default function LocalEditor() {
       invoke<EditorActionResult>("editor_arrange_music", {
         projectId: project.project_id, expectedRevision: project.revision, paths: music.paths,
         musicDensity: effectiveMix.music_density ?? epScoreDensity,
+        vocalPolicy: effectiveMix.vocal_policy ?? "auto",
       }), (res) => {
         setSelection(null);
-        applyResult(res, "已根据剧情与人物情绪排布 A3 · ⌘Z 可撤销");
+        applyResult(res, "已根据剧情与人物情绪排布 A3（不含音效）· ⌘Z 可撤销");
       });
   }
 
@@ -3857,6 +3872,7 @@ export default function LocalEditor() {
       () =>
         invoke<EditorActionResult>("editor_export_stems", {
           params: {
+            mode: stemsMode,
             format: stemsFormat,
             apply_ducking: stemsApplyDucking,
             include_subtitles: stemsIncludeSubtitles,
@@ -5635,6 +5651,17 @@ export default function LocalEditor() {
                       <p className="hm-muted-note">
                         本地打包原声、工程中已有的音频轨道、完整混音及 SRT 字幕与清单。
                       </p>
+                      <label className="hm-field" htmlFor="stems-mode-select">
+                        <span>交付模式</span>
+                        <select
+                          id="stems-mode-select"
+                          value={stemsMode}
+                          onChange={(e) => setStemsMode(e.target.value as "full_zip" | "jianying_bgm")}
+                        >
+                          <option value="full_zip">全轨工程包 ZIP（原声 + 配音 + 配乐 + 字幕）</option>
+                          <option value="jianying_bgm">剪映增量单轨 BGM（零帧对齐 + 原片增益说明）</option>
+                        </select>
+                      </label>
                       <label className="hm-field" htmlFor="stems-format-select">
                         <span>分轨音频格式</span>
                         <select
@@ -5941,6 +5968,7 @@ export default function LocalEditor() {
                     projectPath={projectPath}
                     notes={project.review_notes || []}
                     playheadMs={playheadMs}
+                    totalDurationMs={totalDurationMs}
                     defaultRange={loopEnabled && loopRange ? loopRange : null}
                     defaultTarget={
                       selection && "id" in selection
@@ -5950,6 +5978,70 @@ export default function LocalEditor() {
                     quickOpen={quickNoteOpen}
                     onCloseQuick={() => setQuickNoteOpen(false)}
                     onJumpMs={(ms) => seekToTimelineMs(ms)}
+                    onApplyExecutableNotes={async (items) => {
+                      if (!project) return;
+                      await runAction("秒级应用配乐批注", async () => {
+                        let currentProj = project;
+                        let lastRes: EditorActionResult | null = null;
+                        for (const { note, action } of items) {
+                          const overlapping = (currentProj.audio_clips || []).filter(
+                            (c) =>
+                              c.track_id === "a3" &&
+                              !c.locked &&
+                              c.start_ms < action.endMs &&
+                              c.start_ms + c.duration_ms > action.startMs,
+                          );
+                          for (const clip of overlapping) {
+                            if (action.kind === "bgm_shift_ms") {
+                              const nextStart = Math.max(0, clip.start_ms + action.deltaMs);
+                              lastRes = await invoke<EditorActionResult>("editor_trim_audio_clip", {
+                                clipId: clip.clip_id,
+                                newStartMs: nextStart,
+                                newSourceInMs: clip.source_in_ms,
+                                newDurationMs: clip.duration_ms,
+                                projectId: currentProj.project_id,
+                                expectedRevision: currentProj.revision,
+                              });
+                              currentProj = lastRes.project;
+                            } else {
+                              const factor = action.kind === "bgm_mute_range" ? 0 : Math.pow(10, action.deltaDb / 20);
+                              const relS = Math.max(0, action.startMs - clip.start_ms);
+                              const relE = Math.min(clip.duration_ms, action.endMs - clip.start_ms);
+                              const basePts = [...(clip.gain_points || [])].filter(
+                                (p) => p.time_ms < relS || p.time_ms > relE,
+                              );
+                              const ramp = 60;
+                              basePts.push({ time_ms: Math.max(0, relS - ramp), level: 1 });
+                              basePts.push({ time_ms: relS, level: Math.max(0, Math.min(2, factor)) });
+                              basePts.push({ time_ms: relE, level: Math.max(0, Math.min(2, factor)) });
+                              basePts.push({ time_ms: Math.min(clip.duration_ms, relE + ramp), level: 1 });
+                              basePts.sort((a, b) => a.time_ms - b.time_ms);
+                              const deduped: typeof basePts = [];
+                              for (const pt of basePts) {
+                                if (deduped.length && deduped[deduped.length - 1].time_ms === pt.time_ms) {
+                                  deduped[deduped.length - 1] = pt;
+                                } else {
+                                  deduped.push(pt);
+                                }
+                              }
+                              lastRes = await invoke<EditorActionResult>("editor_set_audio_envelope", {
+                                clipId: clip.clip_id,
+                                gainPoints: deduped.slice(0, 32),
+                              });
+                              currentProj = lastRes.project;
+                            }
+                          }
+                          lastRes = await invoke<EditorActionResult>("editor_review_resolve", {
+                            noteId: note.note_id,
+                            status: "addressed",
+                          });
+                          currentProj = lastRes.project;
+                        }
+                        return lastRes;
+                      }, (res) => {
+                        if (res) applyResult(res, `已秒级应用 ${items.length} 条配乐意见`);
+                      });
+                    }}
                     onAddNote={async (payload) => {
                       await runAction(
                         "保存审片批注",

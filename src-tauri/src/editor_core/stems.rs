@@ -339,6 +339,7 @@ fn render_audio_track_stem(
     tools: &FfmpegTools,
     clips: &[AudioClip],
     ducking: &super::dialogue::Ducking,
+    mix: &super::model::AudioMixSettings,
     track_vol: f64,
     total_s: f64,
     script_path: &Path,
@@ -389,6 +390,11 @@ fn render_audio_track_stem(
         let vol = (clip.volume * track_vol).clamp(0.0, 5.0);
         let rendered_dur_s = ((src_end - src_start) / clip.speed.max(0.1)).max(0.01);
         let mut auto_filter = build_audio_automation_filter(clip, rendered_dur_s);
+        let has_speech_overlap = ducking
+            .spans
+            .iter()
+            .any(|&(s, e)| s < clip.end_ms() && e > clip.start_ms);
+        auto_filter.push_str(super::dialogue::bgm_eq_prefix(clip, mix, has_speech_overlap));
         auto_filter.push_str(&ducking.filter(clip));
         let delay = if clip.start_ms > 0 {
             format!(",adelay={}:all=1", clip.start_ms)
@@ -701,6 +707,17 @@ pub fn export_project_stems(
             "不支持的分轨格式 {format}，仅支持 wav / mp3"
         )));
     }
+    let mode = params["mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("full_zip")
+        .to_ascii_lowercase();
+    if mode != "full_zip" && mode != "jianying_bgm" {
+        return Err(EditorError::invalid_input(format!(
+            "不支持的分轨导出模式 {mode}，仅支持 full_zip / jianying_bgm"
+        )));
+    }
     let apply_ducking = params["apply_ducking"].as_bool().unwrap_or(true);
     let include_subtitles = params["include_subtitles"].as_bool().unwrap_or(true);
     let target_lufs = params["target_lufs"]
@@ -708,10 +725,15 @@ pub fn export_project_stems(
         .unwrap_or(project.target_lufs)
         .clamp(-30.0, -5.0);
 
+    let suffix = if mode == "jianying_bgm" {
+        "jianying_bgm"
+    } else {
+        "stems"
+    };
     let default_zip = project_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{}_stems.zip", sanitize_stem_prefix(&project.name)));
+        .join(format!("{}_{suffix}.zip", sanitize_stem_prefix(&project.name)));
     let zip_path = params["output_path"]
         .as_str()
         .map(str::trim)
@@ -765,7 +787,7 @@ pub fn export_project_stems(
         let mut rendered_audio_stems: Vec<(String, String, PathBuf)> = Vec::new();
 
         // 1. A1 Original Video Audio Stem
-        let (a1_muted, a1_vol, _) = super::model::effective_audio_track_state(project, "a1");
+        let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
         let original_name = format!("01_A1_原声.{format}");
         let original_out = stems_dir.join(&original_name);
         if !a1_muted
@@ -788,8 +810,123 @@ pub fn export_project_stems(
         } else {
             super::dialogue::Ducking::new(&mix, vec![], 0)
         };
+
+        if mode == "jianying_bgm" {
+            let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
+            let bgm_name = format!("01_全长配乐_BGM.{format}");
+            let bgm_out = stems_dir.join(&bgm_name);
+            if a3_muted
+                || a3_vol <= 0.001
+                || !render_audio_track_stem(
+                    tools,
+                    &bgm_clips,
+                    &ducking,
+                    &mix,
+                    a3_vol,
+                    total_s,
+                    &stems_dir.join("a3_jy.filter"),
+                    &format,
+                    &bgm_out,
+                )?
+            {
+                return Err(EditorError::invalid_input("当前工程 A3 没有可导出的配乐片段（或已被静音）"));
+            }
+            let (size_bytes, _, sha256) = stream_file_hashes(&bgm_out)?;
+            let mut probe_cmd = make_command(&tools.ffmpeg_bin);
+            probe_cmd
+                .args(["-hide_banner", "-nostats", "-i"])
+                .arg(&bgm_out)
+                .args(["-af", "loudnorm=I=-18:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"]);
+            let bgm_stats = probe_cmd
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| super::ffmpeg::parse_loudnorm_stats(&String::from_utf8_lossy(&o.stderr)));
+            let bgm_lufs = bgm_stats.as_ref().map(|s| s.input_i);
+            let bgm_tp = bgm_stats.as_ref().map(|s| s.input_tp);
+            let rec_orig_db = match project.last_analysis.as_ref().and_then(|a| a.measured_true_peak_dbtp) {
+                Some(tp) if tp > -1.35 => (-1.35 - tp).clamp(-18.0, 0.0),
+                _ => 0.0,
+            };
+            let readme = format!(
+                "慧梦本地剪辑 · 剪映增量单轨配乐导入说明\n\
+                 ==========================================\n\
+                 工程名称：{}\n\
+                 总时长：{:.3} 秒（48 kHz 双声道，第 0 帧零偏移对齐）\n\
+                 配乐文件：{bgm_name}\n\
+                 配乐实测响度：{}\n\
+                 配乐实测真峰值：{}\n\
+                 \n\
+                 使用步骤：\n\
+                 1. 在剪映中保留原视频音轨（勿关闭原声），建议将原视频音量设为 {:.1} dB；\n\
+                 2. 将 {bgm_name} 拖入音频轨并对齐时间线 00:00.000，音量保持 0 dB；\n\
+                 3. 本单轨已内置对白避让、人声频段让位 EQ 与首尾淡入淡出，仅遵守轨道 Mute（预览 Solo 不影响导出）。\n",
+                project.name,
+                total_s,
+                bgm_lufs.map(|v| format!("{v:.1} LUFS")).unwrap_or_else(|| "未知".into()),
+                bgm_tp.map(|v| format!("{v:.1} dBTP")).unwrap_or_else(|| "未知".into()),
+                rec_orig_db
+            );
+            let readme_bytes = readme.into_bytes();
+            let r_sha = hex::encode(Sha256::digest(&readme_bytes));
+            let r_sz = readme_bytes.len() as u64;
+            let report_entries = vec![
+                StemFileEntry {
+                    filename: bgm_name.clone(),
+                    kind: "a3_bgm".to_string(),
+                    size_bytes,
+                    sha256,
+                },
+                StemFileEntry {
+                    filename: "剪映导入说明.txt".to_string(),
+                    kind: "jianying_guide".to_string(),
+                    size_bytes: r_sz,
+                    sha256: r_sha,
+                },
+            ];
+            let manifest_val = json!({
+                "mode": "jianying_bgm",
+                "project_id": project.project_id,
+                "project_name": project.name,
+                "revision": project.revision,
+                "duration_ms": total_ms,
+                "format": format,
+                "recommended_original_db": rec_orig_db,
+                "bgm_lufs": bgm_lufs,
+                "bgm_true_peak_dbtp": bgm_tp,
+                "apply_ducking": apply_ducking,
+                "exported_at": now_iso(),
+                "stems": report_entries
+            });
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest_val)
+                .map_err(|e| EditorError::io_error(format!("序列化清单失败: {e}")))?;
+            let zip_entries = vec![
+                ZipEntry {
+                    name: bgm_name,
+                    source: ZipSource::File(bgm_out),
+                },
+                ZipEntry {
+                    name: "剪映导入说明.txt".to_string(),
+                    source: ZipSource::Bytes(readme_bytes),
+                },
+                ZipEntry {
+                    name: "stems_manifest.json".to_string(),
+                    source: ZipSource::Bytes(manifest_bytes),
+                },
+            ];
+            let total_size_bytes = write_stored_zip(&zip_path, &zip_entries)?;
+            let clean_zip = dunce::simplified(&zip_path).display().to_string();
+            return Ok(StemsExportReport {
+                zip_path: clean_zip,
+                format,
+                total_size_bytes,
+                stem_count: report_entries.len(),
+                stems: report_entries,
+            });
+        }
+
         // 2. A2 Dubbing Stem
-        let (a2_muted, a2_vol, _) = super::model::effective_audio_track_state(project, "a2");
+        let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
         let dub_name = format!("02_A2_配音.{format}");
         let dub_out = stems_dir.join(&dub_name);
         if !a2_muted
@@ -798,6 +935,7 @@ pub fn export_project_stems(
                 tools,
                 &dub_clips,
                 &ducking,
+                &mix,
                 a2_vol,
                 total_s,
                 &stems_dir.join("a2.filter"),
@@ -808,8 +946,8 @@ pub fn export_project_stems(
             rendered_audio_stems.push((dub_name, "a2_dubbing".to_string(), dub_out));
         }
 
-        // 3. A3 BGM Stem (with 32-keypoint Auto-Mix + fades)
-        let (a3_muted, a3_vol, _) = super::model::effective_audio_track_state(project, "a3");
+        // 3. A3 BGM Stem (with 32-keypoint Auto-Mix + fades + vocal pocket EQ)
+        let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
         let bgm_name = format!("03_A3_BGM配乐.{format}");
         let bgm_out = stems_dir.join(&bgm_name);
         if !a3_muted
@@ -818,6 +956,7 @@ pub fn export_project_stems(
                 tools,
                 &bgm_clips,
                 &ducking,
+                &mix,
                 a3_vol,
                 total_s,
                 &stems_dir.join("a3.filter"),
@@ -833,7 +972,7 @@ pub fn export_project_stems(
             ("a5", format!("05_A5_动作拟音.{format}"), "a5_sfx_action"),
             ("a6", format!("06_A6_剧情提示音.{format}"), "a6_sfx_cue"),
         ] {
-            let (muted, vol, _) = super::model::effective_audio_track_state(project, tid);
+            let (muted, vol, _) = super::model::effective_audio_track_export_state(project, tid);
             if muted || vol <= 0.001 {
                 continue;
             }
@@ -859,6 +998,7 @@ pub fn export_project_stems(
                 tools,
                 &extra_clips,
                 &ducking,
+                &mix,
                 vol,
                 total_s,
                 &stems_dir.join(format!("{tid}.filter")),
@@ -1577,5 +1717,79 @@ mod tests {
             bgm_track["segments"][0]["target_timerange"]["start"].as_u64(),
             Some(1_600_000)
         );
+    }
+
+    #[test]
+    fn jianying_bgm_mode_exports_single_bgm_and_ignores_monitor_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = match super::super::ffmpeg::resolve_ffmpeg_tools() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let vid = dir.path().join("src.mp4");
+        let bgm = dir.path().join("bgm.wav");
+        assert!(make_command(&tools.ffmpeg_bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=160x120:r=25:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2", "-shortest"])
+            .arg(&vid)
+            .status()
+            .unwrap()
+            .success());
+        assert!(make_command(&tools.ffmpeg_bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=330:d=2"])
+            .arg(&bgm)
+            .status()
+            .unwrap()
+            .success());
+        let asset = super::super::ffmpeg::probe_media(&tools, &vid).unwrap();
+        let mut proj = super::super::model::init_project_from_media(Some("jy_test".into()), asset);
+        let proj_path = dir.path().join("jy.hmproj.json");
+        // 将 A1 设为预览 Solo，导出时绝对不得因此把 A3 配乐静音
+        proj.audio_tracks.push(super::super::model::AudioTrackMeta {
+            track_id: "a1".into(),
+            name: "原声".into(),
+            role: "original".into(),
+            muted: false,
+            solo: true,
+            locked: false,
+            volume: 1.0,
+        });
+        proj.audio_clips.push(AudioClip {
+            clip_id: "bgm1".into(),
+            track_id: "a3".into(),
+            label: "主旋律".into(),
+            path: bgm.display().to_string(),
+            start_ms: 0,
+            duration_ms: 2_000,
+            source_in_ms: 0,
+            source_duration_ms: 2_000,
+            speed: 1.0,
+            volume: 0.8,
+            muted: false,
+            locked: false,
+            fade_in_ms: 100,
+            fade_out_ms: 150,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: Some("dramatic_bgm:suspense".into()),
+            waveform_peaks: vec![],
+        });
+        let zip_path = dir.path().join("jy_bgm.zip");
+        let rep = export_project_stems(
+            &tools,
+            &mut proj,
+            &proj_path,
+            &dir.path().join("work"),
+            &json!({ "mode": "jianying_bgm", "format": "wav", "output_path": zip_path.display().to_string() }),
+        )
+        .unwrap();
+        assert!(zip_path.is_file());
+        assert_eq!(rep.stems.len(), 2);
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let zip_text = String::from_utf8_lossy(&zip_bytes);
+        assert!(zip_text.contains("01_全长配乐_BGM.wav"));
+        assert!(zip_text.contains("剪映导入说明.txt"));
+        assert!(zip_text.contains("\"mode\": \"jianying_bgm\""));
     }
 }

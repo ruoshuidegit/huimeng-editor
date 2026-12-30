@@ -575,6 +575,40 @@ pub fn extract_contact_sheets(
     Ok((sheet_infos, tile_records))
 }
 
+/// 局部时间窗加密抽帧（默认 8fps，窗口 <= 15s / 最多 48 帧），供精卡动作与情绪反转切点。
+pub fn extract_dense_window_sheet(
+    tools: &FfmpegTools,
+    project: &ProjectFile,
+    out_dir: &Path,
+    start_ms: u64,
+    end_ms: u64,
+    fps: u32,
+) -> Result<(Vec<super::model::ContactSheetInfo>, Vec<ContactSheetTile>), EditorError> {
+    let total = project.total_duration_ms();
+    let s = start_ms.min(total);
+    let e = end_ms.min(total).min(s.saturating_add(15_000));
+    if e <= s.saturating_add(80) {
+        return Err(EditorError::invalid_input("局部抽帧时间窗口无效（需大于 80ms）"));
+    }
+    let safe_fps = fps.clamp(1, 8);
+    let step_ms = (1000 / u64::from(safe_fps)).max(125);
+    let mut shots = Vec::new();
+    let mut t = s;
+    let mut idx = 1usize;
+    while t <= e && shots.len() < 48 {
+        shots.push(ShotSegment {
+            shot_index: idx,
+            start_ms: t,
+            end_ms: (t + step_ms).min(e.max(t + 1)),
+            duration_ms: step_ms,
+            mid_ms: t,
+        });
+        t = t.saturating_add(step_ms);
+        idx += 1;
+    }
+    extract_contact_sheets(tools, project, &shots, out_dir, 48)
+}
+
 fn annotate_tile_with_nine_grid(canvas: &mut Canvas, shot: &ShotSegment, platform_safe_zone: &str) {
     let w = canvas.width as i32;
     let h = canvas.height as i32;
