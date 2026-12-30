@@ -57,7 +57,7 @@
 
 .hm-sound-lib__item {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 30px;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   padding: 7px 8px;
@@ -118,6 +118,17 @@
   border-radius: 4px;
   background: color-mix(in srgb, var(--primary-color, #5ea1ff) 14%, transparent);
   color: var(--primary-color, #5ea1ff);
+}
+
+.hm-sound-lib__tag.is-ai {
+  background: color-mix(in srgb, #75e4c0 16%, transparent);
+  color: #75e4c0;
+}
+
+.hm-sound-lib__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .hm-sound-lib__add {

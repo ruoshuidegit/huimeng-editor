@@ -327,10 +327,15 @@ pub struct Ducking {
 impl Ducking {
     pub fn new(mix: &AudioMixSettings, raw: Vec<Span>, detected: usize) -> Self {
         let release_ms = mix.music_release_ms.clamp(200, 2000);
+        let attack_ms = mix.music_attack_ms.unwrap_or(ATTACK).clamp(80, 800);
+        let bridge_ms = mix
+            .music_bridge_gap_ms
+            .unwrap_or(attack_ms + release_ms)
+            .max(attack_ms + release_ms);
         let mut spans: Vec<Span> = vec![];
         for (s, e) in merge_intervals(raw) {
-            // 连续台词间不要刚抬高音量又立刻压低。
-            if let Some(last) = spans.last_mut().filter(|v| s <= v.1 + ATTACK + release_ms) {
+            // 连续台词间不要刚抬高音量又立刻压低；支持更长句间桥接阈值消除呼吸抽吸。
+            if let Some(last) = spans.last_mut().filter(|v| s <= v.1 + bridge_ms) {
                 last.1 = e;
             } else {
                 spans.push((s, e));
@@ -360,7 +365,7 @@ impl Ducking {
             spans,
             detected,
             gain,
-            attack_ms: ATTACK,
+            attack_ms,
             release_ms,
             system_spans: Vec::new(),
             system_gain,
@@ -398,6 +403,8 @@ impl Ducking {
         let mut spans = Vec::new();
         let mix = &project.audio_mix;
         let mut detected = 0;
+        // 工程已有带时间字幕时，以字幕为准，避免对无对白的开场/动作镜误跑 VAD 导致整段音乐被压死。
+        let has_project_subtitles = project.subtitles.iter().any(|sub| sub.end_ms > sub.start_ms);
         if !mix.mute_original_audio && mix.original_volume > 0.001 {
             if let Some(track) = project
                 .primary_video_track()
@@ -416,7 +423,7 @@ impl Ducking {
                         .map(|sub| (sub.start_ms.max(start), sub.end_ms.min(end)))
                         .filter(|(a, b)| a < b)
                         .collect();
-                    if cues.is_empty() {
+                    if !has_project_subtitles && cues.is_empty() {
                         let rate = clip.speed.max(0.1);
                         let src = scan(
                             tools,
@@ -450,7 +457,7 @@ impl Ducking {
                         .map(|sub| (sub.start_ms.max(start), sub.end_ms.min(end)))
                         .filter(|(a, b)| a < b)
                         .collect();
-                    if cues.is_empty() {
+                    if !has_project_subtitles && cues.is_empty() {
                         let rate = c.speed.max(0.1);
                         let src = scan(
                             tools,
@@ -887,5 +894,19 @@ mod tests {
         let f = curve.filter(&clip);
         // 孤立的系统播报段必须同时进入基底 volume 层和系统保护 volume 层，合计达到完整 system_gain
         assert_eq!(f.matches(",volume='").count(), 2, "expected base + system volume filters, got {f}");
+    }
+
+    #[test]
+    fn bridge_gap_coalesces_short_dialogue_pauses_without_pumping() {
+        let mut mix = AudioMixSettings::default();
+        mix.music_attack_ms = Some(320);
+        mix.music_release_ms = 1_050;
+        mix.music_bridge_gap_ms = Some(2_500);
+        let curve = Ducking::new(&mix, vec![(1_000, 3_000), (4_800, 7_000), (11_500, 13_000)], 0);
+        // 1.8s pause (3_000..4_800) <= 2.5s -> coalesced into one steady ducked region!
+        // 4.5s pause (7_000..11_500) > 2.5s -> recovers smoothly for real scene breathing room.
+        assert_eq!(curve.spans, vec![(1_000, 7_000), (11_500, 13_000)]);
+        assert_eq!(curve.level(3_900), curve.gain);
+        assert_eq!(curve.level(9_500), 1.0);
     }
 }

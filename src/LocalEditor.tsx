@@ -397,6 +397,7 @@ interface ScoringStatusReport {
   huimeng_cloud: HuimengCloudScoreStatus;
   recent_jobs_count: number;
   separation_configured: boolean;
+  auto_archive_to_library?: boolean;
   message: string;
 }
 
@@ -1075,7 +1076,7 @@ export default function LocalEditor() {
   const [scoreStatus, setScoreStatus] = useState<ScoringStatusReport | null>(null);
   const [scoreJobs, setScoreJobs] = useState<ScoringJobReceipt[]>([]);
   const [epScoreMaxCues, setEpScoreMaxCues] = useState<number>(8);
-  const [epScoreReuseMode, setEpScoreReuseMode] = useState<"reuse_first" | "library_only" | "fresh">("reuse_first");
+  const [epScoreReuseMode, setEpScoreReuseMode] = useState<"library_first" | "reuse_first" | "library_only" | "fresh">("library_first");
   const [epScoreDensity, setEpScoreDensity] = useState<"diegetic_only" | "restrained" | "standard" | "dense" | "adaptive">("standard");
   const [epScorePlan, setEpScorePlan] = useState<{
     batch_id: string;
@@ -1102,6 +1103,7 @@ export default function LocalEditor() {
       warnings: string[];
     };
     cues: Array<{
+      cue_index?: number;
       action: string;
       start_ms: number;
       end_ms: number;
@@ -1127,6 +1129,8 @@ export default function LocalEditor() {
   const [cfgArkUrl, setCfgArkUrl] = useState<string>("");
   const [cfgArkKey, setCfgArkKey] = useState<string>("");
   const [cfgArkModel, setCfgArkModel] = useState<string>("doubao-seed-audio-1-5-261128");
+  const [cfgAutoArchiveToLibrary, setCfgAutoArchiveToLibrary] = useState<boolean>(true);
+  const [libraryRefreshKey, setLibraryRefreshKey] = useState<number>(0);
   const [scoreMood, setScoreMood] = useState<string>("");
   const [scoreDurationS, setScoreDurationS] = useState<number>(30);
   const [scorePrompt, setScorePrompt] = useState<string>("");
@@ -1284,6 +1288,7 @@ export default function LocalEditor() {
       }
       setCfgArkUrl(st.ark_base_url || "");
       setCfgArkModel(st.ark_model || "doubao-seed-audio-1-5-261128");
+      setCfgAutoArchiveToLibrary(st.auto_archive_to_library !== false);
     } catch {
       // Seed Audio remains optional offline
     }
@@ -3610,6 +3615,21 @@ export default function LocalEditor() {
     );
   }
 
+  async function handleToggleAutoArchive(next: boolean) {
+    setCfgAutoArchiveToLibrary(next);
+    try {
+      const updated = await invoke<ScoringStatusReport>("editor_save_score_config", {
+        params: { auto_archive_to_library: next },
+      });
+      setScoreStatus(updated);
+      setCfgAutoArchiveToLibrary(updated.auto_archive_to_library !== false);
+      notifyOk(next ? "已开启：在线配乐落轨后自动沉淀到本地曲库" : "已关闭自动沉淀到本地曲库");
+    } catch (err) {
+      setCfgAutoArchiveToLibrary(!next);
+      notifyError(publicErr(err, "保存自动沉淀设置失败"));
+    }
+  }
+
   async function handleSaveScoreConfig(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -3617,6 +3637,7 @@ export default function LocalEditor() {
         provider: cfgScoreProvider,
         ark_base_url: cfgArkUrl,
         ark_model: cfgArkModel,
+        auto_archive_to_library: cfgAutoArchiveToLibrary,
       };
       if (cfgArkKey.trim()) payload.ark_api_key = cfgArkKey.trim();
       const updated = await invoke<ScoringStatusReport>("editor_save_score_config", {
@@ -3655,6 +3676,14 @@ export default function LocalEditor() {
         notifyOk(`已按「${pName || "剧集情绪"}」生成 ${cues} 段分镜配乐提示词`);
       },
     );
+  }
+
+  function handleChangeEpScoreReuseMode(
+    next: "library_first" | "reuse_first" | "library_only" | "fresh",
+  ) {
+    setEpScoreReuseMode(next);
+    setEpScorePlan(null);
+    setEpScoreSelected({});
   }
 
   async function handlePlanEpisodeScore() {
@@ -3698,13 +3727,35 @@ export default function LocalEditor() {
       notifyError("请至少勾选 1 段需要生成的配乐");
       return;
     }
-    const needCloud = activeAdd.some(
+    const activeCueSlots = new Set(
+      activeAdd
+        .map((c) => c.cue_index)
+        .filter((v): v is number => typeof v === "number"),
+    );
+    const orphanFollower = activeAdd.find(
+      (c) =>
+        c.reuse_source === "episode_cluster" &&
+        typeof c.reuse_cue_index === "number" &&
+        !activeCueSlots.has(c.reuse_cue_index),
+    );
+    if (orphanFollower) {
+      const leaderCue = epScorePlan.cues.find(
+        (c) => c.cue_index === orphanFollower.reuse_cue_index,
+      );
+      const leaderName = leaderCue
+        ? `「${leaderCue.title}」`
+        : `第 ${(orphanFollower.reuse_cue_index ?? 0) + 1} 段`;
+      notifyError(`「${orphanFollower.title}」复用自${leaderName}，请同时勾选该领头段或取消勾选此跟随段`);
+      return;
+    }
+    const pendingGap = activeAdd.filter(
       (c) => !c.already_done && !c.reused_audio_path && c.reuse_cue_index == null && c.reuse_source !== "unavailable",
     );
+    const needCloud = pendingGap.length > 0;
     const maxCap = needCloud
       ? Math.max(
           1,
-          Math.ceil(activeAdd.reduce((sum, c) => sum + (c.max_credits || c.duration_s || 25), 0) * 10) / 10,
+          Math.ceil(pendingGap.reduce((sum, c) => sum + (c.max_credits || c.duration_s || 25), 0) * 10) / 10,
         )
       : undefined;
     await runAction(
@@ -3725,9 +3776,14 @@ export default function LocalEditor() {
         const succ = Number(res.data.succeeded ?? 0);
         const hits = Number(res.data.idempotent_hits ?? 0);
         const fail = Number(res.data.failed ?? 0);
+        const archived = Number(res.data.archived_to_library ?? 0);
+        if (archived > 0) {
+          setLibraryRefreshKey((n) => n + 1);
+          music.retry();
+        }
         applyResult(
           res,
-          `整集配乐完成：成功 ${succ} 段（复用 ${hits} 段${fail ? `，失败 ${fail} 段` : ""}）`,
+          `整集配乐完成：成功 ${succ} 段（复用 ${hits} 段${fail ? `，失败 ${fail} 段` : ""}）${archived > 0 ? `，已沉淀 ${archived} 首至本地曲库` : ""}`,
         );
       },
     );
@@ -3762,12 +3818,17 @@ export default function LocalEditor() {
         const hit = Boolean(res.data.idempotent_hit);
         const receipt = (res.data.receipt || null) as ScoringJobReceipt | null;
         if (receipt?.status === "done") {
+          const archived = res.data.archived_to_library === true;
+          if (archived) {
+            setLibraryRefreshKey((n) => n + 1);
+            music.retry();
+          }
           applyResult(
             res,
             hit
               ? "命中本地幂等回执，已复用已生成配乐"
               : receipt.imported_clip_id
-                ? "云端配乐已生成并自动导入 A3 轨"
+                ? `云端配乐已生成并自动导入 A3 轨${archived ? "，已沉淀至本地曲库" : ""}`
                 : "云端配乐已生成（可在下方回执一键导入 A3 轨）",
           );
         } else {
@@ -3793,11 +3854,16 @@ export default function LocalEditor() {
         }),
       (res) => {
         void refreshScoreStatus();
+        const archived = res.data.archived_to_library === true;
+        if (archived) {
+          setLibraryRefreshKey((n) => n + 1);
+          music.retry();
+        }
         applyResult(
           res,
           replaceOverlap
-            ? `已静音旧重迭配乐并切入新 Take（可 ⌘Z 对比撤销）`
-            : `已将配乐导入 A3 轨（${formatClock(playheadMs)}）`,
+            ? `已静音旧重迭配乐并切入新 Take（可 ⌘Z 对比撤销）${archived ? "，已沉淀至本地曲库" : ""}`
+            : `已将配乐导入 A3 轨（${formatClock(playheadMs)}）${archived ? "，已沉淀至本地曲库" : ""}`,
         );
       },
     );
@@ -4613,6 +4679,11 @@ export default function LocalEditor() {
                     playheadMs={playheadMs}
                     disabled={Boolean(busyTask)}
                     hasProject={Boolean(project)}
+                    refreshKey={libraryRefreshKey}
+                    onLibraryMutated={() => {
+                      setLibraryRefreshKey((n) => n + 1);
+                      music.retry();
+                    }}
                     onImportComplete={(res, msg) => applyResult(res, msg)}
                     onOpenCloudLogin={openCloudModal}
                     onError={notifyError}
@@ -4816,10 +4887,13 @@ export default function LocalEditor() {
                       value={epScoreReuseMode}
                       disabled={Boolean(busyTask)}
                       onChange={(e) =>
-                        setEpScoreReuseMode(e.target.value as "reuse_first" | "library_only" | "fresh")
+                        handleChangeEpScoreReuseMode(
+                          e.target.value as "library_first" | "reuse_first" | "library_only" | "fresh",
+                        )
                       }
                     >
-                      <option value="reuse_first">智能复用</option>
+                      <option value="library_first">曲库优先（缺口才生成）</option>
+                      <option value="reuse_first">智能复用（同剧定制）</option>
                       <option value="library_only">仅用曲库（0积分）</option>
                       <option value="fresh">全新生成</option>
                     </select>
@@ -4845,6 +4919,15 @@ export default function LocalEditor() {
                       ? `${epScorePlan.mode_name} · ${epScorePlan.episode_arc}`
                       : "按剧本场次或叙事弧线自动规划多段 ≤30s 云端配乐与留白，一次确认落轨并开启对白避让。"}
                   </p>
+                  <label className="hm-check-row">
+                    <input
+                      type="checkbox"
+                      checked={cfgAutoArchiveToLibrary}
+                      disabled={Boolean(busyTask)}
+                      onChange={(e) => void handleToggleAutoArchive(e.target.checked)}
+                    />
+                    <span>落轨后自动沉淀到本地曲库（M4A）</span>
+                  </label>
                   <button
                     type="button"
                     className="hm-btn hm-btn-full"
@@ -4910,14 +4993,20 @@ export default function LocalEditor() {
                         }
                         onClick={() => void handleRunEpisodeScoreBatch()}
                       >
-                        {(epScorePlan.new_generation_count ?? 0) === 0 ? "零积分落轨整集配乐" : "确认生成整集配乐"}
+                        {(epScorePlan.new_generation_count ?? 0) === 0
+                          ? "零积分落轨整集配乐"
+                          : (epScorePlan.reused_cue_count ?? 0) > 0
+                            ? `补齐 ${epScorePlan.new_generation_count} 段缺口并落轨`
+                            : "确认生成整集配乐"}
                       </button>
                     </div>
                   )}
                 </section>
                 <StoryPanel state={music} mix={effectiveMix} time={playheadMs}
                   seek={seekToTimelineMs} change={applyAudioMix} apply={arrangeMusic}
-                  busy={!!busyTask} locked={bgmClips.some((c) => c.locked)} />
+                  busy={!!busyTask} locked={bgmClips.some((c) => c.locked)}
+                  refreshKey={libraryRefreshKey}
+                  onLibraryMutated={() => setLibraryRefreshKey((n) => n + 1)} />
                 <details className="hm-media-fold">
                   <summary>高级 · 剧本与云端配乐</summary>
                   <div className="hm-pane-stack">
@@ -4994,6 +5083,15 @@ export default function LocalEditor() {
                               </label>
                             </div>
                           </details>
+                          <label className="hm-check-row">
+                            <input
+                              type="checkbox"
+                              checked={cfgAutoArchiveToLibrary}
+                              disabled={Boolean(busyTask)}
+                              onChange={(e) => void handleToggleAutoArchive(e.target.checked)}
+                            />
+                            <span>落轨后自动沉淀到本地曲库（M4A）</span>
+                          </label>
                           <button type="submit" className="hm-btn hm-btn-full">
                             保存配乐配置
                           </button>
@@ -6122,7 +6220,7 @@ export default function LocalEditor() {
                     scoreConfigured={Boolean(scoreStatus?.configured)}
                     busy={Boolean(busyTask)}
                     onChangeMaxCues={setEpScoreMaxCues}
-                    onChangeReuseMode={setEpScoreReuseMode}
+                    onChangeReuseMode={handleChangeEpScoreReuseMode}
                     onToggleEpCue={(jobId, checked) =>
                       setEpScoreSelected((prev) => ({ ...prev, [jobId]: checked }))
                     }

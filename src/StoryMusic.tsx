@@ -53,6 +53,7 @@ interface LocalLibraryStatus {
   paired_song_count: number;
   excluded_sfx_count: number;
   offline_count: number;
+  managed_ai_count?: number;
 }
 interface Plan {
   project_id: string;
@@ -200,9 +201,10 @@ export function DuckControls({ curve, mix, change, time, busy }: {
   </section>;
 }
 
-export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked }: {
+export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked, refreshKey = 0, onLibraryMutated }: {
   state: MusicState; time: number; mix: AudioMixSettings; change: (patch: Partial<AudioMixSettings>) => void;
   seek: (t: number) => void; apply: () => void; busy: boolean; locked: boolean;
+  refreshKey?: number; onLibraryMutated?: () => void;
 }) {
   const { plan, ducking, error, loading, pick } = state;
   const active = plan?.scenes.find((row) => time >= row.start_ms && time < row.end_ms) ?? plan?.scenes[0];
@@ -214,6 +216,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
   const [mapMode, setMapMode] = useState<"mood" | "duck">("mood");
   const [libStatus, setLibStatus] = useState<LocalLibraryStatus | null>(null);
   const [libBusy, setLibBusy] = useState(false);
+  const [backfillMsg, setBackfillMsg] = useState("");
 
   useEffect(() => {
     let alive = true;
@@ -221,7 +224,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       .then((res) => { if (alive) setLibStatus(res); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [plan?.tracks]);
+  }, [plan?.tracks, plan?.revision, refreshKey]);
 
   const mountFolder = async () => {
     setLibBusy(true);
@@ -232,6 +235,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       if (next) {
         setLibStatus(next);
         state.retry();
+        onLibraryMutated?.();
       }
     } catch (err) {
       window.alert(publicErr(err, "挂载本地曲库失败"));
@@ -265,6 +269,44 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       });
       setLibStatus(next);
       state.retry();
+      onLibraryMutated?.();
+    } finally {
+      setLibBusy(false);
+    }
+  };
+
+  const backfillAi = async () => {
+    setLibBusy(true);
+    setBackfillMsg("");
+    try {
+      const next = await invoke<
+        LocalLibraryStatus & {
+          backfill?: {
+            scanned_done_receipts: number;
+            newly_archived_count: number;
+            already_archived_count: number;
+            skipped_short_count: number;
+            skipped_removed_count?: number;
+            failed_count?: number;
+          };
+        }
+      >("editor_library_configure", {
+        params: { action: "backfill_ai" },
+      });
+      setLibStatus(next);
+      state.retry();
+      onLibraryMutated?.();
+      const b = next.backfill;
+      if (b) {
+        const extraShort = b.skipped_short_count ? `，跳过短曲 ${b.skipped_short_count} 首` : "";
+        const extraRemoved = b.skipped_removed_count ? `，跳过已删 ${b.skipped_removed_count} 首` : "";
+        const extraFail = b.failed_count ? `，失败 ${b.failed_count} 首` : "";
+        setBackfillMsg(
+          `已扫描 ${b.scanned_done_receipts} 条记录：新入库 ${b.newly_archived_count} 首，已在库 ${b.already_archived_count} 首${extraShort}${extraRemoved}${extraFail}`,
+        );
+      }
+    } catch (err) {
+      setBackfillMsg(publicErr(err, "补齐历史 AI 配乐失败"));
     } finally {
       setLibBusy(false);
     }
@@ -407,6 +449,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
         {libStatus && (
           <small>
             已过滤音效 {libStatus.excluded_sfx_count} 条 · 成对伴奏 {libStatus.paired_song_count} 组
+            {(libStatus.managed_ai_count ?? 0) > 0 ? ` · AI沉淀 ${libStatus.managed_ai_count} 首` : ""}
             {libStatus.offline_count > 0 ? ` · 离线 ${libStatus.offline_count} 条` : ""}
           </small>
         )}
@@ -422,10 +465,14 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
           <button type="button" className="hm-btn hm-btn-sm hm-flex-1" disabled={libBusy} onClick={() => void mountFolder()}>
             ＋ 挂载目录
           </button>
+          <button type="button" className="hm-btn hm-btn-sm" disabled={libBusy} onClick={() => void backfillAi()}>
+            补齐历史AI
+          </button>
           <button type="button" className="hm-btn hm-btn-sm" disabled={libBusy} onClick={() => void rescanLib()}>
             重扫
           </button>
         </div>
+        {backfillMsg && <small>{backfillMsg}</small>}
       </div>
     </details>
     <details className="hm-media-fold">

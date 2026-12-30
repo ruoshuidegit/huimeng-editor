@@ -123,7 +123,20 @@ pub fn dispatch_smart(
                 }
             };
             if should_route_live {
-                return super::server::call_live_rpc(&session, method, params);
+                match super::server::call_live_rpc(&session, method, params) {
+                    Ok(v) => return Ok(v),
+                    Err(e)
+                        if method == "library.configure"
+                            && matches!(
+                                params["action"].as_str(),
+                                Some("backfill_ai" | "remove_managed_entry")
+                            )
+                            && e.message.contains("不支持的音库配置操作") =>
+                    {
+                        return execute_headless(method, params, explicit_project_path);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -308,6 +321,7 @@ pub fn should_skip_save(method: &str, params: &Value) -> bool {
             | "library.search"
             | "library.audition"
             | "audio.audition_join"
+            | "audio.audition_mix"
     ) || (method == "music.audit" && !persist_audit)
         || (method == "score.auto_plan" && !persist)
         || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
@@ -713,6 +727,7 @@ pub fn execute_on_loaded_project(
                 .unwrap_or_else(|| work_dir.join("asr_audio_16k.mp3"));
             let (written, size_bytes) =
                 extract_project_light_audio(&tools, project, &out_mp3)?;
+            super::music_audit::record_audition_raw(&project.project_id, 0, project.total_duration_ms());
             Ok(json!({
                 "audio_path": written.display().to_string(),
                 "size_bytes": size_bytes,
@@ -2105,11 +2120,18 @@ pub fn execute_on_loaded_project(
             let tools = resolve_ffmpeg_tools().ok();
             let video = opt_str(params, "video_path").map(PathBuf::from);
             let density = opt_str(params, "music_density").or_else(|| opt_str(params, "density"));
-            let audit = super::music_audit::audit_project(
+            let require_audition_receipt = params["require_audition_receipt"]
+                .as_bool()
+                .unwrap_or(false);
+            let audit = super::music_audit::audit_project_with_options(
                 project,
                 tools.as_ref(),
                 video.as_deref(),
                 density,
+                super::music_audit::AuditOptions {
+                    require_audition_receipt,
+                    ..Default::default()
+                },
             );
             let persist_audit = params["persist_audit"].as_bool() == Some(true)
                 || video.is_some();
@@ -2233,6 +2255,7 @@ pub fn execute_on_loaded_project(
         "library.search" => handle_library_search(params),
         "library.audition" => handle_library_audition(params),
         "audio.audition_join" => handle_audio_audition_join(project, params),
+        "audio.audition_mix" => handle_audio_audition_mix(project, params),
         other => Err(EditorError::invalid_input(format!("未知命令: {other}"))),
     }
 }
@@ -2258,6 +2281,29 @@ fn handle_library_configure(params: &Value) -> Result<Value, EditorError> {
         "remove_root" => {
             let path = req_str(params, "path")?;
             super::sound_library::remove_root_at(&data_root, path)?
+        }
+        "remove_managed_entry" => {
+            let bank_id = params["bank_id"]
+                .as_u64()
+                .ok_or_else(|| EditorError::invalid_input("缺少 bank_id"))? as usize;
+            super::sound_library::remove_managed_entry_at(&data_root, bank_id)?
+        }
+        "backfill_ai" => {
+            let tools = resolve_ffmpeg_tools()?;
+            let only_adopted = params["only_adopted"].as_bool().unwrap_or(false);
+            let rep = scoring::backfill_historical_scoring_jobs_in(
+                &data_root,
+                &scoring::scoring_jobs_dir()?,
+                &tools,
+                only_adopted,
+            )?;
+            let cfg = super::sound_library::load_config_at(&data_root);
+            let idx = super::sound_library::load_index_at(&data_root);
+            let mut val = serde_json::to_value(super::sound_library::summarize_index(&cfg, &idx))
+                .map_err(|e| EditorError::io_error(format!("序列化音库状态失败: {e}")))?;
+            val["backfill"] = serde_json::to_value(rep)
+                .map_err(|e| EditorError::io_error(format!("序列化历史归档报告失败: {e}")))?;
+            return Ok(val);
         }
         "set_root_state" => {
             let path = req_str(params, "path")?;
@@ -2396,6 +2442,7 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
     if !out.status.success() || !out_path.is_file() {
         return Err(EditorError::io_error("生成跨集接缝试听失败（请确认两集均包含音轨）"));
     }
+    super::music_audit::record_audition_join(&project.project_id, project.revision);
     let mut res = json!({
         "output_path": dunce::simplified(&out_path).display().to_string(),
         "prev_path": dunce::simplified(&prev_path).display().to_string(),
@@ -2403,6 +2450,31 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
         "seconds_each": seconds,
         "duration_ms": (seconds * 2000.0).round() as u64
     });
+    if params["include_base64"].as_bool() == Some(true) {
+        if let Ok(bytes) = std::fs::read(&out_path) {
+            use base64::Engine;
+            res["base64_mp3"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    Ok(res)
+}
+
+fn handle_audio_audition_mix(project: &ProjectFile, params: &Value) -> Result<Value, EditorError> {
+    let data_root = super::model::editor_data_root()?;
+    let tools = resolve_ffmpeg_tools()?;
+    let start_ms = params["start_ms"].as_u64().unwrap_or(0);
+    let seconds = params["seconds"].as_f64().unwrap_or(30.0);
+    let video = opt_str(params, "video_path").map(PathBuf::from);
+    let out_dir = data_root.join("scratch").join("auditions");
+    let out_path = out_dir.join(format!("mix_{}.mp3", uuid::Uuid::new_v4().simple()));
+    let mut res = super::music_audit::render_mix_audition_mp3(
+        &tools,
+        project,
+        video.as_deref(),
+        start_ms,
+        seconds,
+        &out_path,
+    )?;
     if params["include_base64"].as_bool() == Some(true) {
         if let Ok(bytes) = std::fs::read(&out_path) {
             use base64::Engine;

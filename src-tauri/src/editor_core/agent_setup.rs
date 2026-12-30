@@ -28,7 +28,7 @@ pub fn built_in_skill_markdown(bin_path: &str) -> String {
     format!(
         r#"---
 name: hm-edit
-description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对本地视频执行零模型程序化去废片、9 宫格安全区抽帧看图、避脸花字包装、-16 LUFS 响度归一导出及一键直写剪映草稿。当用户使用 Codex、WorkBuddy 或 Claude Code 剪辑本地视频或与慧梦剪辑实时协同时使用。
+description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对本地视频执行零模型程序化去废片、9 宫格安全区与局部高密度抽帧看图、本地精选配乐库检索与拼盘试听、纯 BGM+高光歌曲智能路由、20ms 微声学体检、跨集衔接试听、避脸花字包装、-16 LUFS 响度归一导出及一键直写剪映草稿/纯配乐单轨。当用户使用 Codex、WorkBuddy 或 Claude Code 剪辑本地视频或与慧梦剪辑实时协同时使用。
 ---
 
 # 慧梦本地自动剪辑引擎（`hm-edit`）
@@ -46,18 +46,32 @@ description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对
 3. **程序去废初筛（0 费用本地）**：
    - 执行 `hm_media_analyze`（建议 `auto_draft: true`），识别切镜头、黑屏、冻结帧、超短夹帧（`<200ms`）、片头/片尾死寂及原始响度；
    - 严禁自动裁剪 `in_speech == true`（跨越人声/对白保护区）的区间。
-4. **9 宫格标尺抽帧看画面（核心视觉步骤）**：
+4. **9 宫格标尺与局部高密度抽帧看画面（核心视觉步骤）**：
    - 调用 `hm_media_extract_frames` 生成带安全区边界和 `UL/TC/UR/ML/C/MR/LL/BC/LR` 标尺的接触表 PNG；
+   - 核查具体切点/卡点动作时，传入 `start_ms` + `end_ms` + `fps`（`1..=8`，窗口 `<= 15s`）生成局部高密度连续帧表；
    - **必须直接用多模态读图工具打开接触表 PNG**，亲自确认画面穿帮位置与人物面部占区，再选择与人脸零重叠（IoU=0）的 9 宫格安全锚点添加花字！
 5. **字幕与专词纠偏（可选）**：
    - 有外挂字幕时用 `hm_subtitle_import` 导入并传入人物/道具专词表标出近音错字；
    - 无字幕且需识别时，仅调用 `hm_media_extract_audio` 导出 ~240KB/分钟 的 16kHz 单声道轻音频走云端轻量 ASR，绝不上传原视频。
-5b. **保留原声与配乐（可选）**：
+5b. **保留原声、本地精选曲库与智能配乐（可选）**：
    - 默认保留 A1 原视频的人物对白、环境音和音效；字幕用于显示、校对与定位，不根据字幕合成或追加配音。不要自动静音或压低原声。
-   - 需要配乐时使用 A3，混音优先让背景音乐避让原对白。不为填充 A2 生成音频；已有的用户音轨保留。
-   - 导入本地配乐使用 `hm_audio_add`（CLI：`hm-edit audio add --track a3 --file <BGM>`）。
+   - **自动配乐铁律**：自动配乐**只写入 `A3` 背景音乐轨**，绝不自动向 `A4–A6` 铺设音效/拟音/环境底噪；不为填充 A2 生成音频；已有的用户音轨保留。
+   - **本地精选曲库管理（零拷贝只读挂载）**：
+     - 状态/挂载/重扫：`hm-edit library status`、`hm-edit library add-root --path <DIR> --policy auto_and_manual|highlight_and_manual_only [--label <TEXT>]`、`hm-edit library set-root-state`、`hm-edit library rescan`（自动硬排除音效目录与 `< 15s` 短过门）；
+     - 多维与否定词检索：`hm_library_search`（CLI：`hm-edit library search --style "古装悬疑 不要电音" --vocal-filter all|instrumental|vocal [--era guzhuang|modern|period]`），支持 `不要/不用/排除` 负向过滤；
+     - 多候选拼盘试听：`hm_library_audition`（CLI：`hm-edit library audition --items "12@0,45@32000" --seconds 8.0`），将多首候选各切 8s 并插入 0.5s 静音拼成单条轻量 MP3，供多模态模型一次试听比选。
+   - **纯 BGM + 高光歌曲智能路由**：
+     - `hm_music_plan` / `hm_music_arrange`（CLI：`hm-edit music plan|arrange --vocal-policy auto|instrumental_only|prefer_songs_on_highlights [--series-key <KEY>]`）；
+     - 密集对白戏拦截中文唱词并路由至纯器乐或同目录成对 `(伴奏)`，按截取乐段 P75 活跃响度自动配平底床；
+     - 集尾钩子（`>= 3s` 无词尾段）、低对白抒情蒙太奇及霸气出场可解锁歌曲，自动对齐 `chorus_entry_ms` 副歌高潮（或对白铺 `(伴奏)` → 末句落音切原唱副歌）。
+   - **智能自动混音与人声咬字让位 EQ**：
+     - `hm_audio_automix`（CLI：`hm-edit audio automix --profile tense --duck-db 8.0 [--apply]`）自动执行对白中位响度底床配平、对白联动 `music_duck_db`、2.25s 乐句起伏平滑与 750ms 突发峰值抑制；渲染与分轨默认挂载 `2050 Hz` 人声咬字让位 EQ（`bgm_vocal_pocket_eq`）。
+   - **20ms 微声学体检、实听凭据闸门与跨集连续性**：
+     - `hm_audio_audition_mix`（CLI：`hm-edit audio audition-mix --video <MP4> --start-ms 0 --seconds 30`）切片生成当前版本混音试听 MP3 并写入 `audition_receipt`；交付签收前用 `hm_music_audit` 携带 `require_audition_receipt: true`（CLI：`--require-audition-receipt`）确认已完成当前版本的实听校验；
+     - `hm_music_audit`（CLI：`hm-edit music audit --video <MP4>`）除了验证覆盖率与可听度，还输出 20ms 微声学告警（`DIALOGUE_SPECTRAL_MASK` 含建议 `reduce_db`、`VOCAL_LYRIC_CLASH`、`MUSIC_FRAGMENTED`、`MUSIC_HARD_JUMP`）及 `audition_receipt`；
+     - `hm_audio_audition_join` 将上一集尾与本集头混音拼成单条过渡试听 MP3；配合 `--series-key` 自动维持非主题曲 2 集冷却防疲劳。
+   - 导入本地配乐使用 `hm_audio_add`（支持 `source_in_ms`；CLI：`hm-edit audio add --track a3 --file <BGM>`）。
    - 调整音频淡入淡出与分段线性音量包络：`hm_audio_envelope`（CLI：`hm-edit audio envelope --clip-id <ID> --fade-in-ms 150 --fade-out-ms 250 --gain-points '...'`）或修剪音频 `hm-edit audio trim`；
-   - 智能自动混音（按人声对白/250ms能量生成 `<=32` 点 BGM 包络）：`hm_audio_automix`（CLI：`hm-edit audio automix --profile tense --duck-db 8.0 [--apply]`）；
    - 0.01 BPM 节奏检测与避对白自动卡点：`hm_rhythm_analyze` 与 `hm_rhythm_plan`（CLI：`hm-edit rhythm analyze`、`hm-edit rhythm plan --mode beat_cuts --pace natural`）；
    - 云端 Seed Audio 1.5 分段配乐：`hm_score_profiles` 查看 12 套短剧情绪配器模板，`hm_score_cue_sheet` 按剧情/对白/节拍/选区生成提示词，`hm_score_submit` 幂等单次提交（永不自动重试扣费）；
    - 云端音频分离（零本地模型）：`hm_score_separate` 按 `<=60s` 自动切片与台词原话锚点分离人声/BGM/音效；
@@ -68,6 +82,7 @@ description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对
 7. **交付与解码验收**：
    - 导出成品 MP4：`hm_render_mp4`（自动走硬件编码、2× 超采样花字合成、`-16 LUFS` 归一及解码核验）；
    - 导出多轨分轨 ZIP：`hm_export_stems`（CLI：`hm-edit export stems --format wav`，打包 `A1/A2/A3/Mix/SRT/SHA256` 清单）；
+   - **剪映纯配乐单轨交接**：`hm_export_stems` 传 `mode: "jianying_bgm"`（CLI：`hm-edit export stems --mode jianying_bgm --output <ZIP>`），导出零帧对齐 `01_全长配乐_BGM.wav` 与 `剪映导入说明.txt`（导出自动忽略 UI 监听 `solo`）；
    - 导出分镜子视频 ZIP：`hm_export_clips_zip`（CLI：`hm-edit export clips-zip`，按 V1 切片输出规范化 MP4 + 清单）；
    - 交接给剪映精修：`hm_export_jianying`（默认直写本机剪映草稿目录，绝不覆盖旧工程）。
    - 30fps 切点隔离精修（CLI）：`hm-edit render post-finish`。
@@ -81,7 +96,7 @@ description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对
 
 - **台词 100% 保真与双引号锁定**：待朗读台词原样放在 `“……”` 内，重音与语气写在引号外；不得擅自删改字词或念出画面文字。
 - **固有声线与当句动态分离**：括号内只写已知声线与 `@音频1~6`，括号外写当句情绪、停顿、距离或设备失真；绝不脑补未给的性别/年龄。
-- **纯配乐与剥离纯视觉词**：删除“特写/推拉摇移/8K”等摄影词；Bgm 默认锁定 `纯器乐，不要人声`，对白期间压低避让；音频分离死守「正向目标 + 原话锚点 + <=60s 分片」。
+- **纯配乐护栏与歌曲分窗口调度**：自动配乐仅铺 `A3` 音乐且严禁自动加音效；密集对白走纯器乐或成对 `(伴奏)`，人声歌曲仅投放在集尾钩子/低对白抒情/高光入场并对齐副歌 `chorus_entry_ms`。调用云端生成铺底乐时删除“特写/推拉摇移/8K”等摄影词并锁定 `纯器乐，不要人声`；音频分离死守「正向目标 + 原话锚点 + <=60s 分片」。
 
 ## 项目管理与独立小工具
 
@@ -167,7 +182,7 @@ pub fn setup_agents_in_home(
                 if apply {
                     write_skill_file(&skill_path, &skill_md)?;
                     skill_written = true;
-                    mcp_config_updated = append_codex_mcp_if_absent(&cfg_path, &snippet)?;
+                    mcp_config_updated = append_codex_mcp_if_absent(&cfg_path, &snippet, &escaped_bin)?;
                 }
                 plans.push(AgentTargetPlan {
                     target,
@@ -240,10 +255,59 @@ fn write_skill_file(path: &Path, content: &str) -> Result<(), EditorError> {
         .map_err(|err| EditorError::io_error(format!("写入 SKILL.md 失败: {err}")))
 }
 
-fn append_codex_mcp_if_absent(cfg_path: &Path, snippet: &str) -> Result<bool, EditorError> {
+fn append_codex_mcp_if_absent(
+    cfg_path: &Path,
+    snippet: &str,
+    escaped_bin: &str,
+) -> Result<bool, EditorError> {
     let existing = fs::read_to_string(cfg_path).unwrap_or_default();
-    if existing.contains("[mcp_servers.hm-edit]") || existing.contains("[mcp_servers.\"hm-edit\"]") {
-        return Ok(false);
+    let desired_cmd = format!("command = \"{escaped_bin}\"");
+    let header_pos = existing
+        .find("[mcp_servers.hm-edit]")
+        .or_else(|| existing.find("[mcp_servers.\"hm-edit\"]"));
+    if let Some(sec_start) = header_pos {
+        let rest = &existing[sec_start..];
+        let sec_end = rest[1..]
+            .find("\n[")
+            .map(|rel| sec_start + 1 + rel + 1)
+            .unwrap_or(existing.len());
+        let section = &existing[sec_start..sec_end];
+        if section.lines().any(|ln| ln.trim() == desired_cmd) {
+            return Ok(false);
+        }
+        let updated_section = if section.lines().any(|ln| ln.trim_start().starts_with("command =")) {
+            let mut out = String::with_capacity(section.len() + desired_cmd.len());
+            for chunk in section.split_inclusive('\n') {
+                let trimmed = chunk.trim_start();
+                if trimmed.starts_with("command =") {
+                    let indent_len = chunk.len() - trimmed.len();
+                    let nl = if chunk.ends_with("\r\n") {
+                        "\r\n"
+                    } else if chunk.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&chunk[..indent_len]);
+                    out.push_str(&desired_cmd);
+                    out.push_str(nl);
+                } else {
+                    out.push_str(chunk);
+                }
+            }
+            out
+        } else {
+            format!("{snippet}\n")
+        };
+        let next = format!(
+            "{}{}{}",
+            &existing[..sec_start],
+            updated_section,
+            &existing[sec_end..]
+        );
+        fs::write(cfg_path, next)
+            .map_err(|err| EditorError::io_error(format!("更新 Codex config.toml 失败: {err}")))?;
+        return Ok(true);
     }
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent)
@@ -276,16 +340,14 @@ fn merge_json_mcp_server(cfg_path: &Path, bin_path: &str) -> Result<bool, Editor
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| EditorError::invalid_input("目标配置文件中的 mcpServers 不是对象"))?;
-    if servers.contains_key("hm-edit") {
+    let desired = json!({
+        "command": bin_path,
+        "args": ["mcp"]
+    });
+    if servers.get("hm-edit") == Some(&desired) {
         return Ok(false);
     }
-    servers.insert(
-        "hm-edit".to_string(),
-        json!({
-            "command": bin_path,
-            "args": ["mcp"]
-        }),
-    );
+    servers.insert("hm-edit".to_string(), desired);
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| EditorError::io_error(format!("创建 MCP 配置目录失败: {err}")))?;
@@ -349,5 +411,34 @@ mod tests {
         assert_eq!(claude["theme"], "dark");
         assert_eq!(claude["mcpServers"]["other"]["command"], "bar");
         assert_eq!(claude["mcpServers"]["hm-edit"]["command"], "/usr/local/bin/hm-edit");
+
+        // Idempotent when binary path matches
+        let same = setup_agents_in_home(
+            home,
+            &["codex".into(), "workbuddy".into(), "claude".into()],
+            true,
+            Some("/usr/local/bin/hm-edit"),
+        )
+        .unwrap();
+        assert!(same.targets.iter().all(|t| !t.mcp_config_updated));
+
+        // Updates stale binary path while preserving neighboring keys
+        let updated = setup_agents_in_home(
+            home,
+            &["codex".into(), "workbuddy".into(), "claude".into()],
+            true,
+            Some("/opt/huimeng/hm-edit"),
+        )
+        .unwrap();
+        assert!(updated.targets.iter().all(|t| t.mcp_config_updated));
+        let toml2 = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(toml2.contains("[mcp_servers.existing]"));
+        assert!(toml2.contains("command = \"/opt/huimeng/hm-edit\""));
+        assert!(!toml2.contains("/usr/local/bin/hm-edit"));
+        let claude2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(claude2["theme"], "dark");
+        assert_eq!(claude2["mcpServers"]["other"]["command"], "bar");
+        assert_eq!(claude2["mcpServers"]["hm-edit"]["command"], "/opt/huimeng/hm-edit");
     }
 }

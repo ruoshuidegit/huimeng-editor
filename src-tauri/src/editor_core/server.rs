@@ -1497,6 +1497,12 @@ fn dispatch_live_rpc(
     if method == "score.profiles" {
         return Ok(super::scoring::list_scoring_profiles());
     }
+    if matches!(
+        method,
+        "library.status" | "library.configure" | "library.search" | "library.audition"
+    ) {
+        return super::rpc::execute_headless(method, params, None);
+    }
     if method == "project.list" {
         let items = super::projects::list_projects();
         return serde_json::to_value(items)
@@ -2536,6 +2542,7 @@ fn mime_for_path(path: &Path) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
         Some("m4a" | "aac") => "audio/mp4",
         Some("ogg") => "audio/ogg",
         _ => "application/octet-stream",

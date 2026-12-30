@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::automix::{compute_energy_bins_250ms, decode_clip_pcm_16k};
+use super::automix::{compute_k_weighted_energy_bins_250ms, decode_clip_pcm_16k};
 use super::ffmpeg::{make_command, FfmpegTools};
 use super::model::{editor_data_root, now_iso, EditorError};
 use super::rhythm::{detect_pcm_onsets, fit_comb_tempo_candidates};
@@ -141,6 +141,10 @@ pub struct SoundAssetEntry {
     pub is_motif: bool,
     #[serde(default)]
     pub is_official_fallback: bool,
+    #[serde(default)]
+    pub is_managed_ai: bool,
+    #[serde(default)]
+    pub user_removed: bool,
     // Stage-1 懒解码声学缓存字段
     #[serde(default)]
     pub probed: bool,
@@ -225,6 +229,8 @@ pub struct LibrarySummary {
     pub excluded_sfx_count: usize,
     pub short_stinger_count: usize,
     pub offline_count: usize,
+    #[serde(default)]
+    pub managed_ai_count: usize,
     pub diagnostics: LibraryDiagnostics,
 }
 
@@ -328,6 +334,24 @@ pub fn validate_library_root(raw: &str, data_root: &Path) -> Result<PathBuf, Edi
             "音库目录不能与工程输出目录重叠，避免把导出文件误扫入曲库",
         ));
     }
+    for (dir_name, msg) in [
+        (
+            "sound-library",
+            "托管 AI 配乐目录会自动纳入本地曲库，无需重复挂载",
+        ),
+        (
+            "scoring-jobs",
+            "在线配乐任务目录存放临时回执与切片，请勿直接挂载为曲库目录",
+        ),
+    ] {
+        let reserved = data_root.join(dir_name);
+        let reserved_canon = fs::canonicalize(&reserved)
+            .map(|p| dunce::simplified(&p).to_path_buf())
+            .unwrap_or(reserved);
+        if clean.starts_with(&reserved_canon) || reserved_canon.starts_with(&clean) {
+            return Err(EditorError::invalid_input(msg));
+        }
+    }
     Ok(clean)
 }
 
@@ -340,6 +364,7 @@ pub fn summarize_index(cfg: &SoundLibraryConfig, idx: &SoundLibraryIndex) -> Lib
     let mut excluded_sfx_count = 0usize;
     let mut short_stinger_count = 0usize;
     let mut offline_count = 0usize;
+    let mut managed_ai_count = 0usize;
     for e in &idx.entries {
         if !e.online {
             offline_count += 1;
@@ -354,6 +379,9 @@ pub fn summarize_index(cfg: &SoundLibraryConfig, idx: &SoundLibraryIndex) -> Lib
             continue;
         }
         total_music += 1;
+        if e.is_managed_ai {
+            managed_ai_count += 1;
+        }
         match e.vocal_class {
             VocalClass::Instrumental => instrumental_count += 1,
             VocalClass::VocalChinese => vocal_cn_count += 1,
@@ -374,6 +402,7 @@ pub fn summarize_index(cfg: &SoundLibraryConfig, idx: &SoundLibraryIndex) -> Lib
         excluded_sfx_count,
         short_stinger_count,
         offline_count,
+        managed_ai_count,
         diagnostics: idx.diagnostics.clone(),
     }
 }
@@ -482,7 +511,7 @@ fn taxonomy() -> &'static TaxonomyPatterns {
             motif_re: re(r"(?i)(?:主旋律|人物主题|主题音乐|爱情主题|宿命感?|leitmotif)"),
             high_int: re(r"(?i)(?:重鼓版?|强节奏|高燃|快节奏|激烈|爆发|战斗|追逐|燃)"),
             low_int: re(r"(?i)(?:弱版|舒缓|安静|柔和|平静|轻柔|慢版|轻缓|空灵|小甜曲)"),
-            era_guzhuang: re(r"(?i)(?:古装|古风|国风|仙侠|修仙|武侠|宫廷|宫斗|宅斗|江湖|朝堂|墨雨云间|卿卿日常|莲花楼|琅琊榜|庆余年|延禧攻略|骊歌行|将夜|海上牧云记|一念关山|绝代双骄|步步惊心|古相思曲|媚者无疆|大奉打更人|春闺梦里人|大梦归离|仙剑|凤凰于飞|宫女扶摇录|天降锦鲤旺全家|珍馐记)"),
+            era_guzhuang: re(r"(?i)(?:古装|古风|国风|古代|王朝|大乾|大雍|秦代|仙侠|修仙|武侠|宫廷|宫斗|宅斗|江湖|朝堂|墨雨云间|卿卿日常|莲花楼|琅琊榜|庆余年|延禧攻略|骊歌行|将夜|海上牧云记|一念关山|绝代双骄|步步惊心|古相思曲|媚者无疆|大奉打更人|春闺梦里人|大梦归离|仙剑|凤凰于飞|宫女扶摇录|天降锦鲤旺全家|珍馐记)"),
             era_modern: re(r"(?i)(?:现代|都市|职场|总裁|豪门|霸总|科技|赛博|电子|电音|狂飙|人民警察|漂白|杀人依赖|非自然死亡|顶楼|不会恋爱的我们|西红柿首富|红果)"),
             era_period: re(r"(?i)(?:年代|民国|谍战|乡村|农村|田园|渔村|伪装者|追风者|父母爱情|大山的荣耀|八零|九零|七零)"),
             moods: vec![
@@ -501,20 +530,20 @@ fn taxonomy() -> &'static TaxonomyPatterns {
             ],
             instruments: vec![
                 ("钢琴", re(r"(?i)(?:钢琴|piano)")),
-                ("弦乐", re(r"(?i)(?:弦乐|低弦|小提琴|大提琴|提琴|strings|violin|\bcello\b)")),
+                ("弦乐", re(r"(?i)(?:弦乐|低弦|弦群|弦组|小提琴|大提琴|提琴|strings|violin|\bcello\b)")),
                 ("管弦乐", re(r"(?i)(?:管弦|交响|orchestr|symphon)")),
                 ("古筝", re(r"(?i)(?:古筝|筝曲|guzheng)")),
                 ("古琴", re(r"(?i)(?:古琴|琴箫|guqin)")),
                 ("琵琶", re(r"(?i)(?:琵琶|pipa)")),
                 ("笛箫", re(r"(?i)(?:笛|箫|flute|dizi)")),
-                ("二胡", re(r"(?i)(?:二胡|erhu)")),
+                ("二胡", re(r"(?i)(?:二胡|中胡|低胡|erhu)")),
                 ("唢呐", re(r"(?i)(?:唢呐|suona)")),
                 ("口琴", re(r"(?i)(?:口琴|harmonica)")),
                 ("吉他", re(r"(?i)(?:吉他|吉它|guitar)")),
-                ("鼓点", re(r"(?i)(?:战鼓|鼓点|鼓声|大鼓|重鼓|打击乐|drum|percussion)")),
+                ("鼓点", re(r"(?i)(?:战鼓|鼓点|鼓声|大鼓|重鼓|堂鼓|定音鼓|革鼓|打击乐|drum|percussion)")),
                 ("电子", re(r"(?i)(?:电子|电音|合成器|赛博|synth|electronic|edm)")),
                 ("爵士", re(r"(?i)(?:爵士|jazz)")),
-                ("民乐", re(r"(?i)(?:民乐|国乐|民族乐)")),
+                ("民乐", re(r"(?i)(?:民乐|国乐|民族乐|低笙|云锣|大阮|扬琴)")),
             ],
             neg_re: re(r"(?:不要|不用|别用|禁用|避免|排除|拒绝|去掉|不含|不使用)([^，,。;；、\s]{1,12})"),
         }
@@ -655,6 +684,7 @@ struct DiscoveredFile {
     root_path: String,
     root_policy: LibraryRootPolicy,
     is_official: bool,
+    is_managed_ai: bool,
     rel_folders: Vec<String>,
     stem: String,
     size_bytes: u64,
@@ -667,6 +697,7 @@ fn walk_root(
     dir: &Path,
     root_policy: LibraryRootPolicy,
     is_official: bool,
+    is_managed_ai: bool,
     out: &mut Vec<DiscoveredFile>,
     diag: &mut LibraryDiagnostics,
 ) {
@@ -705,7 +736,7 @@ fn walk_root(
     let root_str = dunce::simplified(root).display().to_string();
     for (p, meta) in children {
         if meta.is_dir() {
-            walk_root(root, &p, root_policy, is_official, out, diag);
+            walk_root(root, &p, root_policy, is_official, is_managed_ai, out, diag);
             continue;
         }
         if !meta.is_file() || meta.len() == 0 {
@@ -759,6 +790,7 @@ fn walk_root(
             root_path: root_str.clone(),
             root_policy,
             is_official,
+            is_managed_ai,
             rel_folders,
             stem,
             size_bytes: meta.len(),
@@ -793,41 +825,131 @@ pub fn discover_official_fallback_dirs(data_root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// 进程内曲库索引互斥锁：严禁在持有该锁时执行 `walk_root` 或 FFmpeg 转码/解码子进程。
+fn index_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 将无锁阶段完成的 Stage-1 探测结果安全合并回磁盘索引（仅覆盖探测相关字段，避免 lost-update）。
+pub fn persist_probed_entries_at(
+    data_root: &Path,
+    probed_entries: &[SoundAssetEntry],
+) -> Result<(), EditorError> {
+    if probed_entries.is_empty() {
+        return Ok(());
+    }
+    let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = load_index_at(data_root);
+    let mut changed = false;
+    for upd in probed_entries {
+        let pos = disk
+            .entries
+            .iter()
+            .position(|e| e.bank_id == upd.bank_id && e.path == upd.path)
+            .or_else(|| disk.entries.iter().position(|e| e.path == upd.path));
+        let Some(pos) = pos else {
+            continue;
+        };
+        let dst = &mut disk.entries[pos];
+        if !upd.online {
+            if dst.online {
+                dst.online = false;
+                changed = true;
+            }
+            continue;
+        }
+        let field_changed = dst.probed != upd.probed
+            || dst.probe_size_bytes != upd.probe_size_bytes
+            || dst.probe_mtime_ms != upd.probe_mtime_ms
+            || dst.duration_ms != upd.duration_ms
+            || dst.active_start_ms != upd.active_start_ms
+            || dst.active_end_ms != upd.active_end_ms
+            || dst.is_short_stinger != upd.is_short_stinger
+            || dst.bpm != upd.bpm
+            || dst.energy_mean != upd.energy_mean
+            || dst.energy_peak != upd.energy_peak
+            || dst.climax_ms != upd.climax_ms
+            || dst.chorus_entry_ms != upd.chorus_entry_ms
+            || dst.pre_chorus_ms != upd.pre_chorus_ms
+            || dst.entries_ms != upd.entries_ms
+            || dst.loop_start_ms != upd.loop_start_ms
+            || dst.loop_end_ms != upd.loop_end_ms
+            || dst.has_embedded_lyrics != upd.has_embedded_lyrics
+            || dst.pcm_hash_prefix != upd.pcm_hash_prefix
+            || dst.vocal_class != upd.vocal_class;
+        if field_changed {
+            dst.probed = upd.probed;
+            dst.probe_size_bytes = upd.probe_size_bytes;
+            dst.probe_mtime_ms = upd.probe_mtime_ms;
+            dst.duration_ms = upd.duration_ms;
+            dst.active_start_ms = upd.active_start_ms;
+            dst.active_end_ms = upd.active_end_ms;
+            dst.is_short_stinger = upd.is_short_stinger;
+            dst.bpm = upd.bpm;
+            dst.energy_mean = upd.energy_mean;
+            dst.energy_peak = upd.energy_peak;
+            dst.climax_ms = upd.climax_ms;
+            dst.chorus_entry_ms = upd.chorus_entry_ms;
+            dst.pre_chorus_ms = upd.pre_chorus_ms;
+            dst.entries_ms = upd.entries_ms.clone();
+            dst.loop_start_ms = upd.loop_start_ms;
+            dst.loop_end_ms = upd.loop_end_ms;
+            dst.has_embedded_lyrics = upd.has_embedded_lyrics;
+            dst.pcm_hash_prefix = upd.pcm_hash_prefix.clone();
+            dst.vocal_class = upd.vocal_class;
+            changed = true;
+        }
+    }
+    if changed {
+        disk.updated_at = now_iso();
+        save_index_at(data_root, &disk)?;
+    }
+    Ok(())
+}
+
 /// Stage-0 快速全库扫描：仅遍历目录与同大小分桶哈希去重，不解码音频，保持已有 `bank_id` 单调不漂移。
 pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorError> {
     let started = std::time::Instant::now();
     let cfg = load_config_at(data_root);
-    let mut prev_idx = load_index_at(data_root);
     let mut diag = LibraryDiagnostics::default();
 
-    let mut scan_roots: Vec<(PathBuf, LibraryRootPolicy, bool)> = Vec::new();
+    let mut scan_roots: Vec<(PathBuf, LibraryRootPolicy, bool, bool)> = Vec::new();
     let managed = default_managed_library_dir(data_root);
     if managed.is_dir() {
-        scan_roots.push((managed, LibraryRootPolicy::AutoAndManual, false));
+        scan_roots.push((managed, LibraryRootPolicy::AutoAndManual, false, true));
     }
-    let mut user_roots: Vec<(PathBuf, LibraryRootPolicy, bool)> = Vec::new();
+    let mut user_roots: Vec<(PathBuf, LibraryRootPolicy, bool, bool)> = Vec::new();
     for entry in &cfg.roots {
         if !entry.enabled {
             continue;
         }
         let p = PathBuf::from(&entry.path);
         if p.is_dir() {
-            user_roots.push((p, entry.policy, false));
+            user_roots.push((p, entry.policy, false, false));
         } else {
             diag.offline_roots.push(entry.path.clone());
         }
     }
-    user_roots.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
+    user_roots.sort_by_key(|(p, _, _, _)| std::cmp::Reverse(p.components().count()));
     scan_roots.extend(user_roots);
     for off in discover_official_fallback_dirs(data_root) {
-        if !scan_roots.iter().any(|(r, _, _)| r == &off) {
-            scan_roots.push((off, LibraryRootPolicy::AutoAndManual, true));
+        if !scan_roots.iter().any(|(r, _, _, _)| r == &off) {
+            scan_roots.push((off, LibraryRootPolicy::AutoAndManual, true, false));
         }
     }
 
     let mut discovered: Vec<DiscoveredFile> = Vec::new();
-    for (root, policy, is_official) in &scan_roots {
-        walk_root(root, root, *policy, *is_official, &mut discovered, &mut diag);
+    for (root, policy, is_official, is_managed_ai) in &scan_roots {
+        walk_root(
+            root,
+            root,
+            *policy,
+            *is_official,
+            *is_managed_ai,
+            &mut discovered,
+            &mut diag,
+        );
     }
 
     // 1. 预判资产类型并按字节大小分桶，仅对包含音乐候选且同字节数的文件做头中尾快速 SHA-256 去重
@@ -845,7 +967,9 @@ pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorEr
         .map(|(&sz, _)| sz)
         .collect();
 
-    // 保持旧条目的 bank_id 与已缓存声学探测结果，先全部标为 offline，再对在线文件复原
+    // 保持旧条目的 bank_id 与已缓存声学探测结果，仅在合并与写盘阶段持有索引锁
+    let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut prev_idx = load_index_at(data_root);
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(prev_idx.entries.len());
     for (i, e) in prev_idx.entries.iter_mut().enumerate() {
         e.online = false;
@@ -935,6 +1059,8 @@ pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorEr
             e.mtime_ms = df.mtime_ms;
             e.asset_kind = asset_kind;
             e.is_official_fallback = df.is_official;
+            e.is_managed_ai = df.is_managed_ai;
+            e.user_removed = false;
             // 若文件字节未变且已做过探测并发现内嵌歌词，保留探测得出的人声判定
             let still_valid_probe =
                 e.probed && e.probe_size_bytes == df.size_bytes && e.probe_mtime_ms == df.mtime_ms;
@@ -981,6 +1107,8 @@ pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorEr
                 intensity_bias,
                 is_motif,
                 is_official_fallback: df.is_official,
+                is_managed_ai: df.is_managed_ai,
+                user_removed: false,
                 probed: false,
                 probe_size_bytes: 0,
                 probe_mtime_ms: 0,
@@ -1264,7 +1392,7 @@ pub fn probe_entry_in_place(tools: &FfmpegTools, entry: &mut SoundAssetEntry) ->
         .filter(|c| c.confidence >= 0.15)
         .map(|c| c.bpm);
 
-    let bins = compute_energy_bins_250ms(&pcm, 0, 1.0);
+    let bins = compute_k_weighted_energy_bins_250ms(&pcm, 0, 1.0);
     let energy: Vec<f64> = bins
         .into_iter()
         .map(|(_, db)| ((db + 45.0) / 36.0).clamp(0.0, 1.0))
@@ -1326,10 +1454,7 @@ pub fn probe_entry_in_place(tools: &FfmpegTools, entry: &mut SoundAssetEntry) ->
             .collect();
         jumps.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (idx, _) in jumps.into_iter().take(12) {
-            let lo = idx.saturating_sub(5);
-            let dip_i = (lo..=idx)
-                .min_by(|&a, &b| energy[a].total_cmp(&energy[b]))
-                .unwrap_or(idx);
+            let dip_i = idx.saturating_sub(1);
             let t_ms = (dip_i as u64 * 250).max(active_start_ms);
             if t_ms + 3_000 < active_end_ms
                 && entries_ms.iter().all(|&e| e.abs_diff(t_ms) >= 3_000)
@@ -1482,9 +1607,18 @@ pub fn search_music_library_at(
         if let Ok(bid) = num_str.trim().parse::<usize>() {
             if let Some(pos) = idx.entries.iter().position(|e| e.bank_id == bid && e.online && e.asset_kind == AssetKind::Music) {
                 if let Some(ff) = tools {
-                    let changed = probe_entry_in_place(ff, &mut idx.entries[pos]);
-                    if changed {
-                        let _ = save_index_at(data_root, &idx);
+                    let was_probed = idx.entries[pos].probed;
+                    let old_size = idx.entries[pos].probe_size_bytes;
+                    let old_mtime = idx.entries[pos].probe_mtime_ms;
+                    let old_online = idx.entries[pos].online;
+                    let ok = probe_entry_in_place(ff, &mut idx.entries[pos]);
+                    if (ok
+                        && (!was_probed
+                            || idx.entries[pos].probe_size_bytes != old_size
+                            || idx.entries[pos].probe_mtime_ms != old_mtime))
+                        || idx.entries[pos].online != old_online
+                    {
+                        let _ = persist_probed_entries_at(data_root, &[idx.entries[pos].clone()]);
                     }
                 }
                 return Ok(vec![idx.entries[pos].clone()]);
@@ -1592,7 +1726,7 @@ pub fn search_music_library_at(
         .collect();
     reranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut dirty = false;
+    let mut probed_updates: Vec<SoundAssetEntry> = Vec::new();
     let mut seen_pcm: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(req.limit);
     for (_, pos) in reranked {
@@ -1601,9 +1735,17 @@ pub fn search_music_library_at(
         }
         if let Some(ff) = tools {
             let was_probed = idx.entries[pos].probed;
+            let old_size = idx.entries[pos].probe_size_bytes;
+            let old_mtime = idx.entries[pos].probe_mtime_ms;
+            let old_online = idx.entries[pos].online;
             let ok = probe_entry_in_place(ff, &mut idx.entries[pos]);
-            if !was_probed && ok {
-                dirty = true;
+            if (ok
+                && (!was_probed
+                    || idx.entries[pos].probe_size_bytes != old_size
+                    || idx.entries[pos].probe_mtime_ms != old_mtime))
+                || idx.entries[pos].online != old_online
+            {
+                probed_updates.push(idx.entries[pos].clone());
             }
             if !ok || idx.entries[pos].is_short_stinger {
                 continue;
@@ -1619,8 +1761,8 @@ pub fn search_music_library_at(
         }
         out.push(idx.entries[pos].clone());
     }
-    if dirty {
-        let _ = save_index_at(data_root, &idx);
+    if !probed_updates.is_empty() {
+        let _ = persist_probed_entries_at(data_root, &probed_updates);
     }
     Ok(out)
 }
@@ -1762,14 +1904,22 @@ pub fn select_pool_for_episode_at(
         }
     }
 
-    let mut dirty = false;
+    let mut probed_updates: Vec<SoundAssetEntry> = Vec::new();
     let mut seen_pcm: HashSet<String> = HashSet::new();
     let mut result = Vec::with_capacity(chosen_list.len());
     for pos in chosen_list {
         let was_probed = idx.entries[pos].probed;
+        let old_size = idx.entries[pos].probe_size_bytes;
+        let old_mtime = idx.entries[pos].probe_mtime_ms;
+        let old_online = idx.entries[pos].online;
         let ok = probe_entry_in_place(tools, &mut idx.entries[pos]);
-        if !was_probed && ok {
-            dirty = true;
+        if (ok
+            && (!was_probed
+                || idx.entries[pos].probe_size_bytes != old_size
+                || idx.entries[pos].probe_mtime_ms != old_mtime))
+            || idx.entries[pos].online != old_online
+        {
+            probed_updates.push(idx.entries[pos].clone());
         }
         if !ok || idx.entries[pos].is_short_stinger {
             continue;
@@ -1781,8 +1931,8 @@ pub fn select_pool_for_episode_at(
         }
         result.push(idx.entries[pos].clone());
     }
-    if dirty {
-        let _ = save_index_at(data_root, &idx);
+    if !probed_updates.is_empty() {
+        let _ = persist_probed_entries_at(data_root, &probed_updates);
     }
     result
 }
@@ -1792,6 +1942,851 @@ pub fn lookup_bank_entry_at(data_root: &Path, bank_id: usize) -> Option<SoundAss
         .entries
         .into_iter()
         .find(|e| e.bank_id == bank_id && e.online)
+}
+
+pub struct GeneratedMusicArchiveInput<'a> {
+    pub source_wav_path: &'a Path,
+    pub fingerprint_seed: &'a str,
+    pub series_title: Option<&'a str>,
+    pub cue_title: Option<&'a str>,
+    pub profile_id: Option<&'a str>,
+    pub tension: Option<&'a str>,
+    pub context_text: &'a str,
+}
+
+fn sanitize_archive_segment(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.replace("翻自", "");
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for c in cleaned.chars() {
+        let is_sep = c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' | '_');
+        if is_sep {
+            if !out.is_empty() {
+                pending_dash = true;
+            }
+            continue;
+        }
+        if pending_dash && !out.ends_with('-') {
+            out.push('-');
+        }
+        pending_dash = false;
+        out.push(c);
+    }
+    out.trim_matches(|c: char| c == '-' || c == '.' || c.is_whitespace())
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_matches(|c: char| c == '-' || c == '.' || c.is_whitespace())
+        .to_string()
+}
+
+fn archive_mood_folder(profile_id: Option<&str>) -> (&'static str, &'static str) {
+    match profile_id {
+        Some("reversal") => ("反转_reversal", "危局反转"),
+        Some("suspense") => ("悬疑_suspense", "悬疑试探"),
+        Some("vigilance") => ("戒备_vigilance", "戒备加深"),
+        Some("standoff") => ("对峙_standoff", "对峙压迫"),
+        Some("chase") => ("追逐_chase", "追逼交锋"),
+        Some("ambush") => ("突袭_ambush", "危机突袭"),
+        Some("lament") => ("悲伤_lament", "悲意告别"),
+        Some("resolve") => ("坚定_resolve", "坚定展望"),
+        Some("quiet") => ("温情_quiet", "温柔回忆"),
+        Some("daily") => ("日常_daily", "日常叙事"),
+        Some("lively") => ("欢快_lively", "欢快诙谐"),
+        Some("epic") => ("史诗_epic", "史诗恢弘"),
+        _ => ("通用_bgm", "剧情配乐"),
+    }
+}
+
+fn prune_empty_managed_ancestors(start_dir: &Path, root_dir: &Path) {
+    let Ok(canon_root) = fs::canonicalize(root_dir) else {
+        return;
+    };
+    let mut cur = start_dir.to_path_buf();
+    while let Ok(canon_cur) = fs::canonicalize(&cur) {
+        if canon_cur == canon_root || !canon_cur.starts_with(&canon_root) {
+            break;
+        }
+        let is_empty = fs::read_dir(&cur)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if !is_empty || fs::remove_dir(&cur).is_err() {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p.to_path_buf(),
+            None => break,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveGeneratedOutcome {
+    pub entry: SoundAssetEntry,
+    pub newly_archived: bool,
+}
+
+pub struct PreparedGeneratedMusicArchive {
+    tmp_path: PathBuf,
+    target_path: PathBuf,
+    target_dir: PathBuf,
+    suffix_token: String,
+    entry: SoundAssetEntry,
+}
+
+pub fn archive_suffix_token(source_wav_path: &Path, fingerprint_seed: &str) -> String {
+    let seed = fingerprint_seed.trim();
+    let hash10 = if !seed.is_empty() {
+        hex::encode(Sha256::digest(seed.as_bytes()))[..10].to_string()
+    } else {
+        let src_len = fs::metadata(source_wav_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Some(fp) = fast_file_fingerprint(source_wav_path, src_len) {
+            fp.chars().take(10).collect()
+        } else {
+            let fallback_src = format!(
+                "{}:{src_len}",
+                dunce::simplified(source_wav_path).display()
+            );
+            hex::encode(Sha256::digest(fallback_src.as_bytes()))[..10].to_string()
+        }
+    };
+    format!("_{hash10}.m4a")
+}
+
+/// 无锁准备阶段：校验 WAV（>= 15s，排除 `*_aligned.wav`）、转码 M4A 256kbps 至临时文件并执行 Stage-1 探测。
+pub fn prepare_generated_music_archive(
+    data_root: &Path,
+    tools: &FfmpegTools,
+    input: &GeneratedMusicArchiveInput<'_>,
+) -> Result<Option<PreparedGeneratedMusicArchive>, EditorError> {
+    if !input.source_wav_path.is_file() {
+        return Ok(None);
+    }
+    if input
+        .source_wav_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|st| st.ends_with("_aligned"))
+    {
+        return Ok(None);
+    }
+    let Some((src_dur_ms, _)) = probe_duration_and_lyrics(tools, input.source_wav_path) else {
+        return Ok(None);
+    };
+    if src_dur_ms < MIN_AUTO_MUSIC_DURATION_MS {
+        return Ok(None);
+    }
+    let suffix_token = archive_suffix_token(input.source_wav_path, input.fingerprint_seed);
+    let hash10 = suffix_token
+        .trim_start_matches('_')
+        .trim_end_matches(".m4a");
+
+    let (inferred_moods, inferred_era, inferred_channel, inferred_insts, _, _) =
+        extract_tags(input.context_text);
+    let effective_profile = input
+        .profile_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "silence")
+        .or_else(|| inferred_moods.first().map(String::as_str));
+    let era_dir = match inferred_era.as_deref() {
+        Some("guzhuang") => "古装国风",
+        Some("period") => "年代民国",
+        Some("modern") => "现代都市",
+        _ => "通用题材",
+    };
+    let (mood_dir, mood_cn) = archive_mood_folder(effective_profile);
+
+    let series_part = input
+        .series_title
+        .map(|s| sanitize_archive_segment(s, 16))
+        .unwrap_or_default();
+    let raw_title_part = input
+        .cue_title
+        .map(|s| sanitize_archive_segment(s, 20))
+        .unwrap_or_default();
+    let title_part = if raw_title_part.is_empty() {
+        mood_cn.to_string()
+    } else {
+        raw_title_part
+    };
+    let inst_part: String = inferred_insts
+        .iter()
+        .take(2)
+        .map(|s| sanitize_archive_segment(s, 8))
+        .collect::<Vec<_>>()
+        .join("");
+    let ch_part = match inferred_channel.as_deref() {
+        Some("female") => "女频",
+        Some("male") => "男频",
+        _ => "",
+    };
+    let tension_part = match input.tension {
+        Some("acute") => "高燃",
+        Some("calm") => "舒缓",
+        _ => "",
+    };
+    let mut name_parts: Vec<String> = Vec::new();
+    for part in [
+        series_part,
+        title_part,
+        inst_part,
+        ch_part.to_string(),
+        tension_part.to_string(),
+    ] {
+        if !part.is_empty() {
+            name_parts.push(part);
+        }
+    }
+    let stem = format!("{}_纯配乐_{hash10}", name_parts.join("_"));
+    let file_name = format!("{stem}.m4a");
+
+    let managed_root = default_managed_library_dir(data_root);
+    let target_dir = managed_root.join("纯配乐_AI生成").join(era_dir).join(mood_dir);
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| EditorError::io_error(format!("创建托管配乐归档目录失败: {e}")))?;
+    let target_path = target_dir.join(&file_name);
+    let tmp_path = target_dir.join(format!(".tmp_{}.m4a", uuid::Uuid::new_v4().simple()));
+
+    let out = make_command(&tools.ffmpeg_bin)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(dunce::simplified(input.source_wav_path))
+        .args([
+            "-vn",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "256k",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(dunce::simplified(&tmp_path))
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            prune_empty_managed_ancestors(&target_dir, &managed_root);
+            EditorError::io_error(format!("转码 AI 配乐至 M4A 失败: {e}"))
+        })?;
+    if !out.status.success()
+        || fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0) == 0
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = fs::remove_file(&tmp_path);
+        prune_empty_managed_ancestors(&target_dir, &managed_root);
+        return Err(EditorError::io_error(format!(
+            "转码 AI 配乐至 M4A 失败: {}",
+            stderr.trim()
+        )));
+    }
+
+    let meta = fs::metadata(&tmp_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        prune_empty_managed_ancestors(&target_dir, &managed_root);
+        EditorError::io_error(format!("读取归档配乐属性失败: {e}"))
+    })?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    let (mut mood_tags, era, channel, instruments, intensity_bias, is_motif) =
+        extract_tags(&format!("纯配乐_AI生成 {era_dir} {mood_dir} {stem}"));
+    if let Some(prof) = effective_profile {
+        if !mood_tags.iter().any(|m| m == prof) {
+            mood_tags.push(prof.to_string());
+        }
+    }
+
+    let clean_tmp = dunce::simplified(&tmp_path).to_path_buf();
+    let root_str = dunce::simplified(&managed_root).display().to_string();
+    let mut entry = SoundAssetEntry {
+        bank_id: 0,
+        path: clean_tmp.display().to_string(),
+        root_path: root_str,
+        root_policy: LibraryRootPolicy::AutoAndManual,
+        title: sanitize_display_title(&stem),
+        aliases: Vec::new(),
+        size_bytes: meta.len(),
+        mtime_ms,
+        online: true,
+        asset_kind: AssetKind::Music,
+        vocal_class: VocalClass::Instrumental,
+        paired_bank_id: None,
+        is_short_stinger: false,
+        mood_tags,
+        era,
+        channel,
+        instruments,
+        intensity_bias,
+        is_motif,
+        is_official_fallback: false,
+        is_managed_ai: true,
+        user_removed: false,
+        probed: false,
+        probe_size_bytes: 0,
+        probe_mtime_ms: 0,
+        duration_ms: 0,
+        active_start_ms: 0,
+        active_end_ms: 0,
+        bpm: None,
+        energy_mean: 0.0,
+        energy_peak: 0.0,
+        climax_ms: 0,
+        chorus_entry_ms: 0,
+        pre_chorus_ms: 0,
+        entries_ms: Vec::new(),
+        loop_start_ms: 0,
+        loop_end_ms: 0,
+        has_embedded_lyrics: false,
+        pcm_hash_prefix: None,
+    };
+
+    let probed_ok = probe_entry_in_place(tools, &mut entry);
+    entry.vocal_class = VocalClass::Instrumental;
+    if !probed_ok || entry.is_short_stinger {
+        let _ = fs::remove_file(&tmp_path);
+        prune_empty_managed_ancestors(&target_dir, &managed_root);
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedGeneratedMusicArchive {
+        tmp_path,
+        target_path,
+        target_dir,
+        suffix_token,
+        entry,
+    }))
+}
+
+/// 持锁批量提交已准备好的归档文件，确保整个批次仅重读与写回一次 `sound_library_index.json`。
+pub fn commit_prepared_archives_at(
+    data_root: &Path,
+    prepared: Vec<PreparedGeneratedMusicArchive>,
+) -> Result<Vec<ArchiveGeneratedOutcome>, EditorError> {
+    if prepared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let managed_root = default_managed_library_dir(data_root);
+    let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut idx = load_index_at(data_root);
+    let mut outcomes = Vec::with_capacity(prepared.len());
+    let mut dirty = false;
+
+    let mut iter = prepared.into_iter();
+    let cleanup_rest = |rest: std::vec::IntoIter<PreparedGeneratedMusicArchive>| {
+        for r in rest {
+            let _ = fs::remove_file(&r.tmp_path);
+            prune_empty_managed_ancestors(&r.target_dir, &managed_root);
+        }
+    };
+
+    while let Some(mut prep) = iter.next() {
+        let dup_by_suffix = idx
+            .entries
+            .iter()
+            .find(|e| {
+                e.is_managed_ai
+                    && e.online
+                    && e.path.ends_with(&prep.suffix_token)
+                    && Path::new(&e.path).is_file()
+            })
+            .cloned();
+        let target_str = dunce::simplified(&prep.target_path).display().to_string();
+        let dup_by_pcm = if dup_by_suffix.is_none() {
+            prep.entry.pcm_hash_prefix.as_deref().and_then(|pcm_hash| {
+                idx.entries
+                    .iter()
+                    .find(|e| {
+                        e.online
+                            && e.is_managed_ai
+                            && e.path != target_str
+                            && e.pcm_hash_prefix.as_deref() == Some(pcm_hash)
+                            && Path::new(&e.path).is_file()
+                    })
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        if let Some(dup) = dup_by_suffix.or(dup_by_pcm) {
+            let _ = fs::remove_file(&prep.tmp_path);
+            prune_empty_managed_ancestors(&prep.target_dir, &managed_root);
+            outcomes.push(ArchiveGeneratedOutcome {
+                entry: dup,
+                newly_archived: false,
+            });
+            continue;
+        }
+
+        if let Err(e) = fs::create_dir_all(&prep.target_dir) {
+            let _ = fs::remove_file(&prep.tmp_path);
+            prune_empty_managed_ancestors(&prep.target_dir, &managed_root);
+            cleanup_rest(iter);
+            return Err(EditorError::io_error(format!(
+                "创建托管配乐归档目录失败: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&prep.tmp_path, &prep.target_path) {
+            let _ = fs::remove_file(&prep.tmp_path);
+            prune_empty_managed_ancestors(&prep.target_dir, &managed_root);
+            cleanup_rest(iter);
+            return Err(EditorError::io_error(format!(
+                "写入托管 AI 配乐文件失败: {e}"
+            )));
+        }
+        let meta = match fs::metadata(&prep.target_path) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_file(&prep.target_path);
+                prune_empty_managed_ancestors(&prep.target_dir, &managed_root);
+                cleanup_rest(iter);
+                return Err(EditorError::io_error(format!(
+                    "读取归档配乐属性失败: {e}"
+                )));
+            }
+        };
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+
+        prep.entry.path = target_str.clone();
+        prep.entry.online = true;
+        prep.entry.user_removed = false;
+        prep.entry.size_bytes = meta.len();
+        prep.entry.mtime_ms = mtime_ms;
+        prep.entry.probe_size_bytes = meta.len();
+        prep.entry.probe_mtime_ms = mtime_ms;
+
+        if let Some(pos) = idx.entries.iter().position(|e| e.path == target_str) {
+            prep.entry.bank_id = idx.entries[pos].bank_id;
+            idx.entries[pos] = prep.entry.clone();
+        } else {
+            prep.entry.bank_id = idx.entries.len();
+            idx.entries.push(prep.entry.clone());
+        }
+        dirty = true;
+        outcomes.push(ArchiveGeneratedOutcome {
+            entry: prep.entry,
+            newly_archived: true,
+        });
+    }
+
+    if dirty {
+        idx.schema_version = INDEX_SCHEMA_VERSION;
+        idx.updated_at = now_iso();
+        save_index_at(data_root, &idx)?;
+    }
+    Ok(outcomes)
+}
+
+/// 将符合条件的在线 AI 生成原始母带 WAV（>= 15s，排除 `*_aligned.wav`）以 M4A 256kbps
+/// 原子归档至 `<data_root>/sound-library/纯配乐_AI生成/...`，并增量探针入库。
+pub fn archive_generated_music_at(
+    data_root: &Path,
+    tools: &FfmpegTools,
+    input: &GeneratedMusicArchiveInput<'_>,
+) -> Result<Option<ArchiveGeneratedOutcome>, EditorError> {
+    if !input.source_wav_path.is_file() {
+        return Ok(None);
+    }
+    if input
+        .source_wav_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|st| st.ends_with("_aligned"))
+    {
+        return Ok(None);
+    }
+    let suffix_token = archive_suffix_token(input.source_wav_path, input.fingerprint_seed);
+    {
+        let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let idx = load_index_at(data_root);
+        if let Some(existing) = idx.entries.iter().find(|e| {
+            e.is_managed_ai
+                && e.online
+                && e.path.ends_with(&suffix_token)
+                && Path::new(&e.path).is_file()
+        }) {
+            return Ok(Some(ArchiveGeneratedOutcome {
+                entry: existing.clone(),
+                newly_archived: false,
+            }));
+        }
+    }
+    let Some(prep) = prepare_generated_music_archive(data_root, tools, input)? else {
+        return Ok(None);
+    };
+    let mut outcomes = commit_prepared_archives_at(data_root, vec![prep])?;
+    Ok(outcomes.pop())
+}
+
+/// 安全移除自动归档的 AI 配乐条目（绝不触碰外部只读挂载目录，且拒绝删除被工程引用的文件）。
+pub fn remove_managed_entry_at(
+    data_root: &Path,
+    bank_id: usize,
+) -> Result<(SoundLibraryConfig, SoundLibraryIndex), EditorError> {
+    let cfg = load_config_at(data_root);
+    let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut idx = load_index_at(data_root);
+    let Some(pos) = idx
+        .entries
+        .iter()
+        .position(|e| e.bank_id == bank_id && e.online)
+    else {
+        return Err(EditorError::not_found("未找到指定的在线曲库曲目"));
+    };
+    let managed_root = default_managed_library_dir(data_root);
+    let entry_path = PathBuf::from(&idx.entries[pos].path);
+    if !idx.entries[pos].is_managed_ai
+        || !super::storage::is_strictly_within(&managed_root, &entry_path)
+    {
+        return Err(EditorError::invalid_input(
+            "仅支持移除自动归档的 AI 配乐，外部挂载曲库目录严格只读",
+        ));
+    }
+    let (refs, unreadable) =
+        super::storage::collect_other_projects_refs_in(&data_root.join("projects"), None);
+    if unreadable > 0 {
+        return Err(EditorError::invalid_input(
+            "存在无法读取的本地工程，为避免误删引用音频已暂停移除操作",
+        ));
+    }
+    if fs::canonicalize(&entry_path).is_ok_and(|c| refs.contains(&c)) {
+        return Err(EditorError::invalid_input(
+            "该 AI 配乐正被本地工程引用，请先从相关工程时间轴移除后再删除",
+        ));
+    }
+    fs::remove_file(&entry_path)
+        .map_err(|e| EditorError::io_error(format!("删除归档配乐文件失败: {e}")))?;
+    if let Some(parent) = entry_path.parent() {
+        prune_empty_managed_ancestors(parent, &managed_root);
+    }
+    idx.entries[pos].online = false;
+    idx.entries[pos].user_removed = true;
+    idx.updated_at = now_iso();
+    save_index_at(data_root, &idx)?;
+    Ok((cfg, idx))
+}
+
+const MAX_LAZY_PROBES_PER_CUE: usize = 12;
+
+fn rank_and_pick_instrumental_in_index(
+    idx: &mut SoundLibraryIndex,
+    candidate_positions: Vec<usize>,
+    tools: Option<&FfmpegTools>,
+    target_era: &Option<String>,
+    target_ch: &Option<String>,
+    target_insts: &[String],
+    usage_counts: &HashMap<String, usize>,
+    seed: &str,
+    is_split_cont: bool,
+) -> (Option<(String, u64)>, Vec<SoundAssetEntry>) {
+    if candidate_positions.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut ranked: Vec<(f64, [u8; 32], usize)> = candidate_positions
+        .into_iter()
+        .map(|pos| {
+            let e = &idx.entries[pos];
+            let mut sc = if e.is_official_fallback { -3.0 } else { 3.0 };
+            if e.is_managed_ai {
+                sc += 1.0;
+            }
+            if let Some(ref era) = target_era {
+                if e.era.as_deref() == Some(era.as_str()) {
+                    sc += 6.0;
+                } else if e.era.is_some() {
+                    sc -= 5.0;
+                }
+            }
+            if let Some(ref ch) = target_ch {
+                if e.channel.as_deref() == Some(ch.as_str()) {
+                    sc += 2.0;
+                }
+            }
+            let inst_hits = target_insts
+                .iter()
+                .filter(|ti| e.instruments.iter().any(|ei| ei == *ti))
+                .count();
+            sc += inst_hits as f64 * 3.0;
+            let used = *usage_counts.get(&e.path).unwrap_or(&0);
+            sc -= used as f64 * 4.0;
+            let tie: [u8; 32] = Sha256::digest(format!("{seed}:{}", e.bank_id).as_bytes()).into();
+            (sc, tie, pos)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut probed_updates = Vec::new();
+    let mut probe_attempts = 0usize;
+    for (_, _, pos) in ranked {
+        if let Some(ff) = tools {
+            let was_probed = idx.entries[pos].probed;
+            let old_size = idx.entries[pos].probe_size_bytes;
+            let old_mtime = idx.entries[pos].probe_mtime_ms;
+            let old_online = idx.entries[pos].online;
+            if !was_probed && probe_attempts >= MAX_LAZY_PROBES_PER_CUE {
+                continue;
+            }
+            if !was_probed {
+                probe_attempts += 1;
+            }
+            let ok = probe_entry_in_place(ff, &mut idx.entries[pos]);
+            if (ok
+                && (!was_probed
+                    || idx.entries[pos].probe_size_bytes != old_size
+                    || idx.entries[pos].probe_mtime_ms != old_mtime))
+                || idx.entries[pos].online != old_online
+            {
+                probed_updates.push(idx.entries[pos].clone());
+            }
+            if !ok {
+                continue;
+            }
+        }
+        let chosen = &idx.entries[pos];
+        if !chosen.online
+            || chosen.is_short_stinger
+            || chosen.vocal_class != VocalClass::Instrumental
+            || chosen.has_embedded_lyrics
+        {
+            continue;
+        }
+        let uses = *usage_counts.get(&chosen.path).unwrap_or(&0);
+        let source_in_ms = if uses == 0 && !is_split_cont {
+            chosen.active_start_ms
+        } else if chosen.entries_ms.len() > 1 {
+            chosen.entries_ms[uses.max(1) % chosen.entries_ms.len()]
+        } else if chosen.duration_ms > 12_000 {
+            let cap = chosen.duration_ms.saturating_sub(10_000);
+            let offset = if is_split_cont || uses == 1 {
+                6_000.min(cap)
+            } else {
+                11_000.min(cap)
+            };
+            chosen.active_start_ms.saturating_add(offset).min(cap)
+        } else {
+            chosen.active_start_ms
+        };
+        return (Some((chosen.path.clone(), source_in_ms)), probed_updates);
+    }
+    (None, probed_updates)
+}
+
+/// 在已加载索引内严格高置信检索纯器乐（供 `library_first` 批量规划使用，避免重复读写索引并对候选惰性探测）。
+#[allow(clippy::too_many_arguments)]
+pub fn pick_strict_instrumental_in_index(
+    idx: &mut SoundLibraryIndex,
+    tools: Option<&FfmpegTools>,
+    profile_id: &str,
+    palette_line: &str,
+    prev_path: Option<&str>,
+    usage_counts: &HashMap<String, usize>,
+    seed: &str,
+    is_split_cont: bool,
+) -> (Option<(String, u64)>, Vec<SoundAssetEntry>) {
+    if idx.entries.is_empty() {
+        return (None, Vec::new());
+    }
+    let (_, target_era, target_ch, target_insts, _, _) = extract_tags(palette_line);
+    let pool: Vec<usize> = idx
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            if !e.online
+                || e.asset_kind != AssetKind::Music
+                || e.is_short_stinger
+                || e.vocal_class != VocalClass::Instrumental
+                || e.has_embedded_lyrics
+                || e.root_policy != LibraryRootPolicy::AutoAndManual
+                || e.is_official_fallback
+                || !Path::new(&e.path).is_file()
+            {
+                return false;
+            }
+            if !e.mood_tags.iter().any(|m| m == profile_id) {
+                return false;
+            }
+            if let Some(ref req_era) = target_era {
+                if e.era
+                    .as_deref()
+                    .is_some_and(|cand_era| cand_era != req_era.as_str())
+                {
+                    return false;
+                }
+            }
+            if !is_split_cont {
+                if prev_path == Some(e.path.as_str()) {
+                    return false;
+                }
+                if *usage_counts.get(&e.path).unwrap_or(&0) >= 2 {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(pos, _)| pos)
+        .collect();
+    rank_and_pick_instrumental_in_index(
+        idx,
+        pool,
+        tools,
+        &target_era,
+        &target_ch,
+        &target_insts,
+        usage_counts,
+        seed,
+        is_split_cont,
+    )
+}
+
+/// 跨剧集严格高置信检索纯器乐（供 `library_first`「曲库优先，缺口才生成」模式）：
+/// 仅命中精确情绪标签、无年代冲突、非官方兜底，且非拆分续段时避开相邻重复与 >=2 次复用。
+pub fn pick_strict_instrumental_for_cue_at(
+    data_root: &Path,
+    profile_id: &str,
+    palette_line: &str,
+    prev_path: Option<&str>,
+    usage_counts: &HashMap<String, usize>,
+    seed: &str,
+    is_split_cont: bool,
+) -> Option<(String, u64)> {
+    let mut idx = load_index_at(data_root);
+    let tools = super::ffmpeg::resolve_ffmpeg_tools().ok();
+    let (picked, updates) = pick_strict_instrumental_in_index(
+        &mut idx,
+        tools.as_ref(),
+        profile_id,
+        palette_line,
+        prev_path,
+        usage_counts,
+        seed,
+        is_split_cont,
+    );
+    if !updates.is_empty() {
+        let _ = persist_probed_entries_at(data_root, &updates);
+    }
+    picked
+}
+
+/// 在已加载索引内跨剧集检索最匹配的纯器乐条目（供 `library_only` 批量规划使用，避免重复读写索引并对候选惰性探测）。
+#[allow(clippy::too_many_arguments)]
+pub fn pick_best_instrumental_in_index(
+    idx: &mut SoundLibraryIndex,
+    tools: Option<&FfmpegTools>,
+    profile_id: &str,
+    fallback_profiles: &[&str],
+    palette_line: &str,
+    prev_path: Option<&str>,
+    usage_counts: &HashMap<String, usize>,
+    seed: &str,
+    is_split_cont: bool,
+) -> (Option<(String, u64)>, Vec<SoundAssetEntry>) {
+    if idx.entries.is_empty() {
+        return (None, Vec::new());
+    }
+    let (_, target_era, target_ch, target_insts, _, _) = extract_tags(palette_line);
+    let eligible: Vec<usize> = idx
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.online
+                && e.asset_kind == AssetKind::Music
+                && !e.is_short_stinger
+                && e.vocal_class == VocalClass::Instrumental
+                && !e.has_embedded_lyrics
+                && e.root_policy == LibraryRootPolicy::AutoAndManual
+                && Path::new(&e.path).is_file()
+        })
+        .map(|(pos, _)| pos)
+        .collect();
+    if eligible.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let mut all_updates = Vec::new();
+    let mut roles: Vec<&str> = vec![profile_id];
+    roles.extend_from_slice(fallback_profiles);
+    for role in roles {
+        let matched: Vec<usize> = eligible
+            .iter()
+            .copied()
+            .filter(|&pos| idx.entries[pos].mood_tags.iter().any(|m| m == role))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let non_adj: Vec<usize> = matched
+            .iter()
+            .copied()
+            .filter(|&pos| prev_path != Some(idx.entries[pos].path.as_str()))
+            .collect();
+        let pool = if is_split_cont || non_adj.is_empty() {
+            matched
+        } else {
+            non_adj
+        };
+        let (picked, updates) = rank_and_pick_instrumental_in_index(
+            idx,
+            pool,
+            tools,
+            &target_era,
+            &target_ch,
+            &target_insts,
+            usage_counts,
+            seed,
+            is_split_cont,
+        );
+        all_updates.extend(updates);
+        if picked.is_some() {
+            return (picked, all_updates);
+        }
+    }
+    (None, all_updates)
+}
+
+/// 跨剧集检索本地持久化曲库中最匹配的纯器乐条目（供整集配乐 `library_only` 零积分复用）。
+#[allow(clippy::too_many_arguments)]
+pub fn pick_best_instrumental_for_cue_at(
+    data_root: &Path,
+    profile_id: &str,
+    fallback_profiles: &[&str],
+    palette_line: &str,
+    prev_path: Option<&str>,
+    usage_counts: &HashMap<String, usize>,
+    seed: &str,
+    is_split_cont: bool,
+) -> Option<(String, u64)> {
+    let mut idx = load_index_at(data_root);
+    let tools = super::ffmpeg::resolve_ffmpeg_tools().ok();
+    let (picked, updates) = pick_best_instrumental_in_index(
+        &mut idx,
+        tools.as_ref(),
+        profile_id,
+        fallback_profiles,
+        palette_line,
+        prev_path,
+        usage_counts,
+        seed,
+        is_split_cont,
+    );
+    if !updates.is_empty() {
+        let _ = persist_probed_entries_at(data_root, &updates);
+    }
+    picked
 }
 
 pub fn status_summary_json() -> Result<Value, EditorError> {
@@ -1818,7 +2813,7 @@ pub fn render_bank_audition_mp3(
     let clip_s = seconds.clamp(1.0, 30.0);
     let mut idx = load_index_at(data_root);
     let mut resolved: Vec<(PathBuf, f64, Value)> = Vec::new();
-    let mut dirty = false;
+    let mut probed_updates: Vec<SoundAssetEntry> = Vec::new();
 
     for raw in items {
         let (bid_str, off_str) = raw.trim().split_once('@').unwrap_or((raw.trim(), ""));
@@ -1832,8 +2827,17 @@ pub fn render_bank_audition_mp3(
             .position(|e| e.bank_id == bank_id && e.online)
             .ok_or_else(|| EditorError::not_found(format!("未找到在线曲库编号 {bank_id}")))?;
         let was_probed = idx.entries[pos].probed;
-        if probe_entry_in_place(tools, &mut idx.entries[pos]) && !was_probed {
-            dirty = true;
+        let old_size = idx.entries[pos].probe_size_bytes;
+        let old_mtime = idx.entries[pos].probe_mtime_ms;
+        let old_online = idx.entries[pos].online;
+        let ok = probe_entry_in_place(tools, &mut idx.entries[pos]);
+        if (ok
+            && (!was_probed
+                || idx.entries[pos].probe_size_bytes != old_size
+                || idx.entries[pos].probe_mtime_ms != old_mtime))
+            || idx.entries[pos].online != old_online
+        {
+            probed_updates.push(idx.entries[pos].clone());
         }
         let e = &idx.entries[pos];
         let offset_ms: u64 = if off_str.trim().is_empty() {
@@ -1864,8 +2868,8 @@ pub fn render_bank_audition_mp3(
             }),
         ));
     }
-    if dirty {
-        let _ = save_index_at(data_root, &idx);
+    if !probed_updates.is_empty() {
+        let _ = persist_probed_entries_at(data_root, &probed_updates);
     }
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
@@ -2101,5 +3105,235 @@ mod tests {
             idx.diagnostics.unextracted_archive_count,
             idx.diagnostics.scan_duration_ms
         );
+    }
+
+    fn write_test_tone_wav(path: &Path, seconds: u32) {
+        let rate: u32 = 16000;
+        let samples = rate * seconds;
+        let data_bytes = samples * 2;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&rate.to_le_bytes());
+        buf.extend_from_slice(&(rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let v = ((i as f32 * 0.05).sin() * 6000.0) as i16;
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn archive_generated_music_transcodes_tags_dedupes_and_safely_removes() {
+        use crate::editor_core::model::{init_project_from_media, save_project_atomic, AudioClip, MediaAsset};
+        let tools = crate::editor_core::ffmpeg::resolve_ffmpeg_tools().unwrap_or(FfmpegTools {
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+            encoder: "libx264".into(),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let src_dir = tmp.path().join("src");
+        let ext_dir = tmp.path().join("ext");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        let master_wav = src_dir.join("job_abc.wav");
+        let short_wav = src_dir.join("short.wav");
+        let aligned_wav = src_dir.join("job_abc_aligned.wav");
+        write_test_tone_wav(&master_wav, 16);
+        write_test_tone_wav(&short_wav, 8);
+        write_test_tone_wav(&aligned_wav, 16);
+
+        // < 15s and *_aligned.wav must be skipped
+        assert!(archive_generated_music_at(
+            &data_root,
+            &tools,
+            &GeneratedMusicArchiveInput {
+                source_wav_path: &short_wav,
+                fingerprint_seed: "short-seed",
+                series_title: Some("剧集A"),
+                cue_title: Some("短过门"),
+                profile_id: Some("suspense"),
+                tension: Some("uneasy"),
+                context_text: "古装仙侠 古琴 箫",
+            },
+        )
+        .unwrap()
+        .is_none());
+        assert!(archive_generated_music_at(
+            &data_root,
+            &tools,
+            &GeneratedMusicArchiveInput {
+                source_wav_path: &aligned_wav,
+                fingerprint_seed: "aligned-seed",
+                series_title: Some("剧集A"),
+                cue_title: Some("对齐版"),
+                profile_id: Some("suspense"),
+                tension: Some("uneasy"),
+                context_text: "古装仙侠 古琴 箫",
+            },
+        )
+        .unwrap()
+        .is_none());
+
+        // Valid >= 15s raw master archives as M4A with preserved tags
+        let first_out = archive_generated_music_at(
+            &data_root,
+            &tools,
+            &GeneratedMusicArchiveInput {
+                source_wav_path: &master_wav,
+                fingerprint_seed: "master-fp-1",
+                series_title: Some("仙途迷踪"),
+                cue_title: Some("暗流试探"),
+                profile_id: Some("suspense"),
+                tension: Some("uneasy"),
+                context_text: "古装仙侠 古琴 箫",
+            },
+        )
+        .unwrap()
+        .expect("expected archived entry");
+        assert!(first_out.newly_archived);
+        let first = first_out.entry;
+        assert!(first.is_managed_ai);
+        assert_eq!(first.vocal_class, VocalClass::Instrumental);
+        assert_eq!(first.era.as_deref(), Some("guzhuang"));
+        assert!(first.mood_tags.iter().any(|m| m == "suspense"));
+        assert!(first.instruments.iter().any(|i| i == "古琴"));
+        assert!(first.instruments.iter().any(|i| i == "笛箫"));
+        assert!(first.path.ends_with(".m4a"));
+        assert!(first.path.contains("纯配乐_AI生成"));
+        assert!(first.path.contains("古装国风"));
+        assert!(first.path.contains("悬疑_suspense"));
+        assert!(Path::new(&first.path).is_file());
+
+        // Idempotent second call returns exact same bank_id with newly_archived = false
+        let second_out = archive_generated_music_at(
+            &data_root,
+            &tools,
+            &GeneratedMusicArchiveInput {
+                source_wav_path: &master_wav,
+                fingerprint_seed: "master-fp-1",
+                series_title: Some("仙途迷踪"),
+                cue_title: Some("暗流试探"),
+                profile_id: Some("suspense"),
+                tension: Some("uneasy"),
+                context_text: "古装仙侠 古琴 箫",
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!second_out.newly_archived);
+        let second = second_out.entry;
+        assert_eq!(second.bank_id, first.bank_id);
+        assert_eq!(second.path, first.path);
+
+        // Full rescan preserves is_managed_ai and tags
+        let rescanned = rescan_library_at(&data_root).unwrap();
+        let found = rescanned
+            .entries
+            .iter()
+            .find(|e| e.bank_id == first.bank_id)
+            .unwrap();
+        assert!(found.online);
+        assert!(found.is_managed_ai);
+        assert_eq!(found.vocal_class, VocalClass::Instrumental);
+        assert_eq!(found.era.as_deref(), Some("guzhuang"));
+        assert!(found.mood_tags.iter().any(|m| m == "suspense"));
+        assert!(found.instruments.iter().any(|i| i == "古琴"));
+        assert!(found.instruments.iter().any(|i| i == "笛箫"));
+        assert_eq!(
+            summarize_index(&load_config_at(&data_root), &rescanned).managed_ai_count,
+            1
+        );
+
+        // Manual mount of managed sound-library or scoring-jobs is rejected
+        assert!(validate_library_root(&default_managed_library_dir(&data_root).display().to_string(), &data_root).is_err());
+        assert!(validate_library_root(&data_root.join("scoring-jobs").display().to_string(), &data_root).is_err());
+
+        // External mounted track cannot be removed via remove_managed_entry_at
+        let ext_mp3 = ext_dir.join("外部纯音乐.mp3");
+        fs::write(&ext_mp3, b"external-readonly-audio").unwrap();
+        let (_, idx_ext) = add_root_at(
+            &data_root,
+            &ext_dir.display().to_string(),
+            LibraryRootPolicy::AutoAndManual,
+            Some("外部库"),
+        )
+        .unwrap();
+        let ext_entry = idx_ext
+            .entries
+            .iter()
+            .find(|e| e.path.ends_with("外部纯音乐.mp3"))
+            .unwrap();
+        assert!(!ext_entry.is_managed_ai);
+        assert!(remove_managed_entry_at(&data_root, ext_entry.bank_id).is_err());
+        assert!(ext_mp3.is_file());
+
+        // Deletion blocked while referenced by a project
+        let proj_dir = data_root.join("projects/ep1");
+        let raw_mp4 = tmp.path().join("ep1.mp4");
+        fs::write(&raw_mp4, b"mp4").unwrap();
+        let mut proj = init_project_from_media(
+            Some("EP1".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: raw_mp4.display().to_string(),
+                duration_ms: 20_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 3,
+                sha256_prefix: "p1".into(),
+                preview: None,
+            },
+        );
+        proj.audio_clips.push(AudioClip {
+            clip_id: "c1".into(),
+            track_id: "a3".into(),
+            label: "AI配乐".into(),
+            path: first.path.clone(),
+            start_ms: 0,
+            duration_ms: 16_000,
+            source_in_ms: 0,
+            source_duration_ms: 16_000,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: Vec::new(),
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: Some("seed_audio_1_5".into()),
+            stem_origin: Some("generated".into()),
+            waveform_peaks: Vec::new(),
+        });
+        save_project_atomic(&proj_dir.join("project.hmproj.json"), &proj).unwrap();
+        assert!(remove_managed_entry_at(&data_root, first.bank_id).is_err());
+        assert!(Path::new(&first.path).is_file());
+
+        // Unreference project and verify safe removal marks offline
+        proj.audio_clips.clear();
+        save_project_atomic(&proj_dir.join("project.hmproj.json"), &proj).unwrap();
+        let (_, idx_after) = remove_managed_entry_at(&data_root, first.bank_id).unwrap();
+        assert!(!Path::new(&first.path).exists());
+        let removed = idx_after
+            .entries
+            .iter()
+            .find(|e| e.bank_id == first.bank_id)
+            .unwrap();
+        assert!(!removed.online);
+        assert!(removed.user_removed);
     }
 }

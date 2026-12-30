@@ -936,11 +936,38 @@ fn collect_orphan_scoring_job_files(
     if unreadable_projects > 0 {
         return (Vec::new(), total_bytes);
     }
+    let mut combined_refs = all_refs.clone();
+    let motif_dir = scoring_root.join("motif_bank");
+    if motif_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&motif_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if let Some(items) = val["entries"].as_array() {
+                    for item in items {
+                        if let Some(wav) = item["wav_path"].as_str().filter(|s| !s.trim().is_empty()) {
+                            if let Ok(canon) = fs::canonicalize(Path::new(wav)) {
+                                combined_refs.insert(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut all_files = Vec::new();
     collect_files_recursive(&scoring_root, &["motif_bank"], &mut all_files);
     let orphans = all_files
         .into_iter()
-        .filter(|(p, _)| !is_scoring_file_referenced(p, all_refs))
+        .filter(|(p, _)| !is_scoring_file_referenced(p, &combined_refs))
         .collect();
     (orphans, total_bytes)
 }

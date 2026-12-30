@@ -60,22 +60,26 @@ fn usage_text() -> &'static str {
   hm-edit library remove-root --path <DIR>
   hm-edit library set-root-state --path <DIR> [--policy auto_and_manual|highlight_and_manual_only] [--enable | --disable]
   hm-edit library rescan
+  hm-edit library remove-entry --bank-id <ID>
+  hm-edit library backfill-ai [--only-adopted]
   hm-edit library search [--query <TEXT>] [--style <TEXT>] [--mood <ID>] [--vocal-filter all|instrumental|vocal] [--era guzhuang|modern|period] [--limit 24] [--exclude-highlight-roots]
   hm-edit library audition --items <BANK@MS,...> [--seconds 8.0]
   hm-edit score status
+  hm-edit score config [--provider auto|huimeng_cloud|volc_ark] [--auto-archive | --no-auto-archive]
   hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>]
   hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>] --confirm
-  hm-edit music audit [--project <HMPROJ>] [--video <MP4_FILE>] [--density diegetic_only|restrained|standard|dense|adaptive]
+  hm-edit music audit [--project <HMPROJ>] [--video <MP4_FILE>] [--density diegetic_only|restrained|standard|dense|adaptive] [--require-audition-receipt]
+  hm-edit audio audition-mix [--project <HMPROJ>] [--video <MP4_FILE>] [--start-ms <MS>] [--seconds 30] [--base64]
   hm-edit score profiles
   hm-edit score jobs
   hm-edit script apply [--project <HMPROJ>] --expected-revision <N> (--input <JSON> | --input -) [--pack-code <CODE>]
   hm-edit clip tag-scenes [--project <HMPROJ>] (--input <JSON> | --input -)
   hm-edit score cue-sheet [--project <HMPROJ>] [--profile <ID|auto>] [--tension calm|uneasy|tense|acute] [--mood <TEXT>] [--style <TEXT>] [--start-ms <MS>] [--end-ms <MS>] [--duration-s <S>]
-  hm-edit score auto-plan [--project <HMPROJ>] [--max-cues <N>] [--duration-s <S>] [--batch-id <ID>] [--provider auto|huimeng_cloud|volc_ark] [--reuse-mode reuse_first|library_only|fresh] [--series-key <KEY>] [--max-unique <N>]
+  hm-edit score auto-plan [--project <HMPROJ>] [--max-cues <N>] [--duration-s <S>] [--batch-id <ID>] [--provider auto|huimeng_cloud|volc_ark] [--reuse-mode library_first|reuse_first|library_only|fresh] [--series-key <KEY>] [--max-unique <N>]
   hm-edit score bank [--project <HMPROJ>] [--series-key <KEY>]
-  hm-edit score batch [--project <HMPROJ>] [--batch-id <ID>] [--max-cues <N>] [--duration-s <S>] [--max-credits <N>] [--reuse-mode reuse_first|library_only|fresh] [--series-key <KEY>] [--max-unique <N>] [--input <JSON> | --input -] [--keep-a3] [--dry-run]
-  hm-edit score submit [--project <HMPROJ>] --prompt <TEXT> [--start-ms <MS>] [--duration-s <S>] [--job-id <ID>] [--provider auto|huimeng_cloud|volc_ark] [--max-credits <N>] [--auto-import] [--dry-run]
-  hm-edit score import [--project <HMPROJ>] --job-id <ID> [--track a3|a2] [--start-ms <MS>] [--replace-overlap]
+  hm-edit score batch [--project <HMPROJ>] [--batch-id <ID>] [--max-cues <N>] [--duration-s <S>] [--max-credits <N>] [--reuse-mode library_first|reuse_first|library_only|fresh] [--series-key <KEY>] [--max-unique <N>] [--input <JSON> | --input -] [--keep-a3] [--no-archive] [--dry-run]
+  hm-edit score submit [--project <HMPROJ>] --prompt <TEXT> [--start-ms <MS>] [--duration-s <S>] [--job-id <ID>] [--provider auto|huimeng_cloud|volc_ark] [--max-credits <N>] [--auto-import] [--no-archive] [--dry-run]
+  hm-edit score import [--project <HMPROJ>] --job-id <ID> [--track a3|a2] [--start-ms <MS>] [--replace-overlap] [--no-archive]
   hm-edit score separate [--project <HMPROJ>] [--start-ms <MS>] [--end-ms <MS>] [--chunk-s 55] [--stems dialogue,bgm,sfx] [--mute-original] [--dry-run]
   hm-edit score separate-local [--project <HMPROJ>] [--start-ms <MS>] [--end-ms <MS>] [--mute-original] [--no-backfill-bed]
   hm-edit mcp
@@ -132,7 +136,9 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "no-duck" | "mute-original" | "unmute-original" | "auto-import" | "no-subtitles"
             | "keep-a3"
             | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed"
-            | "purge-cloud-cache" | "enable" | "disable" | "exclude-highlight-roots" => {
+            | "purge-cloud-cache" | "enable" | "disable" | "exclude-highlight-roots"
+            | "require-audition-receipt" | "base64"
+            | "auto-archive" | "no-auto-archive" | "no-archive" | "only-adopted" => {
                 booleans.insert(key.to_string());
                 i += 1;
             }
@@ -151,7 +157,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz"
             | "density" | "music-density" | "music-dir"
             | "path" | "policy" | "query" | "vocal-filter" | "era" | "limit" | "items" | "seconds" | "vocal-policy"
-            | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id" => {
+            | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id"
+            | "bank-id" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
                 }
@@ -761,6 +768,28 @@ fn run() -> Result<Option<Value>, EditorError> {
                 .ok_or_else(|| EditorError::invalid_input("缺少标记 ID"))?;
             dispatch_smart("marker.remove", &json!({ "marker_id": marker_id }), proj_ref)?
         }
+        ("audio", "audition-mix") => {
+            let mut params = json!({});
+            if let Some(v) = parsed.multi_videos.first().or_else(|| parsed.flags.get("video")) {
+                params["video_path"] = json!(v);
+            }
+            if let Some(s) = parsed.flags.get("start-ms") {
+                let ms: u64 = s
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--start-ms 必须为非负整数"))?;
+                params["start_ms"] = json!(ms);
+            }
+            if let Some(sec) = parsed.flags.get("seconds") {
+                let val: f64 = sec
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--seconds 必须为数值"))?;
+                params["seconds"] = json!(val);
+            }
+            if parsed.booleans.contains("base64") {
+                params["include_base64"] = json!(true);
+            }
+            dispatch_smart("audio.audition_mix", &params, proj_ref)?
+        }
         ("audio", "mix") => {
             let mut params = json!({});
             for (flag, key) in [
@@ -925,6 +954,24 @@ fn run() -> Result<Option<Value>, EditorError> {
         ("score", "status") => dispatch_smart("score.status", &json!({}), proj_ref)?,
         ("score", "profiles") => dispatch_smart("score.profiles", &json!({}), proj_ref)?,
         ("score", "jobs") => dispatch_smart("score.jobs", &json!({}), proj_ref)?,
+        ("score", "config") => {
+            let mut params = json!({});
+            if let Some(provider) = parsed.flags.get("provider") {
+                params["provider"] = json!(provider);
+            }
+            if parsed.booleans.contains("auto-archive") && parsed.booleans.contains("no-auto-archive")
+            {
+                return Err(EditorError::invalid_input(
+                    "不能同时指定 --auto-archive 和 --no-auto-archive",
+                ));
+            }
+            if parsed.booleans.contains("auto-archive") {
+                params["auto_archive_to_library"] = json!(true);
+            } else if parsed.booleans.contains("no-auto-archive") {
+                params["auto_archive_to_library"] = json!(false);
+            }
+            dispatch_smart("score.config_save", &params, proj_ref)?
+        }
         ("music", "plan") => {
             let mut params = json!({});
             if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
@@ -969,6 +1016,9 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
                 params["music_density"] = json!(d);
+            }
+            if parsed.booleans.contains("require-audition-receipt") {
+                params["require_audition_receipt"] = json!(true);
             }
             dispatch_smart("music.audit", &params, proj_ref)?
         }
@@ -1044,6 +1094,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                 }
                 params["max_credits"] = json!(mc);
             }
+            if parsed.booleans.contains("no-archive") {
+                params["archive_to_library"] = json!(false);
+            }
             dispatch_smart("score.submit", &params, proj_ref)?
         }
         ("score", "import") => {
@@ -1063,6 +1116,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                     .parse::<u64>()
                     .map_err(|_| EditorError::invalid_input("start-ms 必须为非负整数"))?;
                 params["start_ms"] = json!(ms);
+            }
+            if parsed.booleans.contains("no-archive") {
+                params["archive_to_library"] = json!(false);
             }
             dispatch_smart("score.import", &params, proj_ref)?
         }
@@ -1203,6 +1259,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                     params["cues"] = doc;
                 }
             }
+            if parsed.booleans.contains("no-archive") {
+                params["archive_to_library"] = json!(false);
+            }
             dispatch_smart("score.batch", &params, proj_ref)?
         }
         ("score", "separate") => {
@@ -1290,6 +1349,22 @@ fn run() -> Result<Option<Value>, EditorError> {
                 None,
             )?
         }
+        ("library", "remove-entry") => {
+            let bank_raw = parsed
+                .flags
+                .get("bank-id")
+                .or_else(|| parsed.positionals.first())
+                .cloned()
+                .ok_or_else(|| EditorError::invalid_input("缺少 --bank-id <ID>"))?;
+            let bank_id = bank_raw
+                .parse::<u64>()
+                .map_err(|_| EditorError::invalid_input("bank-id 必须为非负整数"))?;
+            dispatch_smart(
+                "library.configure",
+                &json!({ "action": "remove_managed_entry", "bank_id": bank_id }),
+                None,
+            )?
+        }
         ("library", "set-root-state") => {
             let path = parsed
                 .flags
@@ -1315,6 +1390,14 @@ fn run() -> Result<Option<Value>, EditorError> {
             dispatch_smart("library.configure", &params, None)?
         }
         ("library", "rescan") => dispatch_smart("library.configure", &json!({ "action": "rescan" }), None)?,
+        ("library", "backfill-ai") => dispatch_smart(
+            "library.configure",
+            &json!({
+                "action": "backfill_ai",
+                "only_adopted": parsed.booleans.contains("only-adopted"),
+            }),
+            None,
+        )?,
         ("library", "search") => {
             let mut params = json!({
                 "include_highlight_only_roots": !parsed.booleans.contains("exclude-highlight-roots"),
@@ -1392,5 +1475,31 @@ fn main() -> ExitCode {
             eprintln!("{}", err.to_json_value());
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tail;
+
+    #[test]
+    fn parse_tail_accepts_archive_and_library_flags() {
+        let args: Vec<String> = [
+            "--auto-archive",
+            "--no-auto-archive",
+            "--no-archive",
+            "--only-adopted",
+            "--bank-id",
+            "42",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_tail(&args).expect("expected all archive/library flags to parse");
+        assert!(parsed.booleans.contains("auto-archive"));
+        assert!(parsed.booleans.contains("no-auto-archive"));
+        assert!(parsed.booleans.contains("no-archive"));
+        assert!(parsed.booleans.contains("only-adopted"));
+        assert_eq!(parsed.flags.get("bank-id").map(String::as_str), Some("42"));
     }
 }

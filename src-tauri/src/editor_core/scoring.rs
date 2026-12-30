@@ -39,6 +39,12 @@ pub struct ScoringConfig {
     pub ark_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separation_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive_to_library: Option<bool>,
+}
+
+pub fn auto_archive_enabled(cfg: &ScoringConfig) -> bool {
+    cfg.auto_archive_to_library.unwrap_or(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +134,7 @@ pub struct ScoringStatusReport {
     pub huimeng_cloud: HuimengCloudScoreStatus,
     pub recent_jobs_count: usize,
     pub separation_configured: bool,
+    pub auto_archive_to_library: bool,
     pub message: String,
 }
 
@@ -737,6 +744,9 @@ pub fn update_scoring_config_from_json(params: &Value) -> Result<ScoringStatusRe
     if let Some(s) = params["separation_endpoint"].as_str() {
         cfg.separation_endpoint = opt_clean(Some(s));
     }
+    if let Some(v) = params["auto_archive_to_library"].as_bool() {
+        cfg.auto_archive_to_library = Some(v);
+    }
     save_scoring_config(&cfg)?;
     Ok(build_scoring_status_report())
 }
@@ -786,6 +796,7 @@ pub fn build_scoring_status_report() -> ScoringStatusReport {
         huimeng_cloud,
         recent_jobs_count,
         separation_configured,
+        auto_archive_to_library: auto_archive_enabled(&cfg),
         message,
     }
 }
@@ -1341,20 +1352,53 @@ fn download_cloud_audio_to_wav(
 
 fn submit_huimeng_cloud_scoring_job(
     jobs_dir: &Path,
+    library_data_root: Option<&Path>,
     tools: &FfmpegTools,
     project_opt: Option<&mut ProjectFile>,
-    _cfg: &ScoringConfig,
+    cfg: &ScoringConfig,
     params: &Value,
     dry_run: bool,
 ) -> Result<Value, EditorError> {
     let auth = resolve_huimeng_auth();
-    submit_huimeng_cloud_scoring_job_with_auth(jobs_dir, tools, project_opt, &auth, params, dry_run)
+    submit_huimeng_cloud_scoring_job_with_lib(
+        jobs_dir,
+        library_data_root,
+        tools,
+        project_opt,
+        cfg,
+        &auth,
+        params,
+        dry_run,
+    )
 }
 
+#[cfg(test)]
 fn submit_huimeng_cloud_scoring_job_with_auth(
     jobs_dir: &Path,
     tools: &FfmpegTools,
+    project_opt: Option<&mut ProjectFile>,
+    auth: &ResolvedHuimengAuth,
+    params: &Value,
+    dry_run: bool,
+) -> Result<Value, EditorError> {
+    submit_huimeng_cloud_scoring_job_with_lib(
+        jobs_dir,
+        None,
+        tools,
+        project_opt,
+        &ScoringConfig::default(),
+        auth,
+        params,
+        dry_run,
+    )
+}
+
+fn submit_huimeng_cloud_scoring_job_with_lib(
+    jobs_dir: &Path,
+    library_data_root: Option<&Path>,
+    tools: &FfmpegTools,
     mut project_opt: Option<&mut ProjectFile>,
+    cfg: &ScoringConfig,
     auth: &ResolvedHuimengAuth,
     params: &Value,
     dry_run: bool,
@@ -1670,34 +1714,61 @@ fn submit_huimeng_cloud_scoring_job_with_auth(
         }
     }
 
+    let mut archive_meta: Option<Value> = None;
     if receipt.status == "done" && auto_import {
         if let Some(proj) = project_opt.as_deref_mut() {
-            let import_res = import_scoring_job_in_dir(
+            let mut imp_params = json!({
+                "job_id": receipt.job_id,
+                "track_id": params["track_id"].as_str().unwrap_or("a3"),
+                "start_ms": receipt.start_ms
+            });
+            if let Some(arch) = params["archive_to_library"].as_bool() {
+                imp_params["archive_to_library"] = json!(arch);
+            }
+            let import_res = import_scoring_job_with_library(
                 jobs_dir,
+                library_data_root,
+                cfg,
                 tools,
                 proj,
-                &json!({
-                    "job_id": receipt.job_id,
-                    "track_id": params["track_id"].as_str().unwrap_or("a3"),
-                    "start_ms": receipt.start_ms
-                }),
+                &imp_params,
             )?;
             if let Some(cid) = import_res["clip"]["clip_id"].as_str() {
                 receipt.imported_clip_id = Some(cid.to_string());
                 receipt.updated_at = now_iso();
                 write_receipt_atomic(&receipt_path, &receipt)?;
             }
+            if import_res["archived_to_library"].as_bool() == Some(true) {
+                archive_meta = Some(import_res);
+            }
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "idempotent_hit": false,
         "receipt": public_receipt_json(&receipt)
-    }))
+    });
+    if let Some(meta) = archive_meta {
+        out["archived_to_library"] = json!(true);
+        out["archived_bank_id"] = meta["archived_bank_id"].clone();
+        out["archived_library_path"] = meta["archived_library_path"].clone();
+    }
+    Ok(out)
 }
 
 pub fn submit_scoring_job_in_dir(
     jobs_dir: &Path,
+    tools: &FfmpegTools,
+    project_opt: Option<&mut ProjectFile>,
+    cfg: &ScoringConfig,
+    params: &Value,
+) -> Result<Value, EditorError> {
+    submit_scoring_job_with_library(jobs_dir, None, tools, project_opt, cfg, params)
+}
+
+pub fn submit_scoring_job_with_library(
+    jobs_dir: &Path,
+    library_data_root: Option<&Path>,
     tools: &FfmpegTools,
     mut project_opt: Option<&mut ProjectFile>,
     cfg: &ScoringConfig,
@@ -1726,7 +1797,15 @@ pub fn submit_scoring_job_in_dir(
         }
     };
     if chosen_provider == "huimeng_cloud" {
-        return submit_huimeng_cloud_scoring_job(jobs_dir, tools, project_opt, cfg, params, dry_run);
+        return submit_huimeng_cloud_scoring_job(
+            jobs_dir,
+            library_data_root,
+            tools,
+            project_opt,
+            cfg,
+            params,
+            dry_run,
+        );
     }
 
     let body = build_seed_audio_payload(cfg, params)?;
@@ -1934,30 +2013,46 @@ pub fn submit_scoring_job_in_dir(
         }
     }
 
+    let mut archive_meta: Option<Value> = None;
     if receipt.status == "done" && auto_import {
         if let Some(proj) = project_opt.as_deref_mut() {
-            let import_res = import_scoring_job_in_dir(
+            let mut imp_params = json!({
+                "job_id": receipt.job_id,
+                "track_id": params["track_id"].as_str().unwrap_or("a3"),
+                "start_ms": receipt.start_ms
+            });
+            if let Some(arch) = params["archive_to_library"].as_bool() {
+                imp_params["archive_to_library"] = json!(arch);
+            }
+            let import_res = import_scoring_job_with_library(
                 jobs_dir,
+                library_data_root,
+                cfg,
                 tools,
                 proj,
-                &json!({
-                    "job_id": receipt.job_id,
-                    "track_id": params["track_id"].as_str().unwrap_or("a3"),
-                    "start_ms": receipt.start_ms
-                }),
+                &imp_params,
             )?;
             if let Some(cid) = import_res["clip"]["clip_id"].as_str() {
                 receipt.imported_clip_id = Some(cid.to_string());
                 receipt.updated_at = now_iso();
                 write_receipt_atomic(&receipt_path, &receipt)?;
             }
+            if import_res["archived_to_library"].as_bool() == Some(true) {
+                archive_meta = Some(import_res);
+            }
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "idempotent_hit": false,
         "receipt": public_receipt_json(&receipt)
-    }))
+    });
+    if let Some(meta) = archive_meta {
+        out["archived_to_library"] = json!(true);
+        out["archived_bank_id"] = meta["archived_bank_id"].clone();
+        out["archived_library_path"] = meta["archived_library_path"].clone();
+    }
+    Ok(out)
 }
 
 pub fn submit_scoring_job(
@@ -1966,8 +2061,9 @@ pub fn submit_scoring_job(
     params: &Value,
 ) -> Result<Value, EditorError> {
     let dir = scoring_jobs_dir()?;
+    let lib_root = editor_data_root().ok();
     let cfg = load_scoring_config();
-    submit_scoring_job_in_dir(&dir, tools, project_opt, &cfg, params)
+    submit_scoring_job_with_library(&dir, lib_root.as_deref(), tools, project_opt, &cfg, params)
 }
 
 const EPISODE_ACT_TEMPLATES: &[(&str, &str, &str)] = &[
@@ -2236,6 +2332,14 @@ fn profile_fallbacks(profile_id: &str) -> &'static [&'static str] {
 }
 
 fn match_local_music_library(music_library_dir: Option<&Path>, profile_id: &str) -> Option<PathBuf> {
+    match_local_music_library_with_mode(music_library_dir, profile_id, true)
+}
+
+fn match_local_music_library_with_mode(
+    music_library_dir: Option<&Path>,
+    profile_id: &str,
+    allow_fallbacks: bool,
+) -> Option<PathBuf> {
     let dir = music_library_dir?;
     if !dir.is_dir() {
         return None;
@@ -2267,7 +2371,9 @@ fn match_local_music_library(music_library_dir: Option<&Path>, profile_id: &str)
         }
     };
     let mut roles: Vec<&str> = vec![profile_id];
-    roles.extend_from_slice(profile_fallbacks(profile_id));
+    if allow_fallbacks {
+        roles.extend_from_slice(profile_fallbacks(profile_id));
+    }
     for role in roles {
         for needle in needles_for(role) {
             if let Some(hit) = files.iter().find(|p| {
@@ -2337,7 +2443,60 @@ fn pick_motif_entry<'a>(
     None
 }
 
-fn is_allowed_reuse_path(path: &Path, jobs_dir: &Path, music_library_dir: Option<&Path>, project: &ProjectFile) -> bool {
+fn project_archive_context_text(project: &ProjectFile, extra: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(prof) = project.project_score.as_ref().and_then(|ps| ps.profile.as_ref()) {
+        for s in [
+            prof.era.as_str(),
+            prof.genre.as_str(),
+            prof.style.as_str(),
+            prof.tone.as_str(),
+            prof.palette.as_str(),
+        ] {
+            if !s.trim().is_empty() {
+                parts.push(s.trim().to_string());
+            }
+        }
+    }
+    if let Some(ctx) = project.script_context.as_ref() {
+        for s in [
+            ctx.era.as_str(),
+            ctx.genre.as_str(),
+            ctx.style.as_str(),
+            ctx.tone.as_str(),
+            ctx.palette.as_str(),
+        ] {
+            if !s.trim().is_empty() {
+                parts.push(s.trim().to_string());
+            }
+        }
+    }
+    if !extra.trim().is_empty() {
+        parts.push(extra.trim().to_string());
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+fn is_allowed_reuse_path(
+    path: &Path,
+    jobs_dir: &Path,
+    music_library_dir: Option<&Path>,
+    project: &ProjectFile,
+) -> bool {
+    is_allowed_reuse_path_with_root(path, jobs_dir, music_library_dir, None, project)
+}
+
+fn is_allowed_reuse_path_with_root(
+    path: &Path,
+    jobs_dir: &Path,
+    music_library_dir: Option<&Path>,
+    library_data_root: Option<&Path>,
+    project: &ProjectFile,
+) -> bool {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     let Ok(cand) = fs::canonicalize(path) else {
         return false;
     };
@@ -2350,6 +2509,30 @@ fn is_allowed_reuse_path(path: &Path, jobs_dir: &Path, music_library_dir: Option
         if let Ok(ld) = fs::canonicalize(lib) {
             if cand.starts_with(ld) {
                 return true;
+            }
+        }
+    }
+    if let Some(root) = library_data_root {
+        let managed = super::sound_library::default_managed_library_dir(root);
+        if let Ok(md) = fs::canonicalize(managed) {
+            if cand.starts_with(md) {
+                return true;
+            }
+        }
+        for entry in super::sound_library::load_config_at(root).roots {
+            if entry.enabled {
+                if let Ok(rd) = fs::canonicalize(&entry.path) {
+                    if cand.starts_with(rd) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for off in super::sound_library::discover_official_fallback_dirs(root) {
+            if let Ok(od) = fs::canonicalize(off) {
+                if cand.starts_with(od) {
+                    return true;
+                }
             }
         }
     }
@@ -2413,6 +2596,26 @@ pub fn plan_episode_cloud_score_in_dir(
 pub fn plan_episode_cloud_score_with_lib(
     jobs_dir: &Path,
     music_library_dir: Option<&Path>,
+    project: &ProjectFile,
+    cfg: &ScoringConfig,
+    params: &Value,
+    status_override: Option<HuimengCloudScoreStatus>,
+) -> Result<Value, EditorError> {
+    plan_episode_cloud_score_with_lib_and_root(
+        jobs_dir,
+        music_library_dir,
+        None,
+        project,
+        cfg,
+        params,
+        status_override,
+    )
+}
+
+pub fn plan_episode_cloud_score_with_lib_and_root(
+    jobs_dir: &Path,
+    music_library_dir: Option<&Path>,
+    library_data_root: Option<&Path>,
     project: &ProjectFile,
     cfg: &ScoringConfig,
     params: &Value,
@@ -2798,6 +3001,7 @@ pub fn plan_episode_cloud_score_with_lib(
     };
 
     let reuse_mode = match params["reuse_mode"].as_str().map(str::trim).unwrap_or("reuse_first") {
+        "library_first" => "library_first",
         "library_only" => "library_only",
         "fresh" => "fresh",
         _ => "reuse_first",
@@ -2821,6 +3025,17 @@ pub fn plan_episode_cloud_score_with_lib(
     let mut cluster_hit_count = 0usize;
     let mut library_hit_count = 0usize;
     let mut wav_usage: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut lib_index = if matches!(reuse_mode, "library_first" | "library_only") {
+        library_data_root.map(super::sound_library::load_index_at)
+    } else {
+        None
+    };
+    let probe_tools = if lib_index.as_ref().is_some_and(|i| !i.entries.is_empty()) {
+        super::ffmpeg::resolve_ffmpeg_tools().ok()
+    } else {
+        None
+    };
+    let mut probed_updates: Vec<super::sound_library::SoundAssetEntry> = Vec::new();
     let mut prev_wav: Option<String> = None;
     let mut prev_leader_idx: Option<usize> = None;
     // (add_idx, profile_id, tension, dur_ms, uses)
@@ -2933,7 +3148,48 @@ pub fn plan_episode_cloud_score_with_lib(
             }
         }
 
-        if reuse_source.is_none() && reuse_mode == "reuse_first" {
+        if reuse_source.is_none() && reuse_mode == "library_first" {
+            let seed = format!("{}:{i}:libfirst:{}", project.project_id, profile.id);
+            let picked_opt = lib_index.as_mut().and_then(|idx| {
+                let (picked, updates) = super::sound_library::pick_strict_instrumental_in_index(
+                    idx,
+                    probe_tools.as_ref(),
+                    profile.id,
+                    &palette_line,
+                    if is_split_cont { None } else { prev_wav.as_deref() },
+                    &wav_usage,
+                    &seed,
+                    is_split_cont,
+                );
+                probed_updates.extend(updates);
+                picked
+            });
+            if let Some((hit_path, hit_in_ms)) = picked_opt {
+                let used = *wav_usage.get(&hit_path).unwrap_or(&0);
+                reuse_source = Some("local_library");
+                reused_audio_path = Some(hit_path.clone());
+                source_in_ms = hit_in_ms;
+                wav_usage.insert(hit_path.clone(), used + 1);
+                prev_wav = Some(hit_path);
+                prev_leader_idx = None;
+                library_hit_count += 1;
+            } else if let Some(mp3) = match_local_music_library_with_mode(music_library_dir, profile.id, false) {
+                let mp3_str = dunce::simplified(&mp3).display().to_string();
+                let used = *wav_usage.get(&mp3_str).unwrap_or(&0);
+                let adj_conflict = !is_split_cont && prev_wav.as_deref() == Some(mp3_str.as_str());
+                if !adj_conflict && (is_split_cont || used < 2) {
+                    reuse_source = Some("local_library");
+                    reused_audio_path = Some(mp3_str.clone());
+                    source_in_ms = compute_offset_variation_ms(used, 25_000, is_split_cont);
+                    wav_usage.insert(mp3_str.clone(), used + 1);
+                    prev_wav = Some(mp3_str);
+                    prev_leader_idx = None;
+                    library_hit_count += 1;
+                }
+            }
+        }
+
+        if reuse_source.is_none() && matches!(reuse_mode, "reuse_first" | "library_first") {
             let mut matched_ld_pos: Option<usize> = None;
             for (pos, &(ld_idx, ld_prof, ld_ten, _, _)) in cluster_leaders.iter().enumerate() {
                 if ld_prof == profile.id && ld_ten == *tension && (is_split_cont || i.saturating_sub(ld_idx) > 1) {
@@ -2987,11 +3243,36 @@ pub fn plan_episode_cloud_score_with_lib(
                 prev_wav = Some(hit.wav_path.clone());
                 prev_leader_idx = None;
                 bank_hit_count += 1;
+            } else if let Some((hit_path, hit_in_ms)) = lib_index.as_mut().and_then(|idx| {
+                let (picked, updates) = super::sound_library::pick_best_instrumental_in_index(
+                    idx,
+                    probe_tools.as_ref(),
+                    profile.id,
+                    profile_fallbacks(profile.id),
+                    &palette_line,
+                    if is_split_cont { None } else { prev_wav.as_deref() },
+                    &wav_usage,
+                    &seed,
+                    is_split_cont,
+                );
+                probed_updates.extend(updates);
+                picked
+            }) {
+                let used = *wav_usage.get(&hit_path).unwrap_or(&0);
+                reuse_source = Some("local_library");
+                reused_audio_path = Some(hit_path.clone());
+                source_in_ms = hit_in_ms;
+                wav_usage.insert(hit_path.clone(), used + 1);
+                prev_wav = Some(hit_path);
+                prev_leader_idx = None;
+                library_hit_count += 1;
             } else if let Some(mp3) = match_local_music_library(music_library_dir, profile.id) {
                 let mp3_str = dunce::simplified(&mp3).display().to_string();
+                let used = *wav_usage.get(&mp3_str).unwrap_or(&0);
                 reuse_source = Some("local_library");
                 reused_audio_path = Some(mp3_str.clone());
                 source_in_ms = 0;
+                wav_usage.insert(mp3_str.clone(), used + 1);
                 prev_wav = Some(mp3_str);
                 prev_leader_idx = None;
                 library_hit_count += 1;
@@ -3049,6 +3330,12 @@ pub fn plan_episode_cloud_score_with_lib(
             "series_key": series_key,
             "palette_hash": pal_hash
         }));
+    }
+
+    if !probed_updates.is_empty() {
+        if let Some(root) = library_data_root {
+            let _ = super::sound_library::persist_probed_entries_at(root, &probed_updates);
+        }
     }
 
     // 合并 add 与 silence 并补齐呼吸间隔
@@ -3326,9 +3613,18 @@ pub fn plan_episode_cloud_score(
     params: &Value,
 ) -> Result<Value, EditorError> {
     let dir = scoring_jobs_dir()?;
-    let lib_dir = editor_data_root().ok().map(|r| r.join("music-library"));
+    let data_root = editor_data_root().ok();
+    let lib_dir = data_root.as_ref().map(|r| r.join("music-library"));
     let cfg = load_scoring_config();
-    plan_episode_cloud_score_with_lib(&dir, lib_dir.as_deref(), project, &cfg, params, None)
+    plan_episode_cloud_score_with_lib_and_root(
+        &dir,
+        lib_dir.as_deref(),
+        data_root.as_deref(),
+        project,
+        &cfg,
+        params,
+        None,
+    )
 }
 
 pub fn run_episode_cloud_score_batch_in_dir(
@@ -3339,12 +3635,43 @@ pub fn run_episode_cloud_score_batch_in_dir(
     params: &Value,
     status_override: Option<HuimengCloudScoreStatus>,
 ) -> Result<Value, EditorError> {
-    run_episode_cloud_score_batch_with_lib(jobs_dir, None, project, tools, cfg, params, status_override)
+    run_episode_cloud_score_batch_with_lib_and_root(
+        jobs_dir,
+        None,
+        None,
+        project,
+        tools,
+        cfg,
+        params,
+        status_override,
+    )
 }
 
 pub fn run_episode_cloud_score_batch_with_lib(
     jobs_dir: &Path,
     music_library_dir: Option<&Path>,
+    project: &mut ProjectFile,
+    tools: &FfmpegTools,
+    cfg: &ScoringConfig,
+    params: &Value,
+    status_override: Option<HuimengCloudScoreStatus>,
+) -> Result<Value, EditorError> {
+    run_episode_cloud_score_batch_with_lib_and_root(
+        jobs_dir,
+        music_library_dir,
+        None,
+        project,
+        tools,
+        cfg,
+        params,
+        status_override,
+    )
+}
+
+pub fn run_episode_cloud_score_batch_with_lib_and_root(
+    jobs_dir: &Path,
+    music_library_dir: Option<&Path>,
+    library_data_root: Option<&Path>,
     project: &mut ProjectFile,
     tools: &FfmpegTools,
     cfg: &ScoringConfig,
@@ -3366,7 +3693,15 @@ pub fn run_episode_cloud_score_batch_with_lib(
                 "cues": custom
             })
         }
-        None => plan_episode_cloud_score_with_lib(jobs_dir, music_library_dir, project, cfg, params, status_override)?,
+        None => plan_episode_cloud_score_with_lib_and_root(
+            jobs_dir,
+            music_library_dir,
+            library_data_root,
+            project,
+            cfg,
+            params,
+            status_override,
+        )?,
     };
     let batch_id = plan["batch_id"].as_str().unwrap_or("ep_score").to_string();
     let provider = plan["provider"].as_str().unwrap_or("huimeng_cloud").to_string();
@@ -3425,10 +3760,23 @@ pub fn run_episode_cloud_score_batch_with_lib(
     let fade_in_ms = params["fade_in_ms"].as_u64().unwrap_or(600).min(5000);
     let fade_out_ms = params["fade_out_ms"].as_u64().unwrap_or(1200).min(5000);
 
+    struct BatchSucceededCue {
+        start_ms: u64,
+        target_end_ms: u64,
+        title: String,
+        job_id: String,
+        source_job_id: String,
+        wav_path: PathBuf,
+        req_src_in: u64,
+        profile_id: String,
+        tension: String,
+        is_from_local_library: bool,
+        prompt_text: String,
+    }
     let mut spent_or_reserved = 0.0f64;
-    // (start_ms, target_end_ms, title, job_id, wav_path, source_in_ms, profile_id, tension)
-    let mut succeeded: Vec<(u64, u64, String, String, PathBuf, u64, String, String)> = Vec::new();
-    let mut wav_by_cue_idx: std::collections::HashMap<usize, (PathBuf, String)> = std::collections::HashMap::new();
+    let mut succeeded: Vec<BatchSucceededCue> = Vec::new();
+    let mut wav_by_cue_idx: std::collections::HashMap<usize, (PathBuf, String, bool, String)> =
+        std::collections::HashMap::new();
     let mut failed = 0usize;
     let mut idempotent_hits = 0usize;
     let mut bank_hits = 0usize;
@@ -3452,11 +3800,19 @@ pub fn run_episode_cloud_score_batch_with_lib(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{batch_id}-c{:02}", idx + 1));
+        let cue_slot = cue["cue_index"].as_u64().map(|v| v as usize).unwrap_or(idx);
 
         // 1. 系列主题库 / 本地免费曲库直接复用（零网络、零扣费）
         if let Some(reused_p) = cue["reused_audio_path"].as_str().filter(|s| !s.is_empty()) {
             let candidate = PathBuf::from(reused_p);
-            if !is_allowed_reuse_path(&candidate, jobs_dir, music_library_dir, project) || !candidate.is_file() {
+            if !is_allowed_reuse_path_with_root(
+                &candidate,
+                jobs_dir,
+                music_library_dir,
+                library_data_root,
+                project,
+            ) || !candidate.is_file()
+            {
                 failed += 1;
                 results.push(json!({
                     "job_id": job_id,
@@ -3467,14 +3823,27 @@ pub fn run_episode_cloud_score_batch_with_lib(
                 }));
                 continue;
             }
-            if reuse_src == "local_library" {
+            let from_local_lib = reuse_src == "local_library";
+            if from_local_lib {
                 library_hits += 1;
             } else {
                 bank_hits += 1;
             }
             idempotent_hits += 1;
-            wav_by_cue_idx.insert(idx, (candidate.clone(), job_id.clone()));
-            succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), candidate, source_in_ms, cue_prof.clone(), cue_ten.clone()));
+            wav_by_cue_idx.insert(cue_slot, (candidate.clone(), job_id.clone(), from_local_lib, prompt.clone()));
+            succeeded.push(BatchSucceededCue {
+                start_ms,
+                target_end_ms,
+                title: title.clone(),
+                job_id: job_id.clone(),
+                source_job_id: job_id.clone(),
+                wav_path: candidate,
+                req_src_in: source_in_ms,
+                profile_id: cue_prof.clone(),
+                tension: cue_ten.clone(),
+                is_from_local_library: from_local_lib,
+                prompt_text: prompt.clone(),
+            });
             results.push(json!({
                 "job_id": job_id,
                 "title": title,
@@ -3489,10 +3858,22 @@ pub fn run_episode_cloud_score_batch_with_lib(
 
         // 2. 同集情绪簇共享：直接取领头段已产出的 WAV（零重复生成）
         if let Some(ld_idx) = cue["reuse_cue_index"].as_u64().map(|v| v as usize) {
-            if let Some((ld_wav, ld_jid)) = wav_by_cue_idx.get(&ld_idx).cloned() {
+            if let Some((ld_wav, ld_jid, ld_from_lib, ld_prompt)) = wav_by_cue_idx.get(&ld_idx).cloned() {
                 cluster_hits += 1;
                 idempotent_hits += 1;
-                succeeded.push((start_ms, target_end_ms, title.clone(), format!("{ld_jid}-cl{idx}"), ld_wav, source_in_ms, cue_prof.clone(), cue_ten.clone()));
+                succeeded.push(BatchSucceededCue {
+                    start_ms,
+                    target_end_ms,
+                    title: title.clone(),
+                    job_id: format!("{ld_jid}-cl{idx}"),
+                    source_job_id: ld_jid,
+                    wav_path: ld_wav,
+                    req_src_in: source_in_ms,
+                    profile_id: cue_prof.clone(),
+                    tension: cue_ten.clone(),
+                    is_from_local_library: ld_from_lib,
+                    prompt_text: ld_prompt,
+                });
                 results.push(json!({
                     "job_id": job_id,
                     "title": title,
@@ -3598,8 +3979,20 @@ pub fn run_episode_cloud_score_batch_with_lib(
                                 },
                             );
                         }
-                        wav_by_cue_idx.insert(idx, (wav.clone(), job_id.clone()));
-                        succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), wav, source_in_ms, cue_prof.clone(), cue_ten.clone()));
+                        wav_by_cue_idx.insert(cue_slot, (wav.clone(), job_id.clone(), false, prompt.clone()));
+                        succeeded.push(BatchSucceededCue {
+                            start_ms,
+                            target_end_ms,
+                            title: title.clone(),
+                            job_id: job_id.clone(),
+                            source_job_id: job_id.clone(),
+                            wav_path: wav,
+                            req_src_in: source_in_ms,
+                            profile_id: cue_prof.clone(),
+                            tension: cue_ten.clone(),
+                            is_from_local_library: false,
+                            prompt_text: prompt.clone(),
+                        });
                     } else {
                         failed += 1;
                     }
@@ -3630,13 +4023,22 @@ pub fn run_episode_cloud_score_batch_with_lib(
 
     let mut imported_clip_ids = Vec::new();
     let mut align_reports: Vec<Value> = Vec::new();
+    let mut archived_bank_ids: Vec<usize> = Vec::new();
     if !succeeded.is_empty() {
-        succeeded.sort_by_key(|item| item.0);
+        succeeded.sort_by_key(|item| item.start_ms);
         let mut new_clips = Vec::new();
         let total_ms = project.total_duration_ms();
-        for (i, (start_ms, target_end_ms, title, job_id, wav_path, req_src_in, profile_id, tension)) in succeeded.iter().enumerate() {
+        for (i, item) in succeeded.iter().enumerate() {
+            let start_ms = &item.start_ms;
+            let target_end_ms = &item.target_end_ms;
+            let title = &item.title;
+            let job_id = &item.job_id;
+            let wav_path = &item.wav_path;
+            let req_src_in = &item.req_src_in;
+            let profile_id = &item.profile_id;
+            let tension = &item.tension;
             let (probed_ms, peaks) = probe_audio_file(tools, wav_path)?;
-            let next_start = succeeded.get(i + 1).map_or(total_ms, |v| v.0);
+            let next_start = succeeded.get(i + 1).map_or(total_ms, |v| v.start_ms);
             let end_ms = (*target_end_ms).min(next_start).min(total_ms);
             let target_span = end_ms.saturating_sub(*start_ms);
             if target_span < 100 || probed_ms < 100 {
@@ -3645,7 +4047,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
             let first_src_in = (*req_src_in).min(probed_ms / 3);
             let first_avail = probed_ms.saturating_sub(first_src_in);
             let mut aligned_single: Option<(PathBuf, u64, Vec<f32>)> = None;
-            if first_src_in == 0 && target_span >= 1_000 {
+            if first_src_in == 0 && target_span >= 1_000 && probed_ms <= 65_000 {
                 let target_bpm = parse_profile_tempo_midpoint(if profile_id.is_empty() {
                     None
                 } else {
@@ -3683,6 +4085,16 @@ pub fn run_episode_cloud_score_batch_with_lib(
                     }
                 }
             }
+            let (clip_provider, clip_stem_origin) = if item.is_from_local_library {
+                let origin = if profile_id.is_empty() {
+                    "dramatic_bgm".to_string()
+                } else {
+                    format!("dramatic_bgm:{profile_id}")
+                };
+                ("local_library".to_string(), origin)
+            } else {
+                ("seed_audio_1_5".to_string(), "generated".to_string())
+            };
             if let Some((a_wav, a_ms, a_peaks)) = aligned_single {
                 let dur_ms = target_span.min(a_ms);
                 let clip_id = stable_uuid(
@@ -3708,8 +4120,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
                     gain_points: Vec::new(),
                     subtitle_cue_id: None,
                     voice_name: None,
-                    provider: Some("seed_audio_1_5".to_string()),
-                    stem_origin: Some("generated".to_string()),
+                    provider: Some(clip_provider),
+                    stem_origin: Some(clip_stem_origin),
                     waveform_peaks: a_peaks,
                 });
             } else if target_span <= first_avail.saturating_add(1_500) {
@@ -3737,8 +4149,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
                     gain_points: Vec::new(),
                     subtitle_cue_id: None,
                     voice_name: None,
-                    provider: Some("seed_audio_1_5".to_string()),
-                    stem_origin: Some("generated".to_string()),
+                    provider: Some(clip_provider),
+                    stem_origin: Some(clip_stem_origin),
                     waveform_peaks: peaks,
                 });
             } else {
@@ -3796,8 +4208,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
                         gain_points: Vec::new(),
                         subtitle_cue_id: None,
                         voice_name: None,
-                        provider: Some("seed_audio_1_5".to_string()),
-                        stem_origin: Some("generated".to_string()),
+                        provider: Some(clip_provider.clone()),
+                        stem_origin: Some(clip_stem_origin.clone()),
                         waveform_peaks: peaks.clone(),
                     });
                     if is_last {
@@ -3840,6 +4252,79 @@ pub fn run_episode_cloud_score_batch_with_lib(
         }
         project.revision += 1;
         project.touch();
+
+        let should_archive = params["archive_to_library"]
+            .as_bool()
+            .unwrap_or_else(|| auto_archive_enabled(cfg));
+        if should_archive {
+            if let Some(root) = library_data_root {
+                let series_title = human_series_title_for_archive(project, Some(&default_series_key));
+                let snapshot_idx = super::sound_library::load_index_at(root);
+                let online_managed: Vec<&super::sound_library::SoundAssetEntry> = snapshot_idx
+                    .entries
+                    .iter()
+                    .filter(|e| e.online && e.is_managed_ai && Path::new(&e.path).is_file())
+                    .collect();
+                let mut seen_raw_wavs = std::collections::HashSet::new();
+                let mut prepared = Vec::new();
+                for item in &succeeded {
+                    if item.is_from_local_library {
+                        continue;
+                    }
+                    let raw_key = fs::canonicalize(&item.wav_path)
+                        .unwrap_or_else(|_| item.wav_path.clone());
+                    if !seen_raw_wavs.insert(raw_key) {
+                        continue;
+                    }
+                    let rec_fp = fs::read_to_string(jobs_dir.join(format!("{}.json", item.source_job_id)))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<ScoringJobReceipt>(&s).ok())
+                        .map(|r| r.fingerprint);
+                    let fp_seed = rec_fp.as_deref().unwrap_or(item.source_job_id.as_str());
+                    let suffix = super::sound_library::archive_suffix_token(&item.wav_path, fp_seed);
+                    if online_managed.iter().any(|e| e.path.ends_with(&suffix)) {
+                        continue;
+                    }
+                    let ctx_text = project_archive_context_text(
+                        project,
+                        &format!("{} {}", item.title, item.prompt_text),
+                    );
+                    let archive_in = super::sound_library::GeneratedMusicArchiveInput {
+                        source_wav_path: &item.wav_path,
+                        fingerprint_seed: fp_seed,
+                        series_title: series_title.as_deref(),
+                        cue_title: Some(item.title.as_str()),
+                        profile_id: if item.profile_id.is_empty() {
+                            None
+                        } else {
+                            Some(item.profile_id.as_str())
+                        },
+                        tension: if item.tension.is_empty() {
+                            None
+                        } else {
+                            Some(item.tension.as_str())
+                        },
+                        context_text: &ctx_text,
+                    };
+                    if let Ok(Some(prep)) =
+                        super::sound_library::prepare_generated_music_archive(root, tools, &archive_in)
+                    {
+                        prepared.push(prep);
+                    }
+                }
+                if let Ok(outcomes) =
+                    super::sound_library::commit_prepared_archives_at(root, prepared)
+                {
+                    for outcome in outcomes {
+                        if outcome.newly_archived
+                            && !archived_bank_ids.contains(&outcome.entry.bank_id)
+                        {
+                            archived_bank_ids.push(outcome.entry.bank_id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let overall = if succeeded.is_empty() {
@@ -3863,6 +4348,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
         "cluster_hits": cluster_hits,
         "library_hits": library_hits,
         "new_generated": new_generated,
+        "archived_to_library": archived_bank_ids.len(),
+        "archived_bank_ids": archived_bank_ids,
         "imported_clip_ids": imported_clip_ids,
         "align_reports": align_reports,
         "results": results
@@ -3875,9 +4362,19 @@ pub fn run_episode_cloud_score_batch(
     params: &Value,
 ) -> Result<Value, EditorError> {
     let dir = scoring_jobs_dir()?;
-    let lib_dir = editor_data_root().ok().map(|r| r.join("music-library"));
+    let data_root = editor_data_root().ok();
+    let lib_dir = data_root.as_ref().map(|r| r.join("music-library"));
     let cfg = load_scoring_config();
-    run_episode_cloud_score_batch_with_lib(&dir, lib_dir.as_deref(), project, tools, &cfg, params, None)
+    run_episode_cloud_score_batch_with_lib_and_root(
+        &dir,
+        lib_dir.as_deref(),
+        data_root.as_deref(),
+        project,
+        tools,
+        &cfg,
+        params,
+        None,
+    )
 }
 
 pub fn list_scoring_receipts_in_dir(jobs_dir: &Path) -> Result<Value, EditorError> {
@@ -3973,6 +4470,24 @@ pub fn import_scoring_job_in_dir(
     project: &mut ProjectFile,
     params: &Value,
 ) -> Result<Value, EditorError> {
+    import_scoring_job_with_library(
+        jobs_dir,
+        None,
+        &ScoringConfig::default(),
+        tools,
+        project,
+        params,
+    )
+}
+
+pub fn import_scoring_job_with_library(
+    jobs_dir: &Path,
+    library_data_root: Option<&Path>,
+    cfg: &ScoringConfig,
+    tools: &FfmpegTools,
+    project: &mut ProjectFile,
+    params: &Value,
+) -> Result<Value, EditorError> {
     let raw_id = params["job_id"]
         .as_str()
         .map(str::trim)
@@ -4011,6 +4526,7 @@ pub fn import_scoring_job_in_dir(
     if track_id != "a2" && track_id != "a3" {
         return Err(EditorError::invalid_input("目标音轨仅支持 a2 或 a3"));
     }
+    let is_a3 = track_id == "a3";
     let start_ms = params["start_ms"].as_u64().unwrap_or(receipt.start_ms);
     let replace_overlap = params["replace_overlap"].as_bool().unwrap_or(false);
     let align_to_hits = params["align_to_hits"].as_bool().unwrap_or(true);
@@ -4155,13 +4671,77 @@ pub fn import_scoring_job_in_dir(
     receipt.updated_at = now_iso();
     let _ = write_receipt_atomic(&receipt_path, &receipt);
 
-    Ok(json!({
+    let mut archived_to_library = false;
+    let mut archived_bank_id: Option<usize> = None;
+    let mut archived_library_path: Option<String> = None;
+    let should_archive = is_a3
+        && params["archive_to_library"]
+            .as_bool()
+            .unwrap_or_else(|| auto_archive_enabled(cfg));
+    if should_archive {
+        if let Some(root) = library_data_root {
+            let legacy_meta = if receipt.profile_id.is_none() || receipt.title.is_none() {
+                parse_legacy_receipt_meta(&receipt.prompt_preview)
+            } else {
+                None
+            };
+            let eff_prof = receipt
+                .profile_id
+                .as_deref()
+                .or_else(|| legacy_meta.as_ref().map(|m| m.1.as_str()));
+            let eff_tension = receipt
+                .tension
+                .as_deref()
+                .or_else(|| legacy_meta.as_ref().map(|m| m.2.as_str()));
+            let eff_title = receipt
+                .title
+                .as_deref()
+                .or_else(|| legacy_meta.as_ref().map(|m| m.3.as_str()));
+            let series_title =
+                human_series_title_for_archive(project, receipt.series_key.as_deref());
+            let ctx_text = project_archive_context_text(
+                project,
+                &format!("{} {}", eff_title.unwrap_or(""), receipt.prompt_preview),
+            );
+            let fp_seed = if receipt.fingerprint.trim().is_empty() {
+                receipt.job_id.as_str()
+            } else {
+                receipt.fingerprint.as_str()
+            };
+            let archive_in = super::sound_library::GeneratedMusicArchiveInput {
+                source_wav_path: &wav_path,
+                fingerprint_seed: fp_seed,
+                series_title: series_title.as_deref(),
+                cue_title: eff_title,
+                profile_id: eff_prof,
+                tension: eff_tension,
+                context_text: &ctx_text,
+            };
+            if let Ok(Some(outcome)) =
+                super::sound_library::archive_generated_music_at(root, tools, &archive_in)
+            {
+                archived_to_library = outcome.newly_archived;
+                archived_bank_id = Some(outcome.entry.bank_id);
+                archived_library_path = Some(outcome.entry.path);
+            }
+        }
+    }
+
+    let mut out = json!({
         "revision": project.revision,
         "replace_overlap": replace_overlap,
         "align_report": align_report,
         "clip": inserted_clone,
-        "receipt": public_receipt_json(&receipt)
-    }))
+        "receipt": public_receipt_json(&receipt),
+        "archived_to_library": archived_to_library
+    });
+    if let Some(bid) = archived_bank_id {
+        out["archived_bank_id"] = json!(bid);
+    }
+    if let Some(lp) = archived_library_path {
+        out["archived_library_path"] = json!(lp);
+    }
+    Ok(out)
 }
 
 pub fn import_scoring_job_to_project(
@@ -4170,7 +4750,420 @@ pub fn import_scoring_job_to_project(
     params: &Value,
 ) -> Result<Value, EditorError> {
     let dir = scoring_jobs_dir()?;
-    import_scoring_job_in_dir(&dir, tools, project, params)
+    let lib_root = editor_data_root().ok();
+    let cfg = load_scoring_config();
+    import_scoring_job_with_library(&dir, lib_root.as_deref(), &cfg, tools, project, params)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackfillArchiveReport {
+    pub scanned_done_receipts: usize,
+    pub newly_archived_count: usize,
+    pub already_archived_count: usize,
+    pub skipped_short_count: usize,
+    pub skipped_unadopted_count: usize,
+    #[serde(default)]
+    pub skipped_removed_count: usize,
+    pub failed_count: usize,
+    pub archived_bank_ids: Vec<usize>,
+}
+
+fn human_series_title_for_archive(
+    project: &ProjectFile,
+    fallback_series_key: Option<&str>,
+) -> Option<String> {
+    if let Some(title) = project
+        .cloud_binding
+        .as_ref()
+        .map(|b| normalize_series_name(&b.project_title))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(title);
+    }
+    if let Some(src) = project
+        .script_context
+        .as_ref()
+        .map(|c| c.source_name.trim())
+        .filter(|s| !s.is_empty() && !s.ends_with(".txt"))
+        .map(normalize_series_name)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(src);
+    }
+    let proj_name = normalize_series_name(&project.name);
+    if !proj_name.is_empty() {
+        return Some(proj_name);
+    }
+    fallback_series_key
+        .map(str::trim)
+        .filter(|sk| !sk.is_empty() && !sk.starts_with("cloud_project_"))
+        .map(normalize_series_name)
+        .filter(|s| !s.is_empty())
+}
+
+fn strip_cluster_suffix(s: &str, job_id: &str) -> bool {
+    if s == job_id {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(job_id).and_then(|r| r.strip_prefix("-cl")) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn stem_matches_job_id(stem: &str, job_id: &str) -> bool {
+    if job_id.is_empty() {
+        return false;
+    }
+    let core = stem.strip_suffix("_aligned").unwrap_or(stem);
+    if strip_cluster_suffix(core, job_id) {
+        return true;
+    }
+    core.match_indices('_')
+        .any(|(idx, _)| strip_cluster_suffix(&core[idx + 1..], job_id))
+}
+
+/// 扫描历史 `scoring-jobs` 中所有已完成的原始母带 WAV（>=15s，排除 `*_aligned.wav`），
+/// 结合本地工程、`motif_bank`、同批次兄弟回执及 `prompt_preview` 恢复剧名/年代/情绪/配器标签，
+/// 并幂等转码归档至 `<data_root>/sound-library/纯配乐_AI生成/...`（M4A 256kbps）。
+pub fn backfill_historical_scoring_jobs_in(
+    data_root: &Path,
+    jobs_dir: &Path,
+    tools: &FfmpegTools,
+    only_adopted: bool,
+) -> Result<BackfillArchiveReport, EditorError> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut report = BackfillArchiveReport::default();
+    if !jobs_dir.is_dir() {
+        return Ok(report);
+    }
+
+    // Pass 1: 收集本地工程的系列语境与音频引用
+    let mut series_meta_by_key: HashMap<String, (String, String)> = HashMap::new();
+    let mut path_to_proj_meta: HashMap<PathBuf, (String, String)> = HashMap::new();
+    let mut referenced_paths: HashSet<PathBuf> = HashSet::new();
+    let mut referenced_stems: HashSet<String> = HashSet::new();
+
+    let projects_root = data_root.join("projects");
+    if let Ok(rd) = fs::read_dir(&projects_root) {
+        for entry in rd.flatten() {
+            let proj_file = entry.path().join("project.hmproj.json");
+            if !proj_file.is_file() {
+                continue;
+            }
+            let Ok(proj) = super::model::load_project(&proj_file) else {
+                continue;
+            };
+            let human_series = human_series_title_for_archive(&proj, None).unwrap_or_default();
+            let ctx_text = project_archive_context_text(&proj, &proj.name);
+            let skey = derive_series_key(&proj, &Value::Null);
+            let meta = (human_series.clone(), ctx_text);
+            if !skey.is_empty() {
+                series_meta_by_key.entry(skey).or_insert_with(|| meta.clone());
+            }
+            if !human_series.is_empty() {
+                series_meta_by_key
+                    .entry(human_series)
+                    .or_insert_with(|| meta.clone());
+            }
+
+            let mut record_ref = |raw_path: &str| {
+                let trimmed = raw_path.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let p = Path::new(trimmed);
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if !stem.is_empty() {
+                        referenced_stems.insert(stem.to_string());
+                    }
+                }
+                if let Ok(canon) = fs::canonicalize(p) {
+                    referenced_paths.insert(canon.clone());
+                    path_to_proj_meta
+                        .entry(canon)
+                        .or_insert_with(|| meta.clone());
+                }
+            };
+            for clip in &proj.audio_clips {
+                record_ref(&clip.path);
+            }
+            for draft in &proj.pending_drafts {
+                for op in &draft.ops {
+                    if let EditOp::AddAudioClip { path, .. } = op {
+                        record_ref(path);
+                    }
+                }
+            }
+            if let Some(sp) = proj.score_plan.as_ref() {
+                for cue in &sp.cues {
+                    if let Some(ref lp) = cue.local_music_path {
+                        record_ref(lp);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: 收集 motif_bank 与 *_aligned.wav 采纳信号
+    let mut motif_job_ids: HashSet<String> = HashSet::new();
+    let mut motif_by_job_id: HashMap<String, MotifBankEntry> = HashMap::new();
+    let motif_dir = jobs_dir.join("motif_bank");
+    if let Ok(rd) = fs::read_dir(&motif_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(bank) = serde_json::from_str::<MotifBankFile>(&raw) {
+                    for item in bank.entries {
+                        motif_job_ids.insert(item.job_id.clone());
+                        motif_by_job_id.entry(item.job_id.clone()).or_insert(item);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut aligned_stems: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(jobs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if stem.ends_with("_aligned")
+                        && p.extension().and_then(|e| e.to_str()) == Some("wav")
+                    {
+                        aligned_stems.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: 读取并排序所有已完成的回执，提取同批次主题描述
+    let mut done_receipts: Vec<ScoringJobReceipt> = Vec::new();
+    let mut palette_theme_map: HashMap<String, String> = HashMap::new();
+    let mut series_theme_map: HashMap<String, String> = HashMap::new();
+    if let Ok(rd) = fs::read_dir(jobs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(r) = serde_json::from_str::<ScoringJobReceipt>(&raw) else {
+                continue;
+            };
+            if r.status != "done" {
+                continue;
+            }
+            if let Some(theme) = r
+                .prompt_preview
+                .split_once("主题：")
+                .and_then(|(_, rest)| rest.split_once("；本段剧情："))
+                .map(|(t, _)| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            {
+                if let Some(ref ph) = r.palette_hash {
+                    palette_theme_map
+                        .entry(ph.clone())
+                        .or_insert_with(|| theme.clone());
+                }
+                if let Some(ref sk) = r.series_key {
+                    series_theme_map
+                        .entry(sk.clone())
+                        .or_insert_with(|| theme.clone());
+                }
+            }
+            done_receipts.push(r);
+        }
+    }
+    done_receipts.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
+
+    // Pass 4: 无锁准备全部原始母带 WAV（>=15s，跳过 *_aligned.wav 与用户已移除曲目），最后一次性持锁写盘
+    let snapshot_idx = super::sound_library::load_index_at(data_root);
+    let online_managed: Vec<&super::sound_library::SoundAssetEntry> = snapshot_idx
+        .entries
+        .iter()
+        .filter(|e| e.online && e.is_managed_ai && Path::new(&e.path).is_file())
+        .collect();
+    let removed_managed: Vec<&super::sound_library::SoundAssetEntry> = snapshot_idx
+        .entries
+        .iter()
+        .filter(|e| e.is_managed_ai && e.user_removed)
+        .collect();
+    let mut prepared: Vec<super::sound_library::PreparedGeneratedMusicArchive> = Vec::new();
+
+    for r in done_receipts {
+        let wav_path = r
+            .output_wav_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| jobs_dir.join(format!("{}.wav", r.job_id)));
+        if !wav_path.is_file() {
+            continue;
+        }
+        if wav_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|st| st.ends_with("_aligned"))
+        {
+            continue;
+        }
+        report.scanned_done_receipts += 1;
+
+        let canon_wav = fs::canonicalize(&wav_path).ok();
+        let is_adopted = r.imported_clip_id.is_some()
+            || motif_job_ids.contains(&r.job_id)
+            || aligned_stems.iter().any(|st| stem_matches_job_id(st, &r.job_id))
+            || canon_wav
+                .as_ref()
+                .is_some_and(|c| referenced_paths.contains(c))
+            || referenced_stems.iter().any(|st| stem_matches_job_id(st, &r.job_id));
+        if only_adopted && !is_adopted {
+            report.skipped_unadopted_count += 1;
+            continue;
+        }
+
+        let fp_seed = if r.fingerprint.trim().is_empty() {
+            r.job_id.as_str()
+        } else {
+            r.fingerprint.as_str()
+        };
+        let suffix = super::sound_library::archive_suffix_token(&wav_path, fp_seed);
+        if online_managed.iter().any(|e| e.path.ends_with(&suffix)) {
+            report.already_archived_count += 1;
+            continue;
+        }
+        if removed_managed.iter().any(|e| e.path.ends_with(&suffix)) {
+            report.skipped_removed_count += 1;
+            continue;
+        }
+
+        let legacy = parse_legacy_receipt_meta(&r.prompt_preview);
+        let motif_hit = motif_by_job_id.get(&r.job_id);
+        let eff_prof = r
+            .profile_id
+            .as_deref()
+            .or_else(|| motif_hit.map(|m| m.profile_id.as_str()))
+            .or_else(|| legacy.as_ref().map(|m| m.1.as_str()));
+        let eff_ten = r
+            .tension
+            .as_deref()
+            .or_else(|| motif_hit.map(|m| m.tension.as_str()))
+            .or_else(|| legacy.as_ref().map(|m| m.2.as_str()));
+        let eff_title = r
+            .title
+            .as_deref()
+            .or_else(|| motif_hit.map(|m| m.title.as_str()))
+            .or_else(|| legacy.as_ref().map(|m| m.3.as_str()));
+
+        let proj_meta = canon_wav
+            .as_ref()
+            .and_then(|c| path_to_proj_meta.get(c))
+            .or_else(|| {
+                r.series_key
+                    .as_deref()
+                    .and_then(|sk| series_meta_by_key.get(sk))
+            })
+            .or_else(|| {
+                motif_hit.and_then(|m| series_meta_by_key.get(&m.series_key))
+            });
+
+        let eff_series_title: Option<String> = proj_meta
+            .map(|(hs, _)| hs.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                r.series_key
+                    .as_deref()
+                    .or_else(|| motif_hit.map(|m| m.series_key.as_str()))
+                    .filter(|sk| !sk.is_empty() && !sk.starts_with("cloud_project_"))
+                    .map(normalize_series_name)
+            });
+
+        let sibling_theme = r
+            .palette_hash
+            .as_deref()
+            .and_then(|ph| palette_theme_map.get(ph))
+            .or_else(|| {
+                r.series_key
+                    .as_deref()
+                    .and_then(|sk| series_theme_map.get(sk))
+            });
+
+        let mut ctx_parts: Vec<&str> = Vec::new();
+        if let Some((_, proj_ctx)) = proj_meta {
+            if !proj_ctx.trim().is_empty() {
+                ctx_parts.push(proj_ctx.as_str());
+            }
+        }
+        if let Some(th) = sibling_theme {
+            ctx_parts.push(th.as_str());
+        }
+        if let Some(ref st) = eff_series_title {
+            ctx_parts.push(st.as_str());
+        }
+        if let Some(tt) = eff_title {
+            ctx_parts.push(tt);
+        }
+        if !r.prompt_preview.trim().is_empty() {
+            ctx_parts.push(r.prompt_preview.as_str());
+        }
+        let ctx_text = ctx_parts.join(" ");
+
+        let archive_in = super::sound_library::GeneratedMusicArchiveInput {
+            source_wav_path: &wav_path,
+            fingerprint_seed: fp_seed,
+            series_title: eff_series_title.as_deref(),
+            cue_title: eff_title,
+            profile_id: eff_prof,
+            tension: eff_ten,
+            context_text: &ctx_text,
+        };
+        match super::sound_library::prepare_generated_music_archive(data_root, tools, &archive_in) {
+            Ok(Some(prep)) => {
+                prepared.push(prep);
+            }
+            Ok(None) => {
+                report.skipped_short_count += 1;
+            }
+            Err(_) => {
+                report.failed_count += 1;
+            }
+        }
+    }
+
+    if !prepared.is_empty() {
+        let outcomes = super::sound_library::commit_prepared_archives_at(data_root, prepared)?;
+        for outcome in outcomes {
+            if outcome.newly_archived {
+                report.newly_archived_count += 1;
+                report.archived_bank_ids.push(outcome.entry.bank_id);
+            } else {
+                report.already_archived_count += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn backfill_historical_scoring_jobs(
+    tools: &FfmpegTools,
+    only_adopted: bool,
+) -> Result<BackfillArchiveReport, EditorError> {
+    let data_root = editor_data_root()?;
+    let jobs_dir = scoring_jobs_dir()?;
+    backfill_historical_scoring_jobs_in(&data_root, &jobs_dir, tools, only_adopted)
 }
 
 /// Partition `[start_ms, end_ms)` into contiguous chunks strictly <= 60_000ms (with short-tail merge).
@@ -6098,5 +7091,1058 @@ mod tests {
             (3400..=4300).contains(&clip_dur),
             "expected aligned clip duration near 4000ms, got {clip_dur}"
         );
+    }
+
+    #[test]
+    fn archived_ai_music_respects_toggle_and_reuses_cross_series_at_zero_credits() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset, TrackClip};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let jobs = tmp.path().join("jobs");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&jobs).unwrap();
+
+        let tools = crate::editor_core::ffmpeg::resolve_ffmpeg_tools().unwrap_or(FfmpegTools {
+            ffmpeg_bin: Path::new("ffmpeg").to_path_buf(),
+            ffprobe_bin: Path::new("ffprobe").to_path_buf(),
+            encoder: "libx264".into(),
+        });
+
+        let job_id = "cross_series_master_1";
+        let wav_path = jobs.join(format!("{job_id}.wav"));
+        write_dummy_wav(&wav_path, 16);
+        let receipt = ScoringJobReceipt {
+            job_id: job_id.into(),
+            provider: "huimeng_cloud".into(),
+            model: "Seed-Audio 1.5".into(),
+            status: "done".into(),
+            fingerprint: "fp_cross_series_001".into(),
+            prompt_preview: "古装仙侠悬疑古琴低弦".into(),
+            start_ms: 0,
+            duration_s: 16,
+            upstream_id: Some("up-1".into()),
+            log_id: None,
+            download_url: None,
+            output_wav_path: Some(wav_path.display().to_string()),
+            imported_clip_id: None,
+            message: None,
+            series_key: Some("剧集甲".into()),
+            palette_hash: Some("pal1".into()),
+            profile_id: Some("suspense".into()),
+            tension: Some("uneasy".into()),
+            title: Some("暗室查探".into()),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        write_receipt_atomic(&jobs.join(format!("{job_id}.json")), &receipt).unwrap();
+
+        let mut ep_a = init_project_from_media(
+            Some("剧集甲_第1集".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep_a.mp4".into(),
+                duration_ms: 20_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "a".into(),
+                preview: None,
+            },
+        );
+        ep_a.script_context = Some(super::super::script_context::ScriptContext {
+            source_name: "剧集甲_第1集".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "悬疑".into(),
+            edit_genre: "suspense".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装仙侠".into(),
+            era: "古装".into(),
+            style: "暗黑".into(),
+            tone: "悬疑".into(),
+            palette: "古琴 箫".into(),
+            synopsis: "暗室搜查真相".into(),
+            pace: "natural".into(),
+            characters: vec!["主角甲".into()],
+            cast: vec![],
+            scenes: vec![super::super::script_context::ScriptScene {
+                title: "1-1 暗室查探".into(),
+                mood: "悬疑".into(),
+                position: 0,
+                cue_id: None,
+                scene_position: Some(0),
+                location: None,
+                time_of_day: None,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "调查".into(),
+                    intent: "铺垫".into(),
+                    pace: "natural".into(),
+                    edit_hint: "缓慢推进".into(),
+                    preserve_pause: false,
+                    music_profile: "suspense".into(),
+                    intensity: 60,
+                    music_reason: "悬疑铺垫".into(),
+                    ..Default::default()
+                }),
+            }],
+        });
+
+        // When auto_archive_to_library = false, nothing is archived
+        let mut cfg_off = ScoringConfig::default();
+        cfg_off.auto_archive_to_library = Some(false);
+        let res_off = import_scoring_job_with_library(
+            &jobs,
+            Some(&data_root),
+            &cfg_off,
+            &tools,
+            &mut ep_a,
+            &json!({ "job_id": job_id, "track_id": "a3", "align_to_hits": false }),
+        )
+        .unwrap();
+        assert_eq!(res_off["archived_to_library"], false);
+        assert!(super::super::sound_library::load_index_at(&data_root).entries.is_empty());
+
+        // When enabled (default ON), raw master WAV archives as M4A in managed sound library
+        let cfg_on = ScoringConfig::default();
+        let res_on = import_scoring_job_with_library(
+            &jobs,
+            Some(&data_root),
+            &cfg_on,
+            &tools,
+            &mut ep_a,
+            &json!({ "job_id": job_id, "track_id": "a3", "align_to_hits": false }),
+        )
+        .unwrap();
+        assert_eq!(res_on["archived_to_library"], true);
+        let archived_path = res_on["archived_library_path"]
+            .as_str()
+            .expect("archived path")
+            .to_string();
+        assert!(archived_path.ends_with(".m4a"));
+        assert!(Path::new(&archived_path).is_file());
+
+        // Re-importing the exact same job reports archived_to_library = false while preserving bank_id
+        let res_dup = import_scoring_job_with_library(
+            &jobs,
+            Some(&data_root),
+            &cfg_on,
+            &tools,
+            &mut ep_a,
+            &json!({ "job_id": job_id, "track_id": "a3", "align_to_hits": false }),
+        )
+        .unwrap();
+        assert_eq!(res_dup["archived_to_library"], false);
+        assert_eq!(res_dup["archived_bank_id"], res_on["archived_bank_id"]);
+
+        // An unrelated second series in library_only mode reuses the archived M4A at 0 credits
+        let mut ep_b = init_project_from_media(
+            Some("完全不同剧集乙_第1集".into()),
+            MediaAsset {
+                media_id: "m2".into(),
+                path: "ep_b.mp4".into(),
+                duration_ms: 20_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "b".into(),
+                preview: None,
+            },
+        );
+        ep_b.tracks[0].clips = vec![TrackClip {
+            clip_id: "cb1".into(),
+            media_id: "m2".into(),
+            label: "第1场".into(),
+            start_ms: 0,
+            duration_ms: 20_000,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            flip_horizontal: false,
+            rotation: 0,
+            cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
+        }];
+        ep_b.script_context = Some(super::super::script_context::ScriptContext {
+            source_name: "完全不同剧集乙_第1集".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "悬疑".into(),
+            edit_genre: "suspense".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装悬疑".into(),
+            era: "古装".into(),
+            style: "沉郁".into(),
+            tone: "紧张".into(),
+            palette: "古琴".into(),
+            synopsis: "追查诡案线索".into(),
+            pace: "natural".into(),
+            characters: vec!["林川".into()],
+            cast: vec![],
+            scenes: vec![super::super::script_context::ScriptScene {
+                title: "1-1 诡案".into(),
+                mood: "悬疑".into(),
+                position: 0,
+                cue_id: None,
+                scene_position: Some(0),
+                location: None,
+                time_of_day: None,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "调查".into(),
+                    intent: "铺垫".into(),
+                    pace: "natural".into(),
+                    edit_hint: "切镜推进".into(),
+                    preserve_pause: false,
+                    music_profile: "suspense".into(),
+                    intensity: 60,
+                    music_reason: "悬疑铺垫".into(),
+                    ..Default::default()
+                }),
+            }],
+        });
+
+        let offline_status = HuimengCloudScoreStatus {
+            available: false,
+            base_url: "http://127.0.0.1:9".into(),
+            has_api_key: false,
+            auth_source: "none".into(),
+            account_username: None,
+            mode_name: Some("Seed-Audio 1.5".into()),
+            min_seconds: 2,
+            max_seconds: 30,
+            credits_per_second: None,
+            max_prompt_chars: 3000,
+            message: "offline".into(),
+        };
+        let plan = plan_episode_cloud_score_with_lib_and_root(
+            &jobs,
+            None,
+            Some(&data_root),
+            &ep_b,
+            &cfg_on,
+            &json!({ "max_cues": 1, "reuse_mode": "library_only" }),
+            Some(offline_status.clone()),
+        )
+        .unwrap();
+        assert_eq!(plan["new_generation_count"], 0, "plan = {plan}");
+        assert_eq!(plan["estimated_credits"], 0.0, "plan = {plan}");
+        assert_eq!(plan["library_hit_count"], 1, "plan = {plan}");
+        let cue = plan["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["action"] == "add")
+            .unwrap();
+        assert_eq!(cue["reuse_source"], "local_library");
+        assert_eq!(cue["reused_audio_path"], archived_path);
+
+        let batch = run_episode_cloud_score_batch_with_lib_and_root(
+            &jobs,
+            None,
+            Some(&data_root),
+            &mut ep_b,
+            &tools,
+            &cfg_on,
+            &json!({ "reuse_mode": "library_only", "cues": plan["cues"] }),
+            Some(offline_status),
+        )
+        .unwrap();
+        assert_eq!(batch["status"], "completed");
+        assert_eq!(batch["library_hits"], 1);
+        assert_eq!(batch["archived_to_library"], 0);
+        let b_clips: Vec<_> = ep_b.audio_clips.iter().filter(|c| c.track_id == "a3").collect();
+        assert_eq!(b_clips.len(), 1);
+        assert_eq!(b_clips[0].provider.as_deref(), Some("local_library"));
+        assert_eq!(b_clips[0].stem_origin.as_deref(), Some("dramatic_bgm:suspense"));
+    }
+
+    #[test]
+    fn backfill_historical_scoring_jobs_recovers_legacy_prompts_project_era_and_is_idempotent() {
+        use crate::editor_core::model::{init_project_from_media, save_project_atomic, CloudBinding, MediaAsset};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let jobs = tmp.path().join("jobs");
+        let proj_dir = data_root.join("projects/ep273");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let tools = crate::editor_core::ffmpeg::resolve_ffmpeg_tools().unwrap_or(FfmpegTools {
+            ffmpeg_bin: Path::new("ffmpeg").to_path_buf(),
+            ffprobe_bin: Path::new("ffprobe").to_path_buf(),
+            encoder: "libx264".into(),
+        });
+
+        let mut ep273 = init_project_from_media(
+            Some("项目 273 · 第1集".into()),
+            MediaAsset {
+                media_id: "m273".into(),
+                path: "ep273.mp4".into(),
+                duration_ms: 20_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "p273".into(),
+                preview: None,
+            },
+        );
+        ep273.cloud_binding = Some(CloudBinding {
+            base_url: "https://example.invalid".into(),
+            project_id: 273,
+            project_title: "项目 273".into(),
+            episode_ids: vec![1],
+            episode_numbers: vec![1],
+            clip_scope: "prefer_selected".into(),
+            pulled_at: now_iso(),
+            delivery_fingerprint: None,
+        });
+        ep273.script_context = Some(super::super::script_context::ScriptContext {
+            source_name: "episode-1.txt".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "权谋".into(),
+            edit_genre: "drama".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装宫廷权谋".into(),
+            era: "架空大雍王朝".into(),
+            style: "写实".into(),
+            tone: "肃杀".into(),
+            palette: "低笙 大堂鼓".into(),
+            synopsis: "宫门对峙".into(),
+            pace: "natural".into(),
+            characters: vec!["太子".into()],
+            cast: vec![],
+            scenes: vec![],
+        });
+        save_project_atomic(&proj_dir.join("project.hmproj.json"), &ep273).unwrap();
+
+        // 1. Modern receipt (cloud_project_273, no era keyword in prompt_preview, 16s)
+        let j1 = "bf_modern_1";
+        let w1 = jobs.join(format!("{j1}.wav"));
+        write_dummy_wav(&w1, 16);
+        write_receipt_atomic(
+            &jobs.join(format!("{j1}.json")),
+            &ScoringJobReceipt {
+                job_id: j1.into(),
+                provider: "huimeng_cloud".into(),
+                model: "Seed-Audio 1.5".into(),
+                status: "done".into(),
+                fingerprint: "fp_bf_1".into(),
+                prompt_preview: "暗色低音骤入，短促的半音下行".into(),
+                start_ms: 0,
+                duration_s: 16,
+                upstream_id: None,
+                log_id: None,
+                download_url: None,
+                output_wav_path: Some(w1.display().to_string()),
+                imported_clip_id: Some("clip-1".into()),
+                message: None,
+                series_key: Some("cloud_project_273".into()),
+                palette_hash: Some("pal273".into()),
+                profile_id: Some("ambush".into()),
+                tension: Some("tense".into()),
+                title: Some("铁甲围储".into()),
+                created_at: "2026-12-20T00:00:00Z".into(),
+                updated_at: "2026-12-20T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        // 2. Legacy receipt (metadata only inside prompt_preview, 18s, unadopted)
+        let j2 = "bf_legacy_2";
+        let w2 = jobs.join(format!("{j2}.wav"));
+        // Use a different tone length (18s) so PCM hashes differ from j1
+        write_dummy_wav(&w2, 18);
+        // Modify bytes slightly to guarantee distinct PCM prefix from w1
+        {
+            let mut bytes = fs::read(&w2).unwrap();
+            for (i, b) in bytes.iter_mut().skip(44).step_by(3).enumerate() {
+                *b = b.wrapping_add(((i * 7) % 13) as u8);
+            }
+            fs::write(&w2, bytes).unwrap();
+        }
+        write_receipt_atomic(
+            &jobs.join(format!("{j2}.json")),
+            &ScoringJobReceipt {
+                job_id: j2.into(),
+                provider: "huimeng_cloud".into(),
+                model: "Seed-Audio 1.5".into(),
+                status: "done".into(),
+                fingerprint: "fp_bf_2".into(),
+                prompt_preview: "为短剧创作约 18 秒的纯器乐背景音乐。主题：古代北境寒冬・古装权谋・古琴低弦；本段剧情：1-1 断魂墩；情绪风格：「戒备加深」；戏剧张力：紧凑推进。".into(),
+                start_ms: 0,
+                duration_s: 18,
+                upstream_id: None,
+                log_id: None,
+                download_url: None,
+                output_wav_path: Some(w2.display().to_string()),
+                imported_clip_id: None,
+                message: None,
+                series_key: None,
+                palette_hash: None,
+                profile_id: None,
+                tension: None,
+                title: None,
+                created_at: "2026-12-21T00:00:00Z".into(),
+                updated_at: "2026-12-21T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        // 3. Short receipt (< 15s, skipped)
+        let j3 = "bf_short_3";
+        let w3 = jobs.join(format!("{j3}.wav"));
+        write_dummy_wav(&w3, 11);
+        write_receipt_atomic(
+            &jobs.join(format!("{j3}.json")),
+            &ScoringJobReceipt {
+                job_id: j3.into(),
+                provider: "huimeng_cloud".into(),
+                model: "Seed-Audio 1.5".into(),
+                status: "done".into(),
+                fingerprint: "fp_bf_3".into(),
+                prompt_preview: "短过门".into(),
+                start_ms: 0,
+                duration_s: 11,
+                upstream_id: None,
+                log_id: None,
+                download_url: None,
+                output_wav_path: Some(w3.display().to_string()),
+                imported_clip_id: Some("clip-3".into()),
+                message: None,
+                series_key: None,
+                palette_hash: None,
+                profile_id: Some("lament".into()),
+                tension: None,
+                title: Some("短悲".into()),
+                created_at: "2026-12-22T00:00:00Z".into(),
+                updated_at: "2026-12-22T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        // only_adopted = true skips j2
+        let rep_adopted = backfill_historical_scoring_jobs_in(&data_root, &jobs, &tools, true).unwrap();
+        assert_eq!(rep_adopted.scanned_done_receipts, 3);
+        assert_eq!(rep_adopted.newly_archived_count, 1);
+        assert_eq!(rep_adopted.skipped_unadopted_count, 1);
+        assert_eq!(rep_adopted.skipped_short_count, 1);
+        assert_eq!(rep_adopted.failed_count, 0);
+
+        // only_adopted = false archives j2 as well, and leaves j1 as already_archived
+        let rep_all = backfill_historical_scoring_jobs_in(&data_root, &jobs, &tools, false).unwrap();
+        assert_eq!(rep_all.scanned_done_receipts, 3);
+        assert_eq!(rep_all.newly_archived_count, 1);
+        assert_eq!(rep_all.already_archived_count, 1);
+        assert_eq!(rep_all.skipped_short_count, 1);
+        assert_eq!(rep_all.failed_count, 0);
+
+        let idx = super::super::sound_library::load_index_at(&data_root);
+        let e1 = idx
+            .entries
+            .iter()
+            .find(|e| e.title.contains("铁甲围储"))
+            .expect("expected j1 archived");
+        assert!(e1.title.contains("项目-273"), "got title: {}", e1.title);
+        assert_eq!(e1.era.as_deref(), Some("guzhuang"));
+        assert!(e1.mood_tags.iter().any(|m| m == "ambush"));
+        assert!(e1.instruments.iter().any(|i| i == "民乐"));
+        assert!(e1.instruments.iter().any(|i| i == "鼓点"));
+
+        let e2 = idx
+            .entries
+            .iter()
+            .find(|e| e.title.contains("1-1-断魂墩"))
+            .expect("expected j2 archived");
+        assert_eq!(e2.era.as_deref(), Some("guzhuang"));
+        assert!(e2.mood_tags.iter().any(|m| m == "vigilance"));
+
+        // Running again is strictly idempotent
+        let rep_repeat = backfill_historical_scoring_jobs_in(&data_root, &jobs, &tools, false).unwrap();
+        assert_eq!(rep_repeat.newly_archived_count, 0);
+        assert_eq!(rep_repeat.already_archived_count, 2);
+        assert_eq!(rep_repeat.skipped_short_count, 1);
+        assert_eq!(rep_repeat.failed_count, 0);
+    }
+
+    #[test]
+    fn library_first_mode_reuses_matching_era_mood_rejects_era_mismatch_and_generates_only_gaps() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset, TrackClip};
+        use crate::editor_core::sound_library::{
+            save_index_at, AssetKind, LibraryRootPolicy, SoundAssetEntry, SoundLibraryIndex,
+            VocalClass,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let jobs = tmp.path().join("jobs");
+        let lib_dir = data_root.join("sound-library/纯配乐_AI生成");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let guzhuang_suspense = lib_dir.join("古装悬疑.wav");
+        let modern_lively = lib_dir.join("现代欢快.wav");
+        write_dummy_wav(&guzhuang_suspense, 18);
+        write_dummy_wav(&modern_lively, 18);
+
+        let mk_entry = |bank_id: usize, path: &Path, title: &str, era: &str, mood: &str| SoundAssetEntry {
+            bank_id,
+            path: path.display().to_string(),
+            root_path: lib_dir.display().to_string(),
+            root_policy: LibraryRootPolicy::AutoAndManual,
+            title: title.into(),
+            aliases: Vec::new(),
+            size_bytes: 1024,
+            mtime_ms: 1,
+            online: true,
+            asset_kind: AssetKind::Music,
+            vocal_class: VocalClass::Instrumental,
+            paired_bank_id: None,
+            is_short_stinger: false,
+            mood_tags: vec![mood.into()],
+            era: Some(era.into()),
+            channel: None,
+            instruments: Vec::new(),
+            intensity_bias: None,
+            is_motif: false,
+            is_official_fallback: false,
+            is_managed_ai: true,
+            user_removed: false,
+            probed: true,
+            probe_size_bytes: 1024,
+            probe_mtime_ms: 1,
+            duration_ms: 18_000,
+            active_start_ms: 0,
+            active_end_ms: 18_000,
+            bpm: Some(100.0),
+            energy_mean: 0.5,
+            energy_peak: 0.8,
+            climax_ms: 8_000,
+            chorus_entry_ms: 8_000,
+            pre_chorus_ms: 6_000,
+            entries_ms: vec![0, 6_000],
+            loop_start_ms: 0,
+            loop_end_ms: 16_000,
+            has_embedded_lyrics: false,
+            pcm_hash_prefix: None,
+        };
+
+        let idx = SoundLibraryIndex {
+            schema_version: 1,
+            updated_at: now_iso(),
+            entries: vec![
+                mk_entry(0, &guzhuang_suspense, "古装悬疑", "guzhuang", "suspense"),
+                mk_entry(1, &modern_lively, "现代欢快", "modern", "lively"),
+            ],
+            diagnostics: Default::default(),
+        };
+        save_index_at(&data_root, &idx).unwrap();
+
+        let mut p = init_project_from_media(
+            Some("古装缺口测试_第1集".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep1.mp4".into(),
+                duration_ms: 100_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "lf".into(),
+                preview: None,
+            },
+        );
+        p.tracks[0].clips = (0..4)
+            .map(|i| TrackClip {
+                clip_id: format!("c{i}"),
+                media_id: "m1".into(),
+                label: format!("第{}场", i + 1),
+                start_ms: i * 25_000,
+                duration_ms: 25_000,
+                source_in_ms: 0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                locked: false,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                flip_horizontal: false,
+                rotation: 0,
+                cloud_ref: None,
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
+            })
+            .collect();
+
+        let mk_sc = |title: &str, mood: &str, prof: &str, pos: u64, intensity: u8| {
+            super::super::script_context::ScriptScene {
+                title: title.into(),
+                mood: mood.into(),
+                position: pos,
+                cue_id: None,
+                scene_position: Some((pos / 2500) as i64),
+                location: None,
+                time_of_day: None,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "推进".into(),
+                    intent: "表达".into(),
+                    pace: "natural".into(),
+                    edit_hint: "切镜".into(),
+                    preserve_pause: false,
+                    music_profile: prof.into(),
+                    intensity,
+                    music_reason: "情绪推进".into(),
+                    ..Default::default()
+                }),
+            }
+        };
+        p.script_context = Some(super::super::script_context::ScriptContext {
+            source_name: "古装缺口测试_第1集".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "悬疑反差反转".into(),
+            edit_genre: "drama".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装轻喜悬疑".into(),
+            era: "古装".into(),
+            style: "电影写实".into(),
+            tone: "紧张".into(),
+            palette: "古琴低弦".into(),
+            synopsis: "古装探案喜剧".into(),
+            pace: "natural".into(),
+            characters: vec!["主角".into()],
+            cast: vec![],
+            scenes: vec![
+                mk_sc("1-1 悬疑调查", "悬疑", "suspense", 0, 55),
+                mk_sc("1-2 轻喜拌嘴", "欢快", "lively", 2500, 50),
+                mk_sc("1-3 高潮反转", "反转", "reversal", 5000, 88),
+                mk_sc("1-4 再起欢快", "欢快", "lively", 7500, 50),
+            ],
+        });
+
+        let status = HuimengCloudScoreStatus {
+            available: true,
+            base_url: "http://127.0.0.1:9".into(),
+            has_api_key: true,
+            auth_source: "account".into(),
+            account_username: Some("ruoshui".into()),
+            mode_name: Some("Seed-Audio 1.5".into()),
+            min_seconds: 2,
+            max_seconds: 30,
+            credits_per_second: Some(1.0),
+            max_prompt_chars: 3000,
+            message: "ok".into(),
+        };
+        let plan = plan_episode_cloud_score_with_lib_and_root(
+            &jobs,
+            None,
+            Some(&data_root),
+            &p,
+            &ScoringConfig::default(),
+            &json!({ "max_cues": 4, "reuse_mode": "library_first" }),
+            Some(status),
+        )
+        .unwrap();
+        let adds: Vec<&Value> = plan["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["action"] == "add")
+            .collect();
+        assert_eq!(adds.len(), 4, "plan = {plan}");
+        assert_eq!(adds[0]["reuse_source"], "local_library");
+        assert_eq!(adds[0]["reused_audio_path"], guzhuang_suspense.display().to_string());
+        assert_eq!(adds[1]["reuse_source"], Value::Null);
+        assert_eq!(adds[2]["reuse_source"], Value::Null);
+        assert_eq!(adds[3]["reuse_source"], "episode_cluster");
+        assert_eq!(adds[3]["reuse_cue_index"], 1);
+        assert_eq!(plan["library_hit_count"], 1);
+        assert_eq!(plan["cluster_hit_count"], 1);
+        assert_eq!(plan["new_generation_count"], 2);
+    }
+
+    #[test]
+    fn stem_matches_job_id_respects_boundaries() {
+        assert!(stem_matches_job_id("ep_x-c1", "ep_x-c1"));
+        assert!(stem_matches_job_id("ep_x-c1_aligned", "ep_x-c1"));
+        assert!(stem_matches_job_id("ep_x_ep_x-c1_aligned", "ep_x-c1"));
+        assert!(stem_matches_job_id("ep_x_ep_x-c1-cl2_aligned", "ep_x-c1"));
+        assert!(!stem_matches_job_id("ep_x-c10_aligned", "ep_x-c1"));
+        assert!(!stem_matches_job_id("ep_x_ep_x-c10_aligned", "ep_x-c1"));
+        assert!(!stem_matches_job_id("ep_x-c1foo_aligned", "ep_x-c1"));
+        assert!(!stem_matches_job_id("ep_x-c1", ""));
+    }
+
+    #[test]
+    fn library_first_lazy_probes_and_skips_unprobed_short_stinger() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset, TrackClip};
+        use crate::editor_core::sound_library::{
+            save_index_at, AssetKind, LibraryRootPolicy, SoundAssetEntry, SoundLibraryIndex,
+            VocalClass,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let jobs = tmp.path().join("jobs");
+        let lib_dir = data_root.join("sound-library/外部测试");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let short_wav = lib_dir.join("短悬疑.wav");
+        let valid_wav = lib_dir.join("长悬疑.wav");
+        write_dummy_wav(&short_wav, 8);
+        write_dummy_wav(&valid_wav, 18);
+
+        let mk_unprobed = |bank_id: usize, path: &Path, title: &str, is_managed_ai: bool| SoundAssetEntry {
+            bank_id,
+            path: path.display().to_string(),
+            root_path: lib_dir.display().to_string(),
+            root_policy: LibraryRootPolicy::AutoAndManual,
+            title: title.into(),
+            aliases: Vec::new(),
+            size_bytes: fs::metadata(path).unwrap().len(),
+            mtime_ms: 1,
+            online: true,
+            asset_kind: AssetKind::Music,
+            vocal_class: VocalClass::Instrumental,
+            paired_bank_id: None,
+            is_short_stinger: false,
+            mood_tags: vec!["suspense".into()],
+            era: Some("guzhuang".into()),
+            channel: None,
+            instruments: Vec::new(),
+            intensity_bias: None,
+            is_motif: false,
+            is_official_fallback: false,
+            is_managed_ai,
+            user_removed: false,
+            probed: false,
+            probe_size_bytes: 0,
+            probe_mtime_ms: 0,
+            duration_ms: 0,
+            active_start_ms: 0,
+            active_end_ms: 0,
+            bpm: None,
+            energy_mean: 0.0,
+            energy_peak: 0.0,
+            climax_ms: 0,
+            chorus_entry_ms: 0,
+            pre_chorus_ms: 0,
+            entries_ms: Vec::new(),
+            loop_start_ms: 0,
+            loop_end_ms: 0,
+            has_embedded_lyrics: false,
+            pcm_hash_prefix: None,
+        };
+        save_index_at(
+            &data_root,
+            &SoundLibraryIndex {
+                schema_version: 1,
+                updated_at: now_iso(),
+                entries: vec![
+                    // Give short WAV a higher score (is_managed_ai = true) so it's probed first!
+                    mk_unprobed(0, &short_wav, "短悬疑", true),
+                    mk_unprobed(1, &valid_wav, "长悬疑", false),
+                ],
+                diagnostics: Default::default(),
+            },
+        )
+        .unwrap();
+
+        let mut p = init_project_from_media(
+            Some("懒探测测试_第1集".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep1.mp4".into(),
+                duration_ms: 25_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "lp".into(),
+                preview: None,
+            },
+        );
+        p.tracks[0].clips = vec![TrackClip {
+            clip_id: "c0".into(),
+            media_id: "m1".into(),
+            label: "1-1".into(),
+            start_ms: 0,
+            duration_ms: 25_000,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            flip_horizontal: false,
+            rotation: 0,
+            cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
+        }];
+        p.script_context = Some(super::super::script_context::ScriptContext {
+            source_name: "懒探测测试_第1集".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "悬疑".into(),
+            edit_genre: "drama".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装悬疑".into(),
+            era: "古装".into(),
+            style: "写实".into(),
+            tone: "紧张".into(),
+            palette: "古琴".into(),
+            synopsis: "古装搜查".into(),
+            pace: "natural".into(),
+            characters: vec!["主角".into()],
+            cast: vec![],
+            scenes: vec![super::super::script_context::ScriptScene {
+                title: "1-1 搜查".into(),
+                mood: "悬疑".into(),
+                position: 0,
+                cue_id: None,
+                scene_position: Some(0),
+                location: None,
+                time_of_day: None,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "调查".into(),
+                    intent: "悬疑".into(),
+                    pace: "natural".into(),
+                    edit_hint: "推进".into(),
+                    preserve_pause: false,
+                    music_profile: "suspense".into(),
+                    intensity: 60,
+                    music_reason: "悬疑".into(),
+                    ..Default::default()
+                }),
+            }],
+        });
+
+        let status = HuimengCloudScoreStatus {
+            available: false,
+            base_url: "http://127.0.0.1:9".into(),
+            has_api_key: false,
+            auth_source: "none".into(),
+            account_username: None,
+            mode_name: Some("Seed-Audio 1.5".into()),
+            min_seconds: 2,
+            max_seconds: 30,
+            credits_per_second: None,
+            max_prompt_chars: 3000,
+            message: "offline".into(),
+        };
+        let plan = plan_episode_cloud_score_with_lib_and_root(
+            &jobs,
+            None,
+            Some(&data_root),
+            &p,
+            &ScoringConfig::default(),
+            &json!({ "max_cues": 1, "reuse_mode": "library_first" }),
+            Some(status),
+        )
+        .unwrap();
+        let add = plan["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["action"] == "add")
+            .unwrap();
+        assert_eq!(add["reuse_source"], "local_library");
+        assert_eq!(add["reused_audio_path"], valid_wav.display().to_string());
+        let saved = super::super::sound_library::load_index_at(&data_root);
+        assert!(saved.entries[0].probed && saved.entries[0].is_short_stinger);
+        assert!(saved.entries[1].probed && !saved.entries[1].is_short_stinger);
+    }
+
+    #[test]
+    fn batch_cluster_reuse_uses_original_cue_index_when_earlier_cue_omitted() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset};
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = tmp.path().join("jobs");
+        let data_root = tmp.path().join("data");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        let tools = crate::editor_core::ffmpeg::resolve_ffmpeg_tools().unwrap_or(FfmpegTools {
+            ffmpeg_bin: Path::new("ffmpeg").to_path_buf(),
+            ffprobe_bin: Path::new("ffprobe").to_path_buf(),
+            encoder: "libx264".into(),
+        });
+
+        let leader_wav = jobs.join("leader_1.wav");
+        write_dummy_wav(&leader_wav, 18);
+
+        let mut p = init_project_from_media(
+            Some("簇索引测试".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep.mp4".into(),
+                duration_ms: 80_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "cl".into(),
+                preview: None,
+            },
+        );
+        // Simulate cue_index 0 unchecked by user; cues start at cue_index 1 (leader) and 3 (follower).
+        let cues = json!([
+            {
+                "cue_index": 1,
+                "action": "add",
+                "start_ms": 20_000,
+                "end_ms": 38_000,
+                "duration_s": 18,
+                "profile_id": "suspense",
+                "tension": "tense",
+                "title": "领头段",
+                "prompt_text": "悬疑",
+                "job_id": "leader_1",
+                "reuse_source": "series_bank",
+                "reused_audio_path": leader_wav.display().to_string(),
+                "source_in_ms": 0
+            },
+            {
+                "cue_index": 3,
+                "action": "add",
+                "start_ms": 50_000,
+                "end_ms": 68_000,
+                "duration_s": 18,
+                "profile_id": "suspense",
+                "tension": "tense",
+                "title": "跟随段",
+                "prompt_text": "悬疑",
+                "job_id": "follower_3",
+                "reuse_source": "episode_cluster",
+                "reuse_cue_index": 1,
+                "source_in_ms": 0
+            }
+        ]);
+        let res = run_episode_cloud_score_batch_with_lib_and_root(
+            &jobs,
+            None,
+            Some(&data_root),
+            &mut p,
+            &tools,
+            &ScoringConfig::default(),
+            &json!({ "reuse_mode": "library_first", "cues": cues }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["status"], "completed", "res = {res}");
+        assert_eq!(res["bank_hits"], 1);
+        assert_eq!(res["cluster_hits"], 1);
+        assert_eq!(res["failed"], 0);
+    }
+
+    #[test]
+    fn cloud_bound_import_uses_human_series_title_and_backfill_skips_user_removed() {
+        use crate::editor_core::model::{init_project_from_media, CloudBinding, MediaAsset};
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let jobs = tmp.path().join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        let tools = crate::editor_core::ffmpeg::resolve_ffmpeg_tools().unwrap_or(FfmpegTools {
+            ffmpeg_bin: Path::new("ffmpeg").to_path_buf(),
+            ffprobe_bin: Path::new("ffprobe").to_path_buf(),
+            encoder: "libx264".into(),
+        });
+
+        let jid = "cloud_human_1";
+        let wav = jobs.join(format!("{jid}.wav"));
+        write_dummy_wav(&wav, 16);
+        write_receipt_atomic(
+            &jobs.join(format!("{jid}.json")),
+            &ScoringJobReceipt {
+                job_id: jid.into(),
+                provider: "huimeng_cloud".into(),
+                model: "Seed-Audio 1.5".into(),
+                status: "done".into(),
+                fingerprint: "fp_cloud_human_1".into(),
+                prompt_preview: "古装权谋 古琴低弦".into(),
+                start_ms: 0,
+                duration_s: 16,
+                upstream_id: None,
+                log_id: None,
+                download_url: None,
+                output_wav_path: Some(wav.display().to_string()),
+                imported_clip_id: None,
+                message: None,
+                series_key: Some("cloud_project_999".into()),
+                palette_hash: Some("ph".into()),
+                profile_id: Some("suspense".into()),
+                tension: Some("tense".into()),
+                title: Some("暗室对弈".into()),
+                created_at: now_iso(),
+                updated_at: now_iso(),
+            },
+        )
+        .unwrap();
+
+        let mut p = init_project_from_media(
+            Some("九霄仙阙 · 第1集".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep1.mp4".into(),
+                duration_ms: 20_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "ch".into(),
+                preview: None,
+            },
+        );
+        p.cloud_binding = Some(CloudBinding {
+            base_url: "https://example.invalid".into(),
+            project_id: 999,
+            project_title: "九霄仙阙".into(),
+            episode_ids: vec![1],
+            episode_numbers: vec![1],
+            clip_scope: "prefer_selected".into(),
+            pulled_at: now_iso(),
+            delivery_fingerprint: None,
+        });
+
+        let imp = import_scoring_job_with_library(
+            &jobs,
+            Some(&data_root),
+            &ScoringConfig::default(),
+            &tools,
+            &mut p,
+            &json!({ "job_id": jid, "track_id": "a3", "align_to_hits": false }),
+        )
+        .unwrap();
+        assert_eq!(imp["archived_to_library"], true);
+        let lp = imp["archived_library_path"].as_str().unwrap();
+        assert!(lp.contains("九霄仙阙"), "got path: {lp}");
+        assert!(!lp.contains("cloud-project-999"), "got path: {lp}");
+
+        // Clear project reference, remove entry, and ensure backfill respects user_removed.
+        p.audio_clips.clear();
+        let bid = imp["archived_bank_id"].as_u64().unwrap() as usize;
+        super::super::sound_library::remove_managed_entry_at(&data_root, bid).unwrap();
+        let rep = backfill_historical_scoring_jobs_in(&data_root, &jobs, &tools, false).unwrap();
+        assert_eq!(rep.newly_archived_count, 0);
+        assert_eq!(rep.skipped_removed_count, 1);
     }
 }

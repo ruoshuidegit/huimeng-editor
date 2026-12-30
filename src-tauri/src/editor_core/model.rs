@@ -1411,6 +1411,10 @@ pub struct AudioMixSettings {
     #[serde(default = "default_music_release")]
     pub music_release_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_attack_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_bridge_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bgm_seamless_non_overlap: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bgm_fade_in_ms: Option<u64>,
@@ -1479,6 +1483,8 @@ impl Default for AudioMixSettings {
             music_duck: default_music_duck(),
             music_duck_db: default_music_depth(),
             music_release_ms: default_music_release(),
+            music_attack_ms: None,
+            music_bridge_gap_ms: None,
             bgm_seamless_non_overlap: None,
             bgm_fade_in_ms: None,
             bgm_fade_out_ms: None,

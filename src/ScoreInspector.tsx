@@ -421,13 +421,13 @@ interface ProjectScoreCardProps {
   scorePlan: ScorePlan | null | undefined;
   projectScore: ProjectScore | null | undefined;
   epScoreMaxCues: number;
-  epScoreReuseMode: "reuse_first" | "library_only" | "fresh";
+  epScoreReuseMode: "library_first" | "reuse_first" | "library_only" | "fresh";
   epScorePlan: EpScorePlanSummary | null;
   epScoreSelected: Record<string, boolean>;
   scoreConfigured: boolean;
   busy: boolean;
   onChangeMaxCues: (n: number) => void;
-  onChangeReuseMode: (m: "reuse_first" | "library_only" | "fresh") => void;
+  onChangeReuseMode: (m: "library_first" | "reuse_first" | "library_only" | "fresh") => void;
   onToggleEpCue: (jobId: string, checked: boolean) => void;
   onPlanEpisode: () => void;
   onRunBatch: () => void;
@@ -504,10 +504,13 @@ export function ProjectScoreCard({
             value={epScoreReuseMode}
             disabled={busy}
             onChange={(e) =>
-              onChangeReuseMode(e.target.value as "reuse_first" | "library_only" | "fresh")
+              onChangeReuseMode(
+                e.target.value as "library_first" | "reuse_first" | "library_only" | "fresh",
+              )
             }
           >
-            <option value="reuse_first">智能复用</option>
+            <option value="library_first">曲库优先（缺口才生成）</option>
+            <option value="reuse_first">智能复用（同剧定制）</option>
             <option value="library_only">仅用曲库（0积分）</option>
             <option value="fresh">全新生成</option>
           </select>
@@ -539,8 +542,27 @@ export function ProjectScoreCard({
                   <span className="hm-ellipsis" title={cue.reason}>
                     {formatClock(cue.start_ms)} · {cue.title}
                   </span>
+                  <small>
+                    {cue.reuse_source === "series_bank"
+                      ? "系列复用"
+                      : cue.reuse_source === "episode_cluster"
+                        ? "同集共享"
+                        : cue.reuse_source === "local_library"
+                          ? "本地曲库"
+                          : cue.already_done
+                            ? "已就绪"
+                            : `${cue.duration_s}s`}
+                  </small>
                 </label>
               ))}
+            <small className="hm-muted-note">
+              预计 {epScorePlan.estimated_credits} 积分（上限 {epScorePlan.max_credits} 积分 · {epScorePlan.silence_cue_count} 段留白）
+            </small>
+            {(epScorePlan.reused_cue_count ?? 0) > 0 && (
+              <small className="hm-muted-note">
+                复用 {epScorePlan.reused_cue_count} 段 · 新生成 {epScorePlan.new_generation_count ?? 0} 段 · 省 {epScorePlan.saved_credits_estimate ?? 0} 积分
+              </small>
+            )}
             <button
               type="button"
               className="hm-btn hm-btn-sm hm-btn-primary hm-btn-full"
@@ -549,7 +571,9 @@ export function ProjectScoreCard({
             >
               {(epScorePlan.new_generation_count ?? 0) === 0
                 ? "零积分落轨整集配乐"
-                : "确认生成整集配乐"}
+                : (epScorePlan.reused_cue_count ?? 0) > 0
+                  ? `补齐 ${epScorePlan.new_generation_count} 段缺口并落轨`
+                  : "确认生成整集配乐"}
             </button>
           </div>
         )}

@@ -74,6 +74,87 @@ pub fn compute_energy_bins_250ms(samples: &[i16], origin_ms: u64, gain: f64) -> 
         .collect()
 }
 
+/// Compute 250ms ITU-R BS.1770 K-weighted perceptual loudness bins (approx. LUFS)
+/// referenced to `origin_ms`, eliminating bass/bright jumpiness across mixed BGM tracks.
+pub fn compute_k_weighted_energy_bins_250ms(
+    samples: &[i16],
+    origin_ms: u64,
+    gain: f64,
+) -> Vec<(u64, f64)> {
+    const CHUNK_SAMPLES: usize = 4000; // 250ms @ 16kHz
+    if samples.is_empty() || !gain.is_finite() || gain <= 0.0 {
+        return Vec::new();
+    }
+    const FS: f64 = 16_000.0;
+    // Stage 1: High-shelf pre-emphasis (+4 dB above ~1.68 kHz, Audio EQ Cookbook bilinear transform)
+    let f0_hs = 1681.97445_f64;
+    let gain_db_hs = 3.99984_f64;
+    let q_hs = 0.707175_f64;
+    let a_hs = 10.0_f64.powf(gain_db_hs / 40.0);
+    let w0_hs = 2.0 * std::f64::consts::PI * f0_hs / FS;
+    let cos_hs = w0_hs.cos();
+    let sin_hs = w0_hs.sin();
+    let alpha_hs = sin_hs / (2.0 * q_hs);
+    let two_sqrt_a_alpha = 2.0 * a_hs.sqrt() * alpha_hs;
+    let hs_a0 = (a_hs + 1.0) - (a_hs - 1.0) * cos_hs + two_sqrt_a_alpha;
+    let hs_b0 = (a_hs * ((a_hs + 1.0) + (a_hs - 1.0) * cos_hs + two_sqrt_a_alpha)) / hs_a0;
+    let hs_b1 = (-2.0 * a_hs * ((a_hs - 1.0) + (a_hs + 1.0) * cos_hs)) / hs_a0;
+    let hs_b2 = (a_hs * ((a_hs + 1.0) + (a_hs - 1.0) * cos_hs - two_sqrt_a_alpha)) / hs_a0;
+    let hs_a1 = (2.0 * ((a_hs - 1.0) - (a_hs + 1.0) * cos_hs)) / hs_a0;
+    let hs_a2 = ((a_hs + 1.0) - (a_hs - 1.0) * cos_hs - two_sqrt_a_alpha) / hs_a0;
+
+    // Stage 2: RLB high-pass (~38.1 Hz) removing sub-audible rumble
+    let f0_hp = 38.13547_f64;
+    let q_hp = 0.500327_f64;
+    let w0_hp = 2.0 * std::f64::consts::PI * f0_hp / FS;
+    let cos_hp = w0_hp.cos();
+    let alpha_hp = w0_hp.sin() / (2.0 * q_hp);
+    let hp_a0 = 1.0 + alpha_hp;
+    let hp_b0 = ((1.0 + cos_hp) * 0.5) / hp_a0;
+    let hp_b1 = (-(1.0 + cos_hp)) / hp_a0;
+    let hp_b2 = ((1.0 + cos_hp) * 0.5) / hp_a0;
+    let hp_a1 = (-2.0 * cos_hp) / hp_a0;
+    let hp_a2 = (1.0 - alpha_hp) / hp_a0;
+
+    let (mut hs_x1, mut hs_x2, mut hs_y1, mut hs_y2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut hp_x1, mut hp_x2, mut hp_y1, mut hp_y2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let scale = gain / 32768.0;
+
+    samples
+        .chunks(CHUNK_SAMPLES)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut sum_sq = 0.0_f64;
+            for &s in chunk {
+                let x = (s as f64) * scale;
+                let y1 = hs_b0 * x + hs_b1 * hs_x1 + hs_b2 * hs_x2 - hs_a1 * hs_y1 - hs_a2 * hs_y2;
+                hs_x2 = hs_x1;
+                hs_x1 = x;
+                hs_y2 = hs_y1;
+                hs_y1 = y1;
+
+                let y2 = hp_b0 * y1 + hp_b1 * hp_x1 + hp_b2 * hp_x2 - hp_a1 * hp_y1 - hp_a2 * hp_y2;
+                hp_x2 = hp_x1;
+                hp_x1 = y1;
+                hp_y2 = hp_y1;
+                hp_y1 = y2;
+
+                sum_sq += y2 * y2;
+            }
+            let mean_sq = sum_sq / (chunk.len().max(1) as f64);
+            let db = if mean_sq <= 1e-10 {
+                -100.0
+            } else {
+                (-0.691 + 10.0 * mean_sq.log10()).clamp(-96.0, 12.0)
+            };
+            (
+                origin_ms.saturating_add((i as u64) * 250),
+                (db * 10.0).round() / 10.0,
+            )
+        })
+        .collect()
+}
+
 /// Resolve discrete dialogue focus intervals for non-destructive BGM ducking & beat splits.
 /// Prefer explicit `subtitles` + active `a2` dubbing clips; only fall back to sparse (`<85%`)
 /// raw non-silent spans when no explicit dialogue cues exist (avoiding continuous foley lockouts).
@@ -142,7 +223,7 @@ pub fn collect_timeline_sound_context(
                         src_dur,
                     );
                     let gain = orig_vol * v_track.volume.max(0.0) * clip.volume.max(0.0);
-                    background_db.extend(compute_energy_bins_250ms(&pcm, clip.start_ms, gain));
+                    background_db.extend(compute_k_weighted_energy_bins_250ms(&pcm, clip.start_ms, gain));
                 }
             }
         }
@@ -160,7 +241,7 @@ pub fn collect_timeline_sound_context(
                     clip.duration_ms,
                 );
                 let gain = dub_vol * clip.volume.max(0.0);
-                background_db.extend(compute_energy_bins_250ms(&pcm, clip.start_ms, gain));
+                background_db.extend(compute_k_weighted_energy_bins_250ms(&pcm, clip.start_ms, gain));
             }
         }
     }
@@ -172,7 +253,7 @@ pub fn collect_timeline_sound_context(
 /// attenuation (-160ms attack, +280ms recovery), ambient responsiveness, and pre-impact dip.
 /// 按实际截取乐段测算门限参考响度与 2.3s 慢速起伏限幅（[-4.0, +2.6] dB），避免前奏过轻、副歌炸麦。
 pub fn compute_phrase_swell_envelope_250ms(bgm_pcm_16k: &[i16]) -> (f64, Vec<f64>) {
-    let bins = compute_energy_bins_250ms(bgm_pcm_16k, 0, 1.0);
+    let bins = compute_k_weighted_energy_bins_250ms(bgm_pcm_16k, 0, 1.0);
     if bins.is_empty() {
         return (-18.0, Vec::new());
     }
@@ -191,24 +272,24 @@ pub fn compute_phrase_swell_envelope_250ms(bgm_pcm_16k: &[i16]) -> (f64, Vec<f64
     };
     let ref_db = 10.0 * ref_pow.log10();
 
-    // 9 格 × 250ms ≈ 2.25s 滑窗平滑 + 3 格（750ms）突发峰值抑制
-    let half = 4usize;
+    // 17 格 × 250ms ≈ 4.25s 宏观乐句滑窗 + 仅抑制 > +4.5 dB 极端合奏炸峰，保留音乐原本的律动与呼吸
+    let half = 8usize;
     let trims: Vec<f64> = (0..dbs.len())
         .map(|i| {
             let lo = i.saturating_sub(half);
             let hi = (i + half + 1).min(dbs.len());
             let local_pow = powers[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
             let local_db = 10.0 * local_pow.max(1e-7).log10();
-            let mut trim = ((ref_db - local_db) * 0.5).clamp(-4.0, 2.6);
+            let mut trim = ((ref_db - local_db) * 0.46).clamp(-4.2, 1.6);
 
             let f_lo = i.saturating_sub(1);
             let f_hi = (i + 2).min(dbs.len());
             let fast_pow = powers[f_lo..f_hi].iter().sum::<f64>() / (f_hi - f_lo) as f64;
             let fast_db = 10.0 * fast_pow.max(1e-7).log10();
-            if fast_db > ref_db + 3.0 {
-                trim -= ((fast_db - (ref_db + 3.0)) * 0.65).min(3.5);
+            if fast_db > ref_db + 3.2 {
+                trim -= ((fast_db - (ref_db + 3.2)) * 0.65).min(3.2);
             }
-            trim.clamp(-6.5, 2.6)
+            trim.clamp(-5.5, 1.6)
         })
         .collect();
     (ref_db, trims)
@@ -262,6 +343,42 @@ pub fn build_bgm_envelope_curve_with_options(
     let fall_ms = (duration_ms / 3).min(fall_cap);
     let clean_duck_db = duck_db.clamp(2.0, 18.0);
 
+    // 稳态戏剧 BGM 模式：开启动态避让时（speech_spans 为空），不对单句音效或撞击点做抽吸式拉推，
+    // 仅以 2 秒粗粒度宏观包络轻轻抚平极端合奏动态（无 phrase_swell 时零关键帧保留原曲呼吸）。
+    if speech_spans.is_empty() {
+        let fade_in_ms = rise_ms.min(600).min(duration_ms);
+        let fade_out_ms = fall_ms.min(800).min(duration_ms.saturating_sub(fade_in_ms));
+        let Some(trims) = phrase_swell_trim_db.filter(|t| !t.is_empty()) else {
+            return (fade_in_ms, fade_out_ms, Vec::new());
+        };
+        let mut macro_pts: Vec<GainPoint> = Vec::new();
+        let mut t = 0u64;
+        loop {
+            let clamped_t = t.min(duration_ms);
+            let bin = ((clamped_t / 250) as usize).min(trims.len() - 1);
+            let db = trims[bin].clamp(-4.8, 1.6);
+            let level = (10.0_f64.powf(db / 20.0) * 1000.0).round() / 1000.0;
+            macro_pts.push(GainPoint {
+                time_ms: clamped_t,
+                level: level.clamp(0.52, 1.20),
+            });
+            if clamped_t >= duration_ms || macro_pts.len() >= MAX_GAIN_POINTS - 1 {
+                break;
+            }
+            t = t.saturating_add(2_000);
+        }
+        if macro_pts.last().is_some_and(|p| p.time_ms < duration_ms) {
+            let db = trims[trims.len() - 1].clamp(-4.8, 1.6);
+            let level = (10.0_f64.powf(db / 20.0) * 1000.0).round() / 1000.0;
+            macro_pts.push(GainPoint {
+                time_ms: duration_ms,
+                level: level.clamp(0.52, 1.20),
+            });
+        }
+        let clean_pts = sanitize_gain_points(macro_pts, duration_ms).unwrap_or_default();
+        return (fade_in_ms, fade_out_ms, clean_pts);
+    }
+
     let mut times_set: BTreeSet<u64> = BTreeSet::new();
     times_set.insert(0);
     times_set.insert(duration_ms);
@@ -281,7 +398,8 @@ pub fn build_bgm_envelope_curve_with_options(
         }
         let rel_s = s.saturating_sub(clip_start_ms).min(duration_ms);
         let rel_e = e.saturating_sub(clip_start_ms).min(duration_ms);
-        times_set.insert(rel_s.saturating_sub(160));
+        times_set.insert(rel_s.saturating_sub(280));
+        times_set.insert(rel_s.saturating_sub(140));
         times_set.insert(rel_s);
         times_set.insert(rel_e);
         times_set.insert(rel_e.saturating_add(280).min(duration_ms));
@@ -319,8 +437,7 @@ pub fn build_bgm_envelope_curve_with_options(
     };
 
     let times: Vec<u64> = times_set.into_iter().collect();
-    let mut values: Vec<f64> = Vec::with_capacity(times.len());
-    let mut env = 1.0_f64;
+    let mut raw_eff_dbs: Vec<f64> = Vec::with_capacity(times.len());
 
     for &t in &times {
         let abs_t = clip_start_ms.saturating_add(t);
@@ -336,7 +453,7 @@ pub fn build_bgm_envelope_curve_with_options(
         let foreground_surge = ((db - (ambient_floor_db + 6.0)) / 18.0).clamp(0.0, 1.0);
         let voice = speech_spans
             .iter()
-            .any(|&(s, e)| abs_t.saturating_add(160) >= s && abs_t <= e.saturating_add(280));
+            .any(|&(s, e)| abs_t.saturating_add(280) >= s && abs_t <= e.saturating_add(280));
         let weight = (0.35 * foreground_surge).max(if voice { 1.0 } else { 0.0 });
         // 轻声台词自适应加深闪避（0 ~ +2.3 dB）；人声歌曲段偶发短台词额外多让 3.0 dB
         let soft_extra_db = if voice && db > -70.0 && db < -22.0 {
@@ -348,8 +465,21 @@ pub fn build_bgm_envelope_curve_with_options(
         let swell_db = phrase_swell_trim_db
             .and_then(|trims| trims.get((t / 250) as usize).copied())
             .unwrap_or(0.0);
-        let eff_db = -(clean_duck_db + soft_extra_db + vocal_extra_db) * weight + swell_db;
-        let target = 10.0_f64.powf(eff_db.clamp(-24.0, 4.0) / 20.0);
+        raw_eff_dbs.push(-(clean_duck_db + soft_extra_db + vocal_extra_db) * weight + swell_db);
+    }
+
+    // 5-tap 高斯核 [0.05, 0.20, 0.50, 0.20, 0.05] 平滑闪避曲线，消除呼吸抽吸感
+    const GAUSS: [f64; 5] = [0.05, 0.20, 0.50, 0.20, 0.05];
+    let n_eff = raw_eff_dbs.len();
+    let mut values: Vec<f64> = Vec::with_capacity(n_eff);
+    let mut env = 1.0_f64;
+    for (i, &t) in times.iter().enumerate() {
+        let mut smooth_eff_db = 0.0_f64;
+        for (k, &w) in GAUSS.iter().enumerate() {
+            let idx = (i as isize + k as isize - 2).clamp(0, n_eff.saturating_sub(1) as isize) as usize;
+            smooth_eff_db += w * raw_eff_dbs[idx];
+        }
+        let target = 10.0_f64.powf(smooth_eff_db.clamp(-24.0, 4.0) / 20.0);
         env = target.min(env + 0.14);
         let mut point = high * env;
 
@@ -360,11 +490,13 @@ pub fn build_bgm_envelope_curve_with_options(
                 point *= 1.0 - dip * ratio;
             }
         }
-        if rise_ms > 0 && t < rise_ms {
-            point *= low / high + (1.0 - low / high) * (t as f64 / rise_ms as f64);
-        }
-        if fall_ms > 0 && t > duration_ms - fall_ms {
-            point *= 1.0 - 0.65 * ((t - (duration_ms - fall_ms)) as f64 / fall_ms as f64);
+        if !speech_spans.is_empty() {
+            if rise_ms > 0 && t < rise_ms {
+                point *= low / high + (1.0 - low / high) * (t as f64 / rise_ms as f64);
+            }
+            if fall_ms > 0 && t > duration_ms - fall_ms {
+                point *= 1.0 - 0.65 * ((t - (duration_ms - fall_ms)) as f64 / fall_ms as f64);
+            }
         }
         values.push(point.clamp(0.05, 2.0));
     }
@@ -547,15 +679,15 @@ pub fn run_project_automix(
                     .as_deref()
                     .is_some_and(|s| s.starts_with("diegetic_music"));
                 let target_bed_db = if is_diegetic {
-                    (dlg_db - 6.0).clamp(-30.0, -20.0)
+                    (dlg_db - 6.5).clamp(-28.0, -20.5)
                 } else {
-                    (dlg_db - 9.5).clamp(-34.5, -24.5)
+                    (dlg_db - 10.2).clamp(-31.5, -24.0)
                 };
                 let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * a3_bus_vol).log10();
                 let delta_db = target_bed_db - cur_bed_db;
-                if delta_db < -1.0 || delta_db > 2.5 {
-                    let adj_db = (delta_db * 0.85).clamp(-7.5, 3.5);
-                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.24, 1.15);
+                if delta_db < -1.0 || delta_db > 1.5 {
+                    let adj_db = (delta_db * 0.90).clamp(-8.0, 5.0);
+                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.24, 1.05);
                     Some((v * 1000.0).round() / 1000.0)
                 } else {
                     None
@@ -588,7 +720,24 @@ pub fn run_project_automix(
                 .collect();
             (fi_t.min(audible_dur / 2), fo_t.min(audible_dur / 2), clamped_pts)
         } else {
-            (fade_in_ms, fade_out_ms, gain_points)
+            // 若与相邻 A3 片段存在叠化交叉（crossfade），保留平滑交叉淡入淡出时长
+            let overlaps_prev = targets
+                .iter()
+                .any(|o| o.clip_id != clip.clip_id && o.start_ms < clip.start_ms && o.end_ms() > clip.start_ms);
+            let overlaps_next = targets
+                .iter()
+                .any(|o| o.clip_id != clip.clip_id && o.start_ms < clip.end_ms() && o.start_ms > clip.start_ms);
+            let fi = if overlaps_prev {
+                fade_in_ms.max(clip.fade_in_ms.min(1_200)).min(audible_dur / 2)
+            } else {
+                fade_in_ms
+            };
+            let fo = if overlaps_next {
+                fade_out_ms.max(clip.fade_out_ms.min(1_400)).min(audible_dur / 2)
+            } else {
+                fade_out_ms
+            };
+            (fi, fo, gain_points)
         };
         updated_clips.push(json!({
             "clip_id": clip.clip_id,
@@ -607,12 +756,22 @@ pub fn run_project_automix(
         });
     }
 
-    if apply && project.audio_mix.music_duck && params.get("duck_db").is_none() {
-        if let Some(dlg_db) = dialogue_med_db {
-            if dlg_db < -19.5 {
-                let target_duck = ((10.0 + (-19.5 - dlg_db) * 0.75).clamp(10.0, 13.0) * 10.0).round() / 10.0;
-                project.audio_mix.music_duck_db = project.audio_mix.music_duck_db.max(target_duck);
-            }
+    if apply {
+        if project.audio_mix.bgm_volume < 0.36 || project.audio_mix.bgm_volume > 0.42 {
+            project.audio_mix.bgm_volume = 0.40;
+        }
+        project.audio_mix.music_attack_ms = Some(600);
+        project.audio_mix.music_release_ms = 1_600;
+        project.audio_mix.music_bridge_gap_ms = Some(6_500);
+        if project.audio_mix.music_duck && params.get("duck_db").is_none() {
+            let has_vocal_a3 = project.audio_clips.iter().any(|c| {
+                c.track_id == "a3"
+                    && !c.muted
+                    && c.stem_origin
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("vocal_song_"))
+            });
+            project.audio_mix.music_duck_db = if has_vocal_a3 { 6.5 } else { 3.2 };
         }
     }
 
@@ -1026,6 +1185,28 @@ pub fn enforce_bgm_seamless_non_overlap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k_weighting_boosts_presence_over_sub_bass() {
+        let mk_sine = |freq: f64| -> Vec<i16> {
+            (0..16000)
+                .map(|i| {
+                    let t = i as f64 / 16000.0;
+                    ((2.0 * std::f64::consts::PI * freq * t).sin() * 12000.0) as i16
+                })
+                .collect()
+        };
+        let sub_bins = compute_k_weighted_energy_bins_250ms(&mk_sine(55.0), 0, 1.0);
+        let pres_bins = compute_k_weighted_energy_bins_250ms(&mk_sine(2500.0), 0, 1.0);
+        assert_eq!(sub_bins.len(), 4);
+        assert_eq!(pres_bins.len(), 4);
+        let k_55 = sub_bins[2].1;
+        let k_2500 = pres_bins[2].1;
+        assert!(
+            k_2500 > k_55 + 5.0,
+            "expected 2.5kHz K-weighted loudness ({k_2500}) > 55Hz ({k_55}) + 5 dB"
+        );
+    }
 
     #[test]
     fn energy_bins_distinguish_silence_and_sine_wave() {

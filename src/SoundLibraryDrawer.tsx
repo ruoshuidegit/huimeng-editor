@@ -41,6 +41,8 @@ interface SoundLibraryDrawerProps {
   playheadMs: number;
   disabled: boolean;
   hasProject: boolean;
+  refreshKey?: number;
+  onLibraryMutated?: () => void;
   onImportComplete: (res: EditorActionResult, message: string) => void;
   onOpenCloudLogin: () => void;
   onError: (msg: string) => void;
@@ -58,6 +60,7 @@ interface LocalSoundEntry {
   bpm?: number | null;
   mood_tags: string[];
   era?: string | null;
+  is_managed_ai?: boolean;
 }
 
 interface LocalLibrarySearchResponse {
@@ -71,6 +74,8 @@ export function SoundLibraryDrawer({
   playheadMs,
   disabled,
   hasProject,
+  refreshKey = 0,
+  onLibraryMutated,
   onImportComplete,
   onOpenCloudLogin,
   onError,
@@ -87,6 +92,10 @@ export function SoundLibraryDrawer({
   const [previewingId, setPreviewingId] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [importingId, setImportingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillNote, setBackfillNote] = useState("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const stopPreview = useCallback(() => {
@@ -143,6 +152,10 @@ export function SoundLibraryDrawer({
   }, []);
 
   useEffect(() => {
+    setConfirmRemoveId(null);
+  }, [sourceTab, search, localFilter]);
+
+  useEffect(() => {
     const timer = window.setTimeout(() => {
       if (sourceTab === "local") {
         void loadLocal(search, localFilter);
@@ -151,7 +164,7 @@ export function SoundLibraryDrawer({
       }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [sourceTab, search, kind, localFilter, loadLocal, loadLibrary]);
+  }, [sourceTab, search, kind, localFilter, refreshKey, loadLocal, loadLibrary]);
 
   const handleToggleLocalPreview = useCallback(
     async (entry: LocalSoundEntry) => {
@@ -231,6 +244,65 @@ export function SoundLibraryDrawer({
     },
     [disabled, hasProject, importingId, onError, onImportComplete, playheadMs, stopPreview],
   );
+
+  const handleRemoveManaged = useCallback(
+    async (entry: LocalSoundEntry) => {
+      const rid = `local:${entry.bank_id}`;
+      if (disabled || removingId) return;
+      if (previewingId === rid) stopPreview();
+      setRemovingId(rid);
+      try {
+        await invoke("editor_library_configure", {
+          params: { action: "remove_managed_entry", bank_id: entry.bank_id },
+        });
+        setConfirmRemoveId(null);
+        await loadLocal(search, localFilter);
+        onLibraryMutated?.();
+      } catch (err) {
+        onError(publicErr(err, "移除归档 AI 配乐失败"));
+      } finally {
+        setRemovingId(null);
+      }
+    },
+    [disabled, loadLocal, localFilter, onError, onLibraryMutated, previewingId, removingId, search, stopPreview],
+  );
+
+  const handleBackfillAi = useCallback(async () => {
+    if (backfilling) return;
+    setBackfilling(true);
+    setBackfillNote("");
+    try {
+      const res = await invoke<{
+        backfill?: {
+          scanned_done_receipts: number;
+          newly_archived_count: number;
+          already_archived_count: number;
+          skipped_short_count: number;
+          skipped_removed_count?: number;
+          failed_count?: number;
+        };
+      }>("editor_library_configure", {
+        params: { action: "backfill_ai" },
+      });
+      const b = res?.backfill;
+      if (b) {
+        const extraShort = b.skipped_short_count ? `，跳过短曲 ${b.skipped_short_count} 首` : "";
+        const extraRemoved = b.skipped_removed_count ? `，跳过已删 ${b.skipped_removed_count} 首` : "";
+        const extraFail = b.failed_count ? `，失败 ${b.failed_count} 首` : "";
+        setBackfillNote(
+          `已扫描 ${b.scanned_done_receipts} 条：新入库 ${b.newly_archived_count} 首，已在库 ${b.already_archived_count} 首${extraShort}${extraRemoved}${extraFail}`,
+        );
+        if (b.newly_archived_count > 0) {
+          onLibraryMutated?.();
+        }
+      }
+      await loadLocal(search, localFilter);
+    } catch (err) {
+      onError(publicErr(err, "补齐历史 AI 配乐失败"));
+    } finally {
+      setBackfilling(false);
+    }
+  }, [backfilling, loadLocal, localFilter, onError, onLibraryMutated, search]);
 
   const visibleItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -363,6 +435,15 @@ export function SoundLibraryDrawer({
               {label}
             </button>
           ))}
+          <button
+            type="button"
+            className="hm-sound-lib__chip"
+            disabled={backfilling || loading}
+            title="扫描历史在线配乐并归档 ≥15s 原始母带至本地曲库（M4A）"
+            onClick={() => void handleBackfillAi()}
+          >
+            {backfilling ? "归档中…" : "补齐历史AI"}
+          </button>
         </div>
       ) : (
         <div className="hm-sound-lib__filters" role="group" aria-label="音频类型筛选">
@@ -413,7 +494,9 @@ export function SoundLibraryDrawer({
       </div>
 
       {sourceTab === "local" ? (
-        errorText ? (
+        <>
+        {backfillNote && <p className="hm-muted-note">{backfillNote}</p>}
+        {errorText ? (
           <div className="hm-sound-lib__empty">
             <p role="alert">{errorText}</p>
             <button type="button" className="hm-btn hm-btn-sm" onClick={() => void loadLocal(search, localFilter)}>重试</button>
@@ -423,6 +506,14 @@ export function SoundLibraryDrawer({
         ) : localItems.length === 0 ? (
           <div className="hm-sound-lib__empty">
             <p>暂无匹配的本地音乐。请先在“配乐”面板挂载本地曲库目录（自动剔除音效目录与 &lt;15s 短音）。</p>
+            <button
+              type="button"
+              className="hm-btn hm-btn-sm"
+              disabled={backfilling}
+              onClick={() => void handleBackfillAi()}
+            >
+              {backfilling ? "正在补齐…" : "补齐历史AI"}
+            </button>
           </div>
         ) : (
           <ul className="hm-sound-lib__list">
@@ -431,6 +522,7 @@ export function SoundLibraryDrawer({
               const isPlaying = previewingId === pid;
               const isLoadingPreview = previewLoadingId === pid;
               const isImporting = importingId === pid;
+              const isRemoving = removingId === pid;
               return (
                 <li key={pid} className="hm-sound-lib__item">
                   <button
@@ -453,25 +545,65 @@ export function SoundLibraryDrawer({
                             ? "外语/吟唱"
                             : "纯BGM"}
                       </i>
+                      {entry.is_managed_ai ? <i className="hm-sound-lib__tag is-ai">AI生成</i> : null}
                       {entry.paired_bank_id != null ? <span>有伴奏</span> : null}
                       {entry.bpm ? <span>{Math.round(entry.bpm)} BPM</span> : null}
                       {entry.duration_ms > 0 ? <span>{formatClock(entry.duration_ms)}</span> : null}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="hm-btn hm-btn-sm hm-sound-lib__add"
-                    disabled={!hasProject || disabled || isImporting}
-                    title="插入播放头位置（A3，自动跳过曲首空白）"
-                    onClick={() => void handleImportLocal(entry)}
-                  >
-                    {isImporting ? "…" : "+"}
-                  </button>
+                  <div className="hm-sound-lib__actions">
+                    {entry.is_managed_ai ? (
+                      confirmRemoveId === pid ? (
+                        <>
+                          <button
+                            type="button"
+                            className="hm-btn hm-btn-sm"
+                            disabled={disabled || isRemoving}
+                            aria-label={`确认移除 ${entry.title}`}
+                            onClick={() => void handleRemoveManaged(entry)}
+                          >
+                            {isRemoving ? "…" : "确认"}
+                          </button>
+                          <button
+                            type="button"
+                            className="hm-icon-btn"
+                            disabled={isRemoving}
+                            aria-label={`取消移除 ${entry.title}`}
+                            title="取消"
+                            onClick={() => setConfirmRemoveId(null)}
+                          >
+                            <Icon name="close" size={12} />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="hm-icon-btn"
+                          disabled={disabled || isRemoving}
+                          aria-label={`从本地曲库移除 ${entry.title}`}
+                          title="从本地曲库移除（若正被工程引用将提示保护）"
+                          onClick={() => setConfirmRemoveId(pid)}
+                        >
+                          <Icon name="trash" size={12} />
+                        </button>
+                      )
+                    ) : null}
+                    <button
+                      type="button"
+                      className="hm-btn hm-btn-sm hm-sound-lib__add"
+                      disabled={!hasProject || disabled || isImporting || isRemoving}
+                      title="插入播放头位置（A3，自动跳过曲首空白）"
+                      onClick={() => void handleImportLocal(entry)}
+                    >
+                      {isImporting ? "…" : "+"}
+                    </button>
+                  </div>
                 </li>
               );
             })}
           </ul>
-        )
+        )}
+        </>
       ) : needAuth ? (
         <div className="hm-sound-lib__empty">
           <p>登录慧梦云端账号后，可试听并一键导入免费 CC0 配乐与音效。</p>

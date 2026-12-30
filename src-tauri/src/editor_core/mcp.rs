@@ -584,6 +584,21 @@ pub fn mcp_tools_spec() -> Value {
             }
         },
         {
+            "name": "hm_audio_audition_mix",
+            "description": "切片导出当前版本混音（优先从成片 MP4，其次从时间线实时合成）的轻量 MP3 供实听验收，并记录 audition receipt 凭据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "video_path": { "type": "string" },
+                    "start_ms": { "type": "integer", "minimum": 0 },
+                    "seconds": { "type": "number", "minimum": 2, "maximum": 60 },
+                    "include_base64": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "hm_music_audit",
             "description": "对时间线与最终导出 MP4 执行自动配乐结果验收（覆盖率、可听性、剧情内音乐与情绪BGM占比、曲目多样性、过度静音/闪避异常与 5 项分阶段状态）。",
             "inputSchema": {
@@ -591,7 +606,8 @@ pub fn mcp_tools_spec() -> Value {
                 "properties": {
                     "project_path": { "type": "string" },
                     "video_path": { "type": "string", "description": "可选：已导出的成片 MP4 绝对路径，用于实测音频验收" },
-                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] }
+                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "require_audition_receipt": { "type": "boolean", "description": "为 true 时必须完成当前版本的混音实听凭据才算验收通过" }
                 },
                 "additionalProperties": false
             }
@@ -606,7 +622,7 @@ pub fn mcp_tools_spec() -> Value {
                     "max_cues": { "type": "integer", "minimum": 1, "maximum": 16 },
                     "target_duration_s": { "type": "integer", "minimum": 2, "maximum": 30 },
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
-                    "reuse_mode": { "type": "string", "enum": ["reuse_first", "library_only", "fresh"] },
+                    "reuse_mode": { "type": "string", "enum": ["library_first", "reuse_first", "library_only", "fresh"] },
                     "persist": { "type": "boolean" }
                 },
                 "additionalProperties": false
@@ -678,6 +694,7 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_library_search" => Some("library.search"),
         "hm_library_audition" => Some("library.audition"),
         "hm_audio_audition_join" => Some("audio.audition_join"),
+        "hm_audio_audition_mix" => Some("audio.audition_mix"),
         _ => None,
     }
 }
@@ -839,10 +856,11 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 41);
+        assert_eq!(tools.len(), 42);
         assert!(tools.iter().any(|t| t["name"] == "hm_library_search"));
         assert!(tools.iter().any(|t| t["name"] == "hm_library_audition"));
         assert!(tools.iter().any(|t| t["name"] == "hm_audio_audition_join"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_audio_audition_mix"));
         assert!(!tools.iter().any(|t| t["name"] == "hm_dub_generate"));
         assert!(tools.iter().any(|t| t["name"] == "hm_score_submit"));
         assert!(tools.iter().any(|t| t["name"] == "hm_subtitle_import"));

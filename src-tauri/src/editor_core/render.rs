@@ -176,11 +176,11 @@ pub fn build_audio_automation_filter(clip: &AudioClip, rendered_dur_s: f64) -> S
     let fade_in_s = (clip.fade_in_ms as f64 / 1000.0).min(rendered_dur_s);
     let fade_out_s = (clip.fade_out_ms as f64 / 1000.0).min((rendered_dur_s - fade_in_s).max(0.0));
     if fade_in_s > 0.005 {
-        factors.push(format!("clip(t/{fade_in_s:.4},0,1)"));
+        factors.push(format!("pow(sin(PI/2*clip(t/{fade_in_s:.4},0,1)),1.45)"));
     }
     if fade_out_s > 0.005 {
         factors.push(format!(
-            "clip(({rendered_dur_s:.4}-t)/{fade_out_s:.4},0,1)"
+            "pow(sin(PI/2*clip(({rendered_dur_s:.4}-t)/{fade_out_s:.4},0,1)),1.45)"
         ));
     }
 

@@ -2029,11 +2029,10 @@ pub async fn editor_library_status(window: WebviewWindow) -> Result<Value, Strin
 pub async fn editor_library_pick_and_add_root(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, EditorBridgeState>,
+    _state: State<'_, EditorBridgeState>,
     policy: Option<String>,
 ) -> Result<Option<Value>, String> {
     require_editor_window(&window)?;
-    let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
         let Some(folder) = app
             .dialog()
@@ -2052,8 +2051,9 @@ pub async fn editor_library_pick_and_add_root(
             "path": path_str,
             "policy": policy.unwrap_or_else(|| "auto_and_manual".to_string())
         });
-        run_active_rpc(&server, "library.configure", params, false)
-            .map(|r| Some(r.data))
+        crate::editor_core::rpc::execute_headless("library.configure", &params, None)
+            .map(Some)
+            .map_err(map_editor_err)
     })
     .await
     .map_err(|e| format!("挂载本地音库异常: {e}"))?
@@ -2062,13 +2062,13 @@ pub async fn editor_library_pick_and_add_root(
 #[tauri::command]
 pub async fn editor_library_configure(
     window: WebviewWindow,
-    state: State<'_, EditorBridgeState>,
+    _state: State<'_, EditorBridgeState>,
     params: Value,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
-    let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        run_active_rpc(&server, "library.configure", params, false).map(|r| r.data)
+        crate::editor_core::rpc::execute_headless("library.configure", &params, None)
+            .map_err(map_editor_err)
     })
     .await
     .map_err(|e| format!("更新本地音库配置异常: {e}"))?
@@ -2077,13 +2077,13 @@ pub async fn editor_library_configure(
 #[tauri::command]
 pub async fn editor_library_search(
     window: WebviewWindow,
-    state: State<'_, EditorBridgeState>,
+    _state: State<'_, EditorBridgeState>,
     params: Value,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
-    let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        run_active_rpc(&server, "library.search", params, false).map(|r| r.data)
+        crate::editor_core::rpc::execute_headless("library.search", &params, None)
+            .map_err(map_editor_err)
     })
     .await
     .map_err(|e| format!("检索本地音库异常: {e}"))?
