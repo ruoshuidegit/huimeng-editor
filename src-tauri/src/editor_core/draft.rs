@@ -459,7 +459,7 @@ pub fn build_auto_clean_draft(project: &mut ProjectFile) -> Result<Option<EditDr
 }
 
 /// Execute a batch of operations on `project` atomically in base-revision coordinate space.
-fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<Vec<String>, EditorError> {
+pub(crate) fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<Vec<String>, EditorError> {
     if let [EditOp::SmartPolish { plan }] = ops {
         return super::speed_apply::apply(project, plan);
     }

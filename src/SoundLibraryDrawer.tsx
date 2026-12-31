@@ -81,7 +81,7 @@ export function SoundLibraryDrawer({
   onError,
 }: SoundLibraryDrawerProps) {
   const [sourceTab, setSourceTab] = useState<"local" | "cloud">("local");
-  const [localFilter, setLocalFilter] = useState<"all" | "instrumental" | "vocal">("all");
+  const [localFilter, setLocalFilter] = useState<"all" | "instrumental" | "vocal" | "vocal_chinese" | "vocal_foreign">("all");
   const [localItems, setLocalItems] = useState<LocalSoundEntry[]>([]);
   const [kind, setKind] = useState<"all" | "bgm" | "sfx">("all");
   const [search, setSearch] = useState("");
@@ -110,7 +110,7 @@ export function SoundLibraryDrawer({
 
   useEffect(() => stopPreview, [stopPreview]);
 
-  const loadLocal = useCallback(async (q: string, vf: "all" | "instrumental" | "vocal") => {
+  const loadLocal = useCallback(async (q: string, vf: "all" | "instrumental" | "vocal" | "vocal_chinese" | "vocal_foreign") => {
     setLoading(true);
     setErrorText("");
     try {
@@ -185,11 +185,11 @@ export function SoundLibraryDrawer({
         const src = buildMediaUrl(mediaBaseUrl, mediaToken, entry.path);
         const el = audioRef.current ?? new Audio();
         audioRef.current = el;
-        el.src = src;
         const seekMs =
           entry.vocal_class !== "instrumental" && entry.chorus_entry_ms > 0
             ? entry.chorus_entry_ms
             : entry.active_start_ms;
+        // 先绑定事件再赋值 src，避免本地快速缓存触发同步 metadata 后漏掉跳转
         el.onloadedmetadata = () => {
           if (seekMs > 0) {
             try { el.currentTime = seekMs / 1000; } catch {}
@@ -200,6 +200,7 @@ export function SoundLibraryDrawer({
           setPreviewingId(null);
           onError("试听本地音频失败");
         };
+        el.src = src;
         await el.play();
         setPreviewingId(pid);
       } catch (err) {
@@ -362,6 +363,7 @@ export function SoundLibraryDrawer({
       stopPreview();
       setImportingId(item.id);
       try {
+        const targetTrack = item.kind === "sfx" ? "a5" : "a3";
         const res = await invoke<EditorActionResult>("editor_cloud_import_sound", {
           soundId: item.id,
           title: item.title || item.title_en || item.id,
@@ -369,9 +371,9 @@ export function SoundLibraryDrawer({
           filename: item.filename || null,
           sha256: item.sha256 || null,
           startMs: Math.max(0, Math.round(playheadMs)),
-          trackId: "a3",
+          trackId: targetTrack,
         });
-        onImportComplete(res, `已加入「${item.title}」至 ${formatClock(playheadMs)}`);
+        onImportComplete(res, `已加入「${item.title}」至 ${targetTrack.toUpperCase()}（${formatClock(playheadMs)}）`);
       } catch (err) {
         onError(publicErr(err, "导入音效失败，请稍后重试"));
       } finally {
@@ -423,6 +425,8 @@ export function SoundLibraryDrawer({
               ["all", "全部音乐"],
               ["instrumental", "纯器乐 BGM"],
               ["vocal", "歌曲 / 插曲"],
+              ["vocal_chinese", "华语歌曲"],
+              ["vocal_foreign", "外语/哼唱"],
             ] as const
           ).map(([val, label]) => (
             <button

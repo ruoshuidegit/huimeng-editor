@@ -532,8 +532,9 @@ fn render_original_stem(
                 (clip.volume * v_track.volume).clamp(0.0, 5.0)
             };
             let timing = super::ffmpeg::clip_audio_timing(&v_clips, i);
+            let fb_af = super::render::build_flashback_audio_filter(clip);
             filters.push(format!(
-                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{timing}[a{i}]"
+                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{timing}[a{i}]"
             ));
         } else {
             let dur_s =
@@ -553,18 +554,42 @@ fn render_original_stem(
         "{cat_inputs}concat=n={concat_count}:v=0:a=1[acat]"
     ));
 
+    let af_preset = super::audio_finish::AudioFinishPreset::from_option(mix.audio_finish_preset.as_deref());
+    let cut_denoise = super::audio_finish::build_cut_denoise_chain(af_preset);
     let dub_spans = if apply_ducking && mix.duck_original_on_dub {
         merge_intervals(dub_clips.iter().map(|c| (c.start_ms, c.end_ms())).collect())
     } else {
         Vec::new()
     };
-    filters.push(build_smooth_duck_filter(
+    let duck_line = build_smooth_duck_filter(
         &dub_spans,
         mix.original_volume.clamp(0.0, 3.0),
         mix.duck_gain,
-    ));
+    );
+    let space_filter = super::audio_finish::DialogueSpaceFilter::from_option(mix.dialogue_space_filter.as_deref());
+    let verified_spans = super::audio_finish::resolve_verified_dialogue_spans(project, tools, |ms| {
+        project.shift_ms_for_time_jumps(ms)
+    })
+    .unwrap_or_default();
+    let dlg_finish = super::audio_finish::build_verified_dialogue_filter_chain(
+        af_preset,
+        space_filter,
+        &verified_spans,
+    );
+    let trimmed_denoise = cut_denoise.trim_start_matches(',');
+    if trimmed_denoise.is_empty() {
+        filters.push(duck_line);
+    } else {
+        filters.push(duck_line.replacen(
+            "[acat]",
+            &format!("[acat]{trimmed_denoise}[acat_d];[acat_d]"),
+            1,
+        ));
+    }
+    let tail_chain = format!("{dlg_finish},apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}");
     filters.push(format!(
-        "[aorig]apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}[stem]"
+        "[aorig]{}[stem]",
+        tail_chain.trim_start_matches(',')
     ));
 
     run_ffmpeg_audio_filter(
@@ -764,45 +789,8 @@ pub fn export_project_stems(
             super::automix::enforce_bgm_seamless_non_overlap(&mut bgm_clips, &mix);
         }
         if has_time_jumps {
-            dub_clips = dub_clips
-                .into_iter()
-                .filter_map(|mut clip| {
-                    let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
-                    clip.start_ms = s;
-                    clip.duration_ms = e - s;
-                    Some(clip)
-                })
-                .collect();
-            bgm_clips = bgm_clips
-                .into_iter()
-                .filter_map(|mut clip| {
-                    let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
-                    clip.start_ms = s;
-                    clip.duration_ms = e - s;
-                    Some(clip)
-                })
-                .collect();
-        }
-
-        let mut rendered_audio_stems: Vec<(String, String, PathBuf)> = Vec::new();
-
-        // 1. A1 Original Video Audio Stem
-        let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
-        let original_name = format!("01_A1_原声.{format}");
-        let original_out = stems_dir.join(&original_name);
-        if !a1_muted
-            && a1_vol > 0.001
-            && render_original_stem(
-                tools,
-                project,
-                &dub_clips,
-                apply_ducking,
-                &stems_dir.join("a1.filter"),
-                &format,
-                &original_out,
-            )?
-        {
-            rendered_audio_stems.push((original_name, "a1_original".to_string(), original_out));
+            dub_clips = project.split_audio_clips_across_time_jumps(dub_clips);
+            bgm_clips = project.split_audio_clips_across_time_jumps(bgm_clips);
         }
 
         let ducking = if apply_ducking {
@@ -811,6 +799,7 @@ pub fn export_project_stems(
             super::dialogue::Ducking::new(&mix, vec![], 0)
         };
 
+        // 剪映增量单轨配乐模式前置分流：不再白渲 A1 原声再丢弃，并结合 original_volume 计算推荐增益
         if mode == "jianying_bgm" {
             let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
             let bgm_name = format!("01_全长配乐_BGM.{format}");
@@ -844,9 +833,10 @@ pub fn export_project_stems(
                 .and_then(|o| super::ffmpeg::parse_loudnorm_stats(&String::from_utf8_lossy(&o.stderr)));
             let bgm_lufs = bgm_stats.as_ref().map(|s| s.input_i);
             let bgm_tp = bgm_stats.as_ref().map(|s| s.input_tp);
+            let orig_vol_db = 20.0 * mix.original_volume.max(0.05).log10();
             let rec_orig_db = match project.last_analysis.as_ref().and_then(|a| a.measured_true_peak_dbtp) {
-                Some(tp) if tp > -1.35 => (-1.35 - tp).clamp(-18.0, 0.0),
-                _ => 0.0,
+                Some(tp) if tp + orig_vol_db > -1.35 => (-1.35 - tp).clamp(-18.0, 0.0),
+                _ => orig_vol_db.clamp(-18.0, 6.0),
             };
             let readme = format!(
                 "慧梦本地剪辑 · 剪映增量单轨配乐导入说明\n\
@@ -925,10 +915,51 @@ pub fn export_project_stems(
             });
         }
 
+        // 1. A1 Original Video Audio Stem (full_zip 模式) + 接入 audio_finish 预设链
+        // MP3 模式下先渲染无损 WAV 中间分轨供 08_全轨混音_Mix 叠加，避免二次有损编码损耗
+        let stem_render_fmt = if format == "mp3" { "wav" } else { format.as_str() };
+        let finalize_stem = |wav_path: &Path, out_path: &Path, script_path: &Path| -> Result<(), EditorError> {
+            if format != "mp3" {
+                return Ok(());
+            }
+            run_ffmpeg_audio_filter(
+                tools,
+                &[wav_path.to_path_buf()],
+                "[0:a]anull[out]",
+                "[out]",
+                script_path,
+                "mp3",
+                out_path,
+            )
+        };
+        let mut rendered_audio_stems: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut mix_source_wavs: Vec<PathBuf> = Vec::new();
+        let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+        let original_name = format!("01_A1_原声.{format}");
+        let original_out = stems_dir.join(&original_name);
+        let original_work = if format == "mp3" { stems_dir.join("01_A1_work.wav") } else { original_out.clone() };
+        if !a1_muted
+            && a1_vol > 0.001
+            && render_original_stem(
+                tools,
+                project,
+                &dub_clips,
+                apply_ducking,
+                &stems_dir.join("a1.filter"),
+                stem_render_fmt,
+                &original_work,
+            )?
+        {
+            finalize_stem(&original_work, &original_out, &stems_dir.join("a1_enc.filter"))?;
+            mix_source_wavs.push(original_work);
+            rendered_audio_stems.push((original_name, "a1_original".to_string(), original_out));
+        }
+
         // 2. A2 Dubbing Stem
         let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
         let dub_name = format!("02_A2_配音.{format}");
         let dub_out = stems_dir.join(&dub_name);
+        let dub_work = if format == "mp3" { stems_dir.join("02_A2_work.wav") } else { dub_out.clone() };
         if !a2_muted
             && a2_vol > 0.001
             && render_audio_track_stem(
@@ -939,10 +970,12 @@ pub fn export_project_stems(
                 a2_vol,
                 total_s,
                 &stems_dir.join("a2.filter"),
-                &format,
-                &dub_out,
+                stem_render_fmt,
+                &dub_work,
             )?
         {
+            finalize_stem(&dub_work, &dub_out, &stems_dir.join("a2_enc.filter"))?;
+            mix_source_wavs.push(dub_work);
             rendered_audio_stems.push((dub_name, "a2_dubbing".to_string(), dub_out));
         }
 
@@ -950,6 +983,7 @@ pub fn export_project_stems(
         let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
         let bgm_name = format!("03_A3_BGM配乐.{format}");
         let bgm_out = stems_dir.join(&bgm_name);
+        let bgm_work = if format == "mp3" { stems_dir.join("03_A3_work.wav") } else { bgm_out.clone() };
         if !a3_muted
             && a3_vol > 0.001
             && render_audio_track_stem(
@@ -960,10 +994,12 @@ pub fn export_project_stems(
                 a3_vol,
                 total_s,
                 &stems_dir.join("a3.filter"),
-                &format,
-                &bgm_out,
+                stem_render_fmt,
+                &bgm_work,
             )?
         {
+            finalize_stem(&bgm_work, &bgm_out, &stems_dir.join("a3_enc.filter"))?;
+            mix_source_wavs.push(bgm_work);
             rendered_audio_stems.push((bgm_name, "a3_bgm".to_string(), bgm_out));
         }
 
@@ -983,17 +1019,14 @@ pub fn export_project_stems(
                 .cloned()
                 .collect();
             if has_time_jumps {
-                extra_clips = extra_clips
-                    .into_iter()
-                    .filter_map(|mut clip| {
-                        let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
-                        clip.start_ms = s;
-                        clip.duration_ms = e - s;
-                        Some(clip)
-                    })
-                    .collect();
+                extra_clips = project.split_audio_clips_across_time_jumps(extra_clips);
             }
             let extra_out = stems_dir.join(&stem_file);
+            let extra_work = if format == "mp3" {
+                stems_dir.join(format!("{tid}_work.wav"))
+            } else {
+                extra_out.clone()
+            };
             if render_audio_track_stem(
                 tools,
                 &extra_clips,
@@ -1002,9 +1035,11 @@ pub fn export_project_stems(
                 vol,
                 total_s,
                 &stems_dir.join(format!("{tid}.filter")),
-                &format,
-                &extra_out,
+                stem_render_fmt,
+                &extra_work,
             )? {
+                finalize_stem(&extra_work, &extra_out, &stems_dir.join(format!("{tid}_enc.filter")))?;
+                mix_source_wavs.push(extra_work);
                 rendered_audio_stems.push((stem_file, stem_kind.to_string(), extra_out));
             }
         }
@@ -1032,6 +1067,7 @@ pub fn export_project_stems(
                     let delay = if start_ms > 0 { format!(",adelay={start_ms}:all=1") } else { String::new() };
                     let sfx_name = format!("07_片尾音效.{format}");
                     let sfx_out = stems_dir.join(&sfx_name);
+                    let sfx_work = if format == "mp3" { stems_dir.join("07_endsfx_work.wav") } else { sfx_out.clone() };
                     let sfx_filter = format!(
                         "[0:a]atrim=0:{avail_s:.3},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fade_expr},volume={gain_lin:.4}{delay},apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}[endsfx]"
                     );
@@ -1041,9 +1077,11 @@ pub fn export_project_stems(
                         &sfx_filter,
                         "[endsfx]",
                         &stems_dir.join("ending_sfx.filter"),
-                        &format,
-                        &sfx_out,
+                        stem_render_fmt,
+                        &sfx_work,
                     )?;
+                    finalize_stem(&sfx_work, &sfx_out, &stems_dir.join("ending_sfx_enc.filter"))?;
+                    mix_source_wavs.push(sfx_work);
                     rendered_audio_stems.push((sfx_name, "ending_sfx".to_string(), sfx_out));
                 }
             }
@@ -1055,14 +1093,11 @@ pub fn export_project_stems(
             ));
         }
 
-        // 4. Master Bus Mix Stem (exact sum of rendered stems -> alimiter -> two-pass linear EBU R128 loudnorm TP=-2.8)
+        // 4. Master Bus Mix Stem (unique prefix 08_, loudnorm TP=-1.5 matching render.rs, summed from lossless WAVs)
         if !rendered_audio_stems.is_empty() {
-            let mix_name = format!("04_全轨混音_Mix.{format}");
+            let mix_name = format!("08_全轨混音_Mix.{format}");
             let mix_out = stems_dir.join(&mix_name);
-            let stem_inputs: Vec<PathBuf> = rendered_audio_stems
-                .iter()
-                .map(|(_, _, p)| p.clone())
-                .collect();
+            let stem_inputs: Vec<PathBuf> = mix_source_wavs;
             let pre_norm = if stem_inputs.len() == 1 {
                 format!("[0:a]apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}")
             } else {
@@ -1074,7 +1109,7 @@ pub fn export_project_stems(
             };
             let pass1_script = stems_dir.join("mix_pass1.filter");
             let pass1_filter = format!(
-                "{pre_norm},loudnorm=I={target_lufs:.1}:TP=-2.8:LRA=11:print_format=json[mix]"
+                "{pre_norm},loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11:print_format=json[mix]"
             );
             let pass1_stats = fs::write(&pass1_script, &pass1_filter)
                 .ok()
@@ -1147,7 +1182,7 @@ pub fn export_project_stems(
                     .into_bytes();
             let sha = hex::encode(Sha256::digest(&srt_bytes));
             let sz = srt_bytes.len() as u64;
-            let name = "05_台词字幕.srt".to_string();
+            let name = "09_台词字幕.srt".to_string();
             report_entries.push(StemFileEntry {
                 filename: name.clone(),
                 kind: "subtitles_srt".to_string(),

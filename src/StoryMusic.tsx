@@ -117,10 +117,19 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
 
   const valid = plan && plan.project_id === id && plan.revision === project?.revision ? plan : null;
   const ducking = useMemo<Ducking>(() => {
-    const attack = 160, release = mix.music_release_ms ?? 720;
+    const attack = mix.music_attack_ms ?? 500;
+    const release = mix.music_release_ms ?? 1400;
+    const bridgeGap = mix.music_bridge_gap_ms ?? (attack + release);
     const gain = mix.music_duck === false ? 1 : 10 ** (-(mix.music_duck_db ?? 10) / 20);
-    if (valid && valid.ducking.release_ms === release) return { ...valid.ducking, gain };
-    // 后台检测返回前，即时使用时间轴已有的对白区间。
+    if (
+      valid &&
+      valid.ducking.attack_ms === attack &&
+      valid.ducking.release_ms === release &&
+      mix.music_bridge_gap_ms == null
+    ) {
+      return { ...valid.ducking, gain };
+    }
+    // 后台检测返回前或手动覆写预卷/桥接时，即时使用时间轴已有的对白区间。
     const cues: Span[] = [];
     if (project && !mix.mute_original_audio && mix.original_volume > 0) {
       const track = project.tracks.find((t) => t.kind === "video");
@@ -141,7 +150,7 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
     const spans: Span[] = [];
     for (const cue of cues.sort((a,b) => a[0] - b[0])) {
       const last = spans[spans.length - 1];
-      if (last && cue[0] <= last[1] + attack + release) last[1] = Math.max(last[1], cue[1]);
+      if (last && cue[0] <= last[1] + bridgeGap) last[1] = Math.max(last[1], cue[1]);
       else spans.push(cue);
     }
     return { spans, gain, attack_ms: attack, release_ms: release, detected: 0 };
@@ -166,13 +175,23 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
 }
 type MusicState = ReturnType<typeof useStoryMusic>;
 
+function withCurrentOption(base: number[], cur: number): number[] {
+  return base.includes(cur) ? base : [...base, cur].sort((a, b) => a - b);
+}
+
 export function DuckControls({ curve, mix, change, time, busy }: {
   curve: Ducking; mix: AudioMixSettings; change: (patch: Partial<AudioMixSettings>) => void;
   time: number; busy: boolean;
 }) {
   const on = mix.music_duck !== false;
   const db = mix.music_duck_db ?? 10;
-  const release = mix.music_release_ms ?? 720;
+  const attack = mix.music_attack_ms ?? 500;
+  const release = mix.music_release_ms ?? 1400;
+  const bridgeGap = mix.music_bridge_gap_ms ?? 2500;
+  const dbOpts = withCurrentOption([3.2, 4.5, 4.8, 5.5, 6.5, 8, 10, 12, 15, 18], db);
+  const relOpts = withCurrentOption([350, 500, 720, 1000, 1400, 1500, 1600, 2000], release);
+  const atkOpts = withCurrentOption([120, 160, 250, 350, 500, 650, 800], attack);
+  const gapOpts = withCurrentOption([0, 500, 1200, 2500, 4000, 6000, 9000], bridgeGap);
   const level = autoLevel(curve, time);
   return <section className="hm-tool-card hm-duck-controls">
     <label className="hm-check-row">
@@ -184,16 +203,28 @@ export function DuckControls({ curve, mix, change, time, busy }: {
       <div className="hm-time-pair">
         <label className="hm-field">配乐降低
           <select value={db} disabled={busy} onChange={(e) => change({ music_duck_db: +e.target.value })}>
-            {[6, 8, 10, 12, 15, 18].map((v) => <option key={v} value={v}>−{v} dB</option>)}
+            {dbOpts.map((v) => <option key={v} value={v}>−{v} dB</option>)}
           </select>
         </label>
         <label className="hm-field">平滑恢复
           <select value={release} disabled={busy} onChange={(e) => change({ music_release_ms: +e.target.value })}>
-            {[350, 500, 720, 1000, 1500].map((v) => <option key={v} value={v}>{v} ms</option>)}
+            {relOpts.map((v) => <option key={v} value={v}>{v} ms</option>)}
           </select>
         </label>
       </div>
-      <small>{curve.spans.length ? "已识别 " + curve.spans.length + " 段对白 · 提前 160 ms 降低配乐" :
+      <div className="hm-time-pair">
+        <label className="hm-field">提前淡入
+          <select value={attack} disabled={busy} onChange={(e) => change({ music_attack_ms: +e.target.value })}>
+            {atkOpts.map((v) => <option key={v} value={v}>{v} ms</option>)}
+          </select>
+        </label>
+        <label className="hm-field">句间桥接
+          <select value={bridgeGap} disabled={busy} onChange={(e) => change({ music_bridge_gap_ms: +e.target.value })}>
+            {gapOpts.map((v) => <option key={v} value={v}>{v} ms</option>)}
+          </select>
+        </label>
+      </div>
+      <small>{curve.spans.length ? "已识别 " + curve.spans.length + " 段对白 · 提前 " + curve.attack_ms + " ms 降低配乐" :
         "将依据字幕和本机人声检测调整配乐"}{curve.detected > 0 && "（含人声检测）"}
         {(curve.system_spans?.length ?? 0) > 0 && ` · 系统播报独立保护 ${curve.system_spans!.length} 段`}
       </small>
@@ -210,13 +241,36 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
   const active = plan?.scenes.find((row) => time >= row.start_ms && time < row.end_ms) ?? plan?.scenes[0];
   const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
   const vocalPolicy = mix.vocal_policy || "auto";
-  const audit = plan?.music_audit;
+  const [freshAudit, setFreshAudit] = useState<{ projectId: string; revision: number; data: MusicAuditSummary } | null>(null);
+  const [auditing, setAuditing] = useState(false);
+  const [auditErr, setAuditErr] = useState("");
+  const audit =
+    freshAudit && plan && freshAudit.projectId === plan.project_id && freshAudit.revision === plan.revision
+      ? freshAudit.data
+      : plan?.music_audit;
   const missingMoods = plan?.library_coverage?.missing_moods ?? [];
   const microFlags = audit?.micro_flags ?? [];
   const [mapMode, setMapMode] = useState<"mood" | "duck">("mood");
   const [libStatus, setLibStatus] = useState<LocalLibraryStatus | null>(null);
   const [libBusy, setLibBusy] = useState(false);
   const [backfillMsg, setBackfillMsg] = useState("");
+
+  const refreshAudit = async () => {
+    if (!plan || auditing) return;
+    setAuditing(true);
+    setAuditErr("");
+    try {
+      const next = await invoke<MusicAuditSummary>("editor_music_audit", {
+        musicDensity: density,
+        persistAudit: false,
+      });
+      setFreshAudit({ projectId: plan.project_id, revision: plan.revision, data: next });
+    } catch (err) {
+      setAuditErr(publicErr(err, "刷新配乐质检失败"));
+    } finally {
+      setAuditing(false);
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -254,8 +308,8 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       });
       setLibStatus(next);
       state.retry();
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      window.alert(publicErr(err, "切换曲库策略失败"));
     } finally {
       setLibBusy(false);
     }
@@ -336,12 +390,25 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
         </label>
       </div>
       {audit && (
-        <small>
-          覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
-          {" · "}{audit.unique_track_count ?? 0} 首曲目
-          {(plan?.rectified_silence_count ?? 0) > 0 ? ` · 已自动纠偏 ${plan!.rectified_silence_count} 处过度静音` : ""}
-        </small>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <small>
+            覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
+            {" · "}{audit.unique_track_count ?? 0} 首曲目
+            {(plan?.rectified_silence_count ?? 0) > 0 ? ` · 已自动纠偏 ${plan!.rectified_silence_count} 处过度静音` : ""}
+          </small>
+          <button type="button" className="hm-btn hm-btn-sm" disabled={auditing || busy || !plan} onClick={() => void refreshAudit()}>
+            {auditing ? "质检中…" : "刷新成片质检"}
+          </button>
+        </div>
       )}
+      {!audit && plan && (
+        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <button type="button" className="hm-btn hm-btn-sm" disabled={auditing || busy} onClick={() => void refreshAudit()}>
+            {auditing ? "质检中…" : "刷新成片质检"}
+          </button>
+        </div>
+      )}
+      {auditErr && <div className="hs-warning" role="alert">{auditErr}</div>}
       {audit?.anomalies?.filter((a) => a.severity === "error").map((a) => (
         <div key={a.code} className="hs-warning" role="alert">{a.message}</div>
       ))}

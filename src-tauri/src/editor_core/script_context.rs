@@ -250,7 +250,7 @@ impl ScriptContext {
         if self.scenes.is_empty() || total == 0 {
             return vec![];
         }
-        let has_valid_subtitle_anchor = self.scenes.iter().any(|scene| {
+        let has_valid_subtitle_anchor = self.scenes.iter().skip(1).any(|scene| {
             scene.cue_id.as_ref().is_some_and(|id| {
                 p.subtitles
                     .iter()
@@ -300,7 +300,8 @@ impl ScriptContext {
                     let mut out: Vec<(u64, &'a ScriptScene)> = Vec::new();
                     let mut ns_cursor = 0usize;
                     let mut last_span: Option<(u64, u64)> = None;
-                    for sc in &self.scenes {
+                    let total_scenes = self.scenes.len();
+                    for (sc_i, sc) in self.scenes.iter().enumerate() {
                         let is_silence = sc
                             .direction
                             .as_ref()
@@ -314,29 +315,63 @@ impl ScriptContext {
                                 at = 0;
                             } else if let Some(&(prev_t, _)) = out.last() {
                                 if at <= prev_t {
-                                    continue;
+                                    // 仅在物理剩余时间足够时顺延 1s，绝不静默丢弃同镜头子场次
+                                    at = prev_t.saturating_add(1_000).min(e_ms.saturating_sub(200));
+                                    if at <= prev_t {
+                                        continue;
+                                    }
                                 }
                             }
                             out.push((at, sc));
                         } else if let Some((prev_s, prev_e)) = last_span {
+                            let next_ns_start = span_by_title
+                                .get(ns_cursor)
+                                .map_or(total, |v| v.0);
+                            let upper = next_ns_start.max(prev_e).min(total);
+                            // 计算连续静音场数量，等分可用区间确保连续静音场绝不因相同 `at` 被静默丢弃
+                            let mut run_len = 1usize;
+                            while sc_i + run_len < total_scenes
+                                && self.scenes[sc_i + run_len]
+                                    .direction
+                                    .as_ref()
+                                    .is_some_and(|d| d.music_profile == "silence")
+                            {
+                                run_len += 1;
+                            }
+                            let prev_t = out.last().map_or(0, |v| v.0);
                             let min_cut = prev_s.saturating_add(prev_e.saturating_sub(prev_s) / 2);
-                            let tail_cut = v1_cuts
-                                .iter()
-                                .copied()
-                                .filter(|&cut| {
-                                    cut > min_cut
-                                        && cut < prev_e
-                                        && (4_000..=15_000).contains(&prev_e.saturating_sub(cut))
+                            let base_at = if sc_i > 0
+                                && self.scenes[sc_i - 1]
+                                    .direction
+                                    .as_ref()
+                                    .is_some_and(|d| d.music_profile == "silence")
+                            {
+                                let rem = upper.saturating_sub(prev_t);
+                                prev_t.saturating_add((rem / (run_len as u64 + 1)).max(500))
+                            } else {
+                                let tail_cut = v1_cuts
+                                    .iter()
+                                    .copied()
+                                    .filter(|&cut| {
+                                        cut > min_cut
+                                            && cut < prev_e
+                                            && (4_000..=15_000).contains(&prev_e.saturating_sub(cut))
+                                    })
+                                    .min_by_key(|&cut| prev_e.saturating_sub(cut).abs_diff(10_000));
+                                tail_cut.unwrap_or_else(|| {
+                                    prev_e
+                                        .saturating_sub(8_000)
+                                        .max(prev_s.saturating_add(prev_e.saturating_sub(prev_s) * 2 / 3))
                                 })
-                                .min_by_key(|&cut| prev_e.saturating_sub(cut).abs_diff(10_000));
-                            let at = tail_cut.unwrap_or_else(|| {
-                                prev_e
-                                    .saturating_sub(8_000)
-                                    .max(prev_s.saturating_add(prev_e.saturating_sub(prev_s) * 2 / 3))
-                            });
-                            if at < prev_e && out.last().is_none_or(|&(prev_t, _)| at > prev_t) {
+                            };
+                            let at = base_at.max(prev_t.saturating_add(200));
+                            if at < upper && out.last().is_none_or(|&(pt, _)| at > pt) {
                                 out.push((at, sc));
                             }
+                        } else {
+                            // Scene 0 本身是静音场：保留在 0ms，绝不丢弃
+                            out.push((0, sc));
+                            last_span = Some((0, span_by_title[0].0.max(2_000)));
                         }
                     }
                     if !out.is_empty() {

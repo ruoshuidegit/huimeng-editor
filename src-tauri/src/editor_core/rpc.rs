@@ -946,8 +946,17 @@ pub fn execute_on_loaded_project(
                 provider: Some("local_file".to_string()),
                 stem_origin: opt_str(params, "stem_origin")
                     .filter(|s| {
-                        matches!(*s, "native" | "separated" | "foley" | "library")
-                            || s.starts_with("dramatic_bgm:")
+                        matches!(
+                            *s,
+                            "native"
+                                | "separated"
+                                | "foley"
+                                | "library"
+                                | "generated"
+                                | "dramatic_bgm"
+                                | "diegetic_music"
+                        ) || s.starts_with("dramatic_bgm:")
+                            || s.starts_with("diegetic_music:")
                             || s.starts_with("vocal_song_cn:")
                             || s.starts_with("vocal_song_foreign:")
                     })
@@ -992,10 +1001,32 @@ pub fn execute_on_loaded_project(
                 project.audio_mix.music_duck = enabled;
             }
             if let Some(db) = params["music_duck_db"].as_f64() {
-                project.audio_mix.music_duck_db = db.clamp(2.0, 24.0);
+                project.audio_mix.music_duck_db = db.clamp(2.0, 20.0);
+            }
+            if params.get("music_attack_ms").is_some() {
+                project.audio_mix.music_attack_ms = match &params["music_attack_ms"] {
+                    serde_json::Value::Null => None,
+                    v => {
+                        let ms = v.as_u64().ok_or_else(|| {
+                            EditorError::invalid_input("music_attack_ms 必须为整数或 null")
+                        })?;
+                        Some(ms.clamp(80, 800))
+                    }
+                };
             }
             if let Some(ms) = params["music_release_ms"].as_u64() {
                 project.audio_mix.music_release_ms = ms.clamp(200, 2000);
+            }
+            if params.get("music_bridge_gap_ms").is_some() {
+                project.audio_mix.music_bridge_gap_ms = match &params["music_bridge_gap_ms"] {
+                    serde_json::Value::Null => None,
+                    v => {
+                        let ms = v.as_u64().ok_or_else(|| {
+                            EditorError::invalid_input("music_bridge_gap_ms 必须为整数或 null")
+                        })?;
+                        Some(ms.clamp(0, 12_000))
+                    }
+                };
             }
             if let Some(v) = params["original_volume"].as_f64() {
                 project.audio_mix.original_volume = v.clamp(0.0, 2.0);
@@ -1102,16 +1133,7 @@ pub fn execute_on_loaded_project(
             if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
                 automix::enforce_bgm_seamless_non_overlap(&mut project.audio_clips, &project.audio_mix);
             }
-            if let Some(a1) = project.audio_tracks.iter_mut().find(|t| t.track_id == "a1") {
-                a1.muted = project.audio_mix.mute_original_audio;
-                a1.volume = project.audio_mix.original_volume;
-            }
-            if let Some(a2) = project.audio_tracks.iter_mut().find(|t| t.track_id == "a2") {
-                a2.volume = project.audio_mix.dub_volume;
-            }
-            if let Some(a3) = project.audio_tracks.iter_mut().find(|t| t.track_id == "a3") {
-                a3.volume = project.audio_mix.bgm_volume;
-            }
+            automix::sync_audio_tracks_from_mix(project);
             project.revision = project.revision.saturating_add(1);
             project.touch();
             Ok(json!({
@@ -2350,6 +2372,36 @@ fn handle_library_search(params: &Value) -> Result<Value, EditorError> {
     }))
 }
 
+fn prune_audition_scratch(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            files.push((p, mtime));
+        }
+    }
+    if files.len() > 50 {
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        for (p, _) in files.into_iter().skip(50) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 fn handle_library_audition(params: &Value) -> Result<Value, EditorError> {
     let data_root = super::model::editor_data_root()?;
     let tools = resolve_ffmpeg_tools()?;
@@ -2361,6 +2413,7 @@ fn handle_library_audition(params: &Value) -> Result<Value, EditorError> {
         .collect();
     let seconds = params["seconds"].as_f64().unwrap_or(8.0);
     let out_dir = data_root.join("scratch").join("auditions");
+    prune_audition_scratch(&out_dir);
     let out_path = out_dir.join(format!("bank_{}.mp3", uuid::Uuid::new_v4().simple()));
     let mut res = super::sound_library::render_bank_audition_mp3(
         &data_root,
@@ -2423,6 +2476,7 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
     let out_dir = data_root.join("scratch").join("auditions");
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| EditorError::io_error(format!("创建接缝试听目录失败: {e}")))?;
+    prune_audition_scratch(&out_dir);
     let out_path = out_dir.join(format!("join_{}.mp3", uuid::Uuid::new_v4().simple()));
 
     let filter = format!(
@@ -2466,6 +2520,7 @@ fn handle_audio_audition_mix(project: &ProjectFile, params: &Value) -> Result<Va
     let seconds = params["seconds"].as_f64().unwrap_or(30.0);
     let video = opt_str(params, "video_path").map(PathBuf::from);
     let out_dir = data_root.join("scratch").join("auditions");
+    prune_audition_scratch(&out_dir);
     let out_path = out_dir.join(format!("mix_{}.mp3", uuid::Uuid::new_v4().simple()));
     let mut res = super::music_audit::render_mix_audition_mp3(
         &tools,

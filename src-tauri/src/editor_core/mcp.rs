@@ -228,8 +228,13 @@ pub fn mcp_tools_spec() -> Value {
                     "path": { "type": "string", "description": "本地音频绝对路径（mp3/wav/m4a/aac/ogg）" },
                     "start_ms": { "type": "integer", "minimum": 0 },
                     "duration_ms": { "type": "integer", "minimum": 40 },
-                    "volume": { "type": "number" },
-                    "label": { "type": "string" }
+                    "source_in_ms": { "type": "integer", "minimum": 0 },
+                    "speed": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+                    "volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "label": { "type": "string" },
+                    "stem_origin": { "type": "string" },
+                    "subtitle_cue_id": { "type": "string" },
+                    "voice_name": { "type": "string" }
                 },
                 "required": ["track_id", "path"],
                 "additionalProperties": false
@@ -321,9 +326,49 @@ pub fn mcp_tools_spec() -> Value {
                     "project_path": { "type": "string" },
                     "clip_id": { "type": "string" },
                     "profile": { "type": "string", "description": "calm / tense / acute" },
-                    "duck_db": { "type": "number", "minimum": 2.0, "maximum": 18.0 },
+                    "duck_db": { "type": "number", "minimum": 2.0, "maximum": 20.0 },
                     "impact_ms": { "type": "integer", "minimum": 0 },
+                    "normalize_bed": { "type": "boolean" },
                     "apply": { "type": "boolean", "description": "默认 false 提交待审草案；true 直接生效" }
+                },
+                "additionalProperties": false
+            }
+        }
+        ])
+        .as_array()
+        .cloned()
+        .unwrap_or_default(),
+    );
+    tools.extend(
+        json!([
+        {
+            "name": "hm_audio_mix",
+            "description": "更新工程多轨混音与配乐避让参数（原声/配音/BGM 总线音量、对白避让 dB、预卷 attack/恢复 release/句间桥接 bridge_gap、EQ 与空间滤镜），并自动同步音轨头状态。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "music_duck": { "type": "boolean" },
+                    "music_duck_db": { "type": "number", "minimum": 2.0, "maximum": 20.0 },
+                    "music_attack_ms": { "type": ["integer", "null"], "minimum": 80, "maximum": 800 },
+                    "music_release_ms": { "type": "integer", "minimum": 200, "maximum": 2000 },
+                    "music_bridge_gap_ms": { "type": ["integer", "null"], "minimum": 0, "maximum": 12000 },
+                    "original_volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "dub_volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "bgm_volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "duck_original_on_dub": { "type": "boolean" },
+                    "duck_gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "mute_original_audio": { "type": "boolean" },
+                    "bgm_seamless_non_overlap": { "type": ["boolean", "null"] },
+                    "bgm_fade_in_ms": { "type": "integer", "minimum": 500, "maximum": 800 },
+                    "bgm_fade_out_ms": { "type": "integer", "minimum": 500, "maximum": 800 },
+                    "bgm_floor_db": { "type": "number", "minimum": -18.0, "maximum": -2.0 },
+                    "bgm_vocal_pocket_eq": { "type": ["boolean", "null"] },
+                    "audio_finish_preset": { "type": ["string", "null"] },
+                    "dialogue_space_filter": { "type": ["string", "null"] },
+                    "ambient_bed_lpf_hz": { "type": ["integer", "null"], "minimum": 480, "maximum": 1000 },
+                    "music_density": { "type": ["string", "null"], "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive", null] },
+                    "vocal_policy": { "type": ["string", "null"], "enum": ["auto", "instrumental_only", "prefer_songs_on_highlights", null] }
                 },
                 "additionalProperties": false
             }
@@ -411,6 +456,7 @@ pub fn mcp_tools_spec() -> Value {
                 "properties": {
                     "project_path": { "type": "string" },
                     "output_path": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["full_zip", "jianying_bgm"] },
                     "format": { "type": "string", "description": "wav（默认 48kHz 立体声）或 mp3（256k）" },
                     "apply_ducking": { "type": "boolean" },
                     "include_subtitles": { "type": "boolean" },
@@ -499,7 +545,14 @@ pub fn mcp_tools_spec() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
+        }
+        ])
+        .as_array()
+        .cloned()
+        .unwrap_or_default(),
+    );
+    tools.extend(
+        json!([
         {
             "name": "hm_music_plan",
             "description": "按全剧情绪曲线、对白密度与独立配乐密度规划 A3 配乐与高光/集尾歌曲（绝不自动加音效），输出曲库分析、缺失曲风与 20ms 微观体检。",
@@ -510,10 +563,12 @@ pub fn mcp_tools_spec() -> Value {
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
                     "vocal_policy": { "type": "string", "enum": ["auto", "instrumental_only", "prefer_songs_on_highlights"] },
                     "series_id": { "type": "string" },
+                    "series_key": { "type": "string" },
                     "episode_index": { "type": "integer", "minimum": 1 },
                     "continue_tail": { "type": "boolean" },
                     "music_dir": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" } }
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "strict_paths": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -530,10 +585,12 @@ pub fn mcp_tools_spec() -> Value {
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
                     "vocal_policy": { "type": "string", "enum": ["auto", "instrumental_only", "prefer_songs_on_highlights"] },
                     "series_id": { "type": "string" },
+                    "series_key": { "type": "string" },
                     "episode_index": { "type": "integer", "minimum": 1 },
                     "continue_tail": { "type": "boolean" },
                     "music_dir": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" } }
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "strict_paths": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -549,7 +606,8 @@ pub fn mcp_tools_spec() -> Value {
                     "mood": { "type": "string" },
                     "vocal_filter": { "type": "string", "enum": ["all", "instrumental", "vocal", "vocal_chinese", "vocal_foreign"] },
                     "era": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "include_highlight_only_roots": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -607,6 +665,8 @@ pub fn mcp_tools_spec() -> Value {
                     "project_path": { "type": "string" },
                     "video_path": { "type": "string", "description": "可选：已导出的成片 MP4 绝对路径，用于实测音频验收" },
                     "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "persist_audit": { "type": "boolean" },
                     "require_audition_receipt": { "type": "boolean", "description": "为 true 时必须完成当前版本的混音实听凭据才算验收通过" }
                 },
                 "additionalProperties": false
@@ -674,6 +734,7 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_marker_upsert" => Some("marker.upsert"),
         "hm_audio_envelope" => Some("audio.envelope"),
         "hm_audio_automix" => Some("audio.automix"),
+        "hm_audio_mix" => Some("audio.mix"),
         "hm_rhythm_analyze" => Some("rhythm.analyze"),
         "hm_rhythm_plan" => Some("rhythm.plan"),
         "hm_score_status" => Some("score.status"),
@@ -856,7 +917,8 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 42);
+        assert_eq!(tools.len(), 43);
+        assert!(tools.iter().any(|t| t["name"] == "hm_audio_mix"));
         assert!(tools.iter().any(|t| t["name"] == "hm_library_search"));
         assert!(tools.iter().any(|t| t["name"] == "hm_library_audition"));
         assert!(tools.iter().any(|t| t["name"] == "hm_audio_audition_join"));

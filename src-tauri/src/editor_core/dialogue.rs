@@ -310,6 +310,7 @@ pub(super) fn scan(tools: &FfmpegTools, path: &Path, start: u64, dur: u64) -> Re
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Ducking {
+    pub raw_spans: Vec<Span>,
     pub spans: Vec<Span>,
     pub detected: usize,
     pub attack_ms: u64,
@@ -332,8 +333,9 @@ impl Ducking {
             .music_bridge_gap_ms
             .unwrap_or(attack_ms + release_ms)
             .max(attack_ms + release_ms);
+        let raw_spans = merge_intervals(raw);
         let mut spans: Vec<Span> = vec![];
-        for (s, e) in merge_intervals(raw) {
+        for (s, e) in raw_spans.iter().copied() {
             // 连续台词间不要刚抬高音量又立刻压低；支持更长句间桥接阈值消除呼吸抽吸。
             if let Some(last) = spans.last_mut().filter(|v| s <= v.1 + bridge_ms) {
                 last.1 = e;
@@ -362,6 +364,7 @@ impl Ducking {
             1.
         };
         Self {
+            raw_spans,
             spans,
             detected,
             gain,
@@ -376,8 +379,9 @@ impl Ducking {
 
     pub fn with_system_spans(mut self, raw_sys: Vec<Span>, total_ms: u64, continuous_ambient: bool) -> Self {
         let mut sys: Vec<Span> = vec![];
+        let bridge_ms = self.attack_ms + self.release_ms;
         for (s, e) in merge_intervals(raw_sys) {
-            if let Some(last) = sys.last_mut().filter(|v| s <= v.1 + self.attack_ms + self.release_ms) {
+            if let Some(last) = sys.last_mut().filter(|v| s <= v.1 + bridge_ms) {
                 last.1 = e;
             } else {
                 sys.push((s, e));
@@ -403,9 +407,10 @@ impl Ducking {
         let mut spans = Vec::new();
         let mix = &project.audio_mix;
         let mut detected = 0;
-        // 工程已有带时间字幕时，以字幕为准，避免对无对白的开场/动作镜误跑 VAD 导致整段音乐被压死。
+        let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+        let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
         let has_project_subtitles = project.subtitles.iter().any(|sub| sub.end_ms > sub.start_ms);
-        if !mix.mute_original_audio && mix.original_volume > 0.001 {
+        if !a1_muted && a1_vol > 0.001 {
             if let Some(track) = project
                 .primary_video_track()
                 .filter(|t| !t.muted && t.volume > 0.001)
@@ -423,7 +428,11 @@ impl Ducking {
                         .map(|sub| (sub.start_ms.max(start), sub.end_ms.min(end)))
                         .filter(|(a, b)| a < b)
                         .collect();
-                    if !has_project_subtitles && cues.is_empty() {
+                    // 若整集完全无字幕，或该 >=4s 片段自身完全漏配字幕，则回退至 VAD 检测，
+                    // 避免单条片头字幕导致全集未配字幕的对白失去闪避。
+                    let allow_vad = cues.is_empty()
+                        && (!has_project_subtitles || clip.duration_ms >= 4_000);
+                    if allow_vad {
                         let rate = clip.speed.max(0.1);
                         let src = scan(
                             tools,
@@ -444,7 +453,7 @@ impl Ducking {
                 }
             }
         }
-        if mix.dub_volume > 0.001 {
+        if !a2_muted && a2_vol > 0.001 {
             for c in project.audio_clips.iter().filter(|c| {
                 c.track_id == "a2" && !c.muted && c.volume > 0.001 && c.duration_ms > 0
             }) {
@@ -457,7 +466,9 @@ impl Ducking {
                         .map(|sub| (sub.start_ms.max(start), sub.end_ms.min(end)))
                         .filter(|(a, b)| a < b)
                         .collect();
-                    if !has_project_subtitles && cues.is_empty() {
+                    let allow_vad = cues.is_empty()
+                        && (!has_project_subtitles || c.duration_ms >= 4_000);
+                    if allow_vad {
                         let rate = c.speed.max(0.1);
                         let src = scan(
                             tools,
@@ -493,7 +504,7 @@ impl Ducking {
         ))
     }
     pub fn for_export(project: &ProjectFile, tools: &FfmpegTools) -> Result<Self, EditorError> {
-        let (a3_muted, a3_vol, _) = super::model::effective_audio_track_state(project, "a3");
+        let (a3_muted, a3_vol, _) = super::model::effective_audio_track_export_state(project, "a3");
         if project.audio_mix.music_duck
             && !a3_muted
             && a3_vol > 0.001
@@ -503,19 +514,25 @@ impl Ducking {
                 .any(|a| a.track_id == "a3" && !a.muted)
         {
             let mut duck = Self::analyze(project, tools)?;
-            if !project.time_jump_shifts_ms().is_empty() {
-                let shifted_spans: Vec<(u64, u64)> = duck
-                    .spans
-                    .into_iter()
-                    .filter_map(|(s, e)| project.shift_interval_for_time_jumps(s, e))
-                    .collect();
-                let shifted_sys: Vec<(u64, u64)> = duck
-                    .system_spans
-                    .into_iter()
-                    .filter_map(|(s, e)| project.shift_interval_for_time_jumps(s, e))
-                    .collect();
+            let shifts = project.time_jump_shifts_ms();
+            if !shifts.is_empty() {
+                // 先按未桥接的原始语音区间跨跳时切分投影，再按成片时钟桥接，
+                // 杜绝桥接区间跨切点被截断而丢失黑场后的全片闪避。
+                let mut shifted_raw: Vec<Span> = Vec::new();
+                for (s, e) in duck.raw_spans {
+                    for (rs, re, _) in project.project_interval_across_time_jumps(s, e) {
+                        shifted_raw.push((rs, re));
+                    }
+                }
+                let mut shifted_sys: Vec<Span> = Vec::new();
+                for (s, e) in duck.system_spans {
+                    for (rs, re, _) in project.project_interval_across_time_jumps(s, e) {
+                        shifted_sys.push((rs, re));
+                    }
+                }
                 let continuous_ambient = duck.continuous_ambient_detected;
-                duck = Self::new(&project.audio_mix, shifted_spans, duck.detected)
+                let detected = duck.detected;
+                duck = Self::new(&project.audio_mix, shifted_raw, detected)
                     .with_system_spans(shifted_sys, project.rendered_total_duration_ms(), continuous_ambient);
             }
             Ok(duck)
@@ -581,12 +598,24 @@ impl Ducking {
             }
             masks
         };
-        // 合并普通对白与系统播报作为基底闪避层，再对系统播报叠加额外保护层，
-        // 保证即便系统播报区间未与普通对白重叠，也获得完整的 system_gain 避让（与 level() 严格一致）。
+        // 合并普通对白与系统播报，并按 attack_ms + release_ms 粘连间隙，
+        // 确保跨 8 段分块边界的相邻斜坡永不重叠，彻底消除 gain^2 双重闪避深坑。
+        let coalesce_ramp = |raw: Vec<Span>| -> Vec<Span> {
+            let mut out: Vec<Span> = Vec::new();
+            let gap = self.attack_ms.saturating_add(self.release_ms);
+            for (s, e) in merge_intervals(raw) {
+                if let Some(last) = out.last_mut().filter(|v| s <= v.1.saturating_add(gap)) {
+                    last.1 = last.1.max(e);
+                } else {
+                    out.push((s, e));
+                }
+            }
+            out
+        };
         let base_spans = if self.system_spans.is_empty() {
-            self.spans.clone()
+            coalesce_ramp(self.spans.clone())
         } else {
-            merge_intervals(
+            coalesce_ramp(
                 self.spans
                     .iter()
                     .chain(self.system_spans.iter())
@@ -601,7 +630,7 @@ impl Ducking {
             1.0
         };
         let sys_masks = if sys_extra_gain < 0.995 {
-            build_masks(&self.system_spans)
+            build_masks(&coalesce_ramp(self.system_spans.clone()))
         } else {
             Vec::new()
         };
@@ -631,8 +660,8 @@ impl Ducking {
             return vec![];
         }
         let mut times = BTreeSet::from([0, dur]);
-        if clip.track_id == "a3" && self.gain < 1. {
-            for &(s, e) in &self.spans {
+        if clip.track_id == "a3" && (self.gain < 1. || self.system_gain < 1.) {
+            for &(s, e) in self.spans.iter().chain(self.system_spans.iter()) {
                 if s >= clip.start_ms + dur + self.attack_ms || e + self.release_ms <= clip.start_ms
                 {
                     continue;
@@ -649,10 +678,25 @@ impl Ducking {
                 }
             }
         }
-        let fade_in = clip.fade_in_ms.min(clip.duration_ms);
-        let fade_out = clip.fade_out_ms.min(clip.duration_ms - fade_in);
-        times.insert(fade_in.min(dur));
-        times.insert((clip.duration_ms - fade_out).min(dur));
+        let raw_fi = clip.fade_in_ms.min(dur);
+        let raw_fo = clip.fade_out_ms.min(dur);
+        let (fade_in, fade_out) = if raw_fi.saturating_add(raw_fo) > dur && raw_fi + raw_fo > 0 {
+            let scale = dur as f64 / (raw_fi + raw_fo) as f64;
+            ((raw_fi as f64 * scale).round() as u64, (raw_fo as f64 * scale).round() as u64)
+        } else {
+            (raw_fi, raw_fo)
+        };
+        if fade_in > 0 {
+            for step in 1..=6u64 {
+                times.insert((fade_in * step / 6).min(dur));
+            }
+        }
+        if fade_out > 0 {
+            let fo_start = dur.saturating_sub(fade_out);
+            for step in 0..=6u64 {
+                times.insert((fo_start + fade_out * step / 6).min(dur));
+            }
+        }
         for pt in &clip.gain_points {
             if pt.time_ms < dur {
                 times.insert(pt.time_ms);
@@ -661,19 +705,23 @@ impl Ducking {
         if times.len() == 2
             && clip.gain_points.is_empty()
             && fade_in + fade_out == 0
-            && (clip.track_id != "a3" || self.level(clip.start_ms) == 1.)
+            && (clip.track_id != "a3"
+                || (self.level(clip.start_ms) == 1. && self.level(clip.start_ms + dur) == 1.))
         {
             return vec![];
         }
         let mut points = vec![];
         for t in times {
             let gain = manual_gain(clip, t);
-            let fade = (if fade_in > 0 {
-                (t as f64 / fade_in as f64).min(1.)
+            let fi_gain = if fade_in > 0 {
+                let u = (t as f64 / fade_in as f64).clamp(0.0, 1.0);
+                (std::f64::consts::FRAC_PI_2 * u).sin().powf(1.45)
             } else {
                 1.
-            }) * if fade_out > 0 {
-                ((clip.duration_ms - t) as f64 / fade_out as f64).min(1.)
+            };
+            let fo_gain = if fade_out > 0 {
+                let u = ((dur.saturating_sub(t)) as f64 / fade_out as f64).clamp(0.0, 1.0);
+                (std::f64::consts::FRAC_PI_2 * u).sin().powf(1.45)
             } else {
                 1.
             };
@@ -684,7 +732,7 @@ impl Ducking {
             };
             points.push(
                 json!({"id":stable_uuid(&clip.clip_id,&format!("volume:{t}")),"time_offset":t*1000,
-                "values":[volume*gain*fade*duck],"curveType":"Line"}),
+                "values":[volume*gain*fi_gain*fo_gain*duck],"curveType":"Line"}),
             );
         }
         vec![

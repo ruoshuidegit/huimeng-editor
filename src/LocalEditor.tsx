@@ -477,7 +477,7 @@ interface AudioClip {
   subtitle_cue_id?: string | null;
   voice_name?: string | null;
   provider?: string | null;
-  stem_origin?: "native" | "separated" | "foley" | "library" | null;
+  stem_origin?: string | null;
   waveform_peaks: number[];
 }
 
@@ -507,7 +507,9 @@ export interface EpisodeEndingPreset {
 export interface AudioMixSettings {
   music_duck: boolean;
   music_duck_db: number;
+  music_attack_ms?: number | null;
   music_release_ms: number;
+  music_bridge_gap_ms?: number | null;
   vocal_policy?: string | null;
   bgm_vocal_pocket_eq?: boolean | null;
   original_volume: number;
@@ -661,15 +663,62 @@ function evalGainEnvelope(clip: AudioClip, relMs: number): number {
       }
     }
   }
-  const fadeIn = Math.min(dur, Math.max(0, clip.fade_in_ms || 0));
-  const fadeOut = Math.min(Math.max(0, dur - fadeIn), Math.max(0, clip.fade_out_ms || 0));
+  let fadeIn = Math.max(0, clip.fade_in_ms || 0);
+  let fadeOut = Math.max(0, clip.fade_out_ms || 0);
+  if (fadeIn + fadeOut > dur) {
+    const scale = dur / Math.max(1, fadeIn + fadeOut);
+    fadeIn *= scale;
+    fadeOut *= scale;
+  }
   if (fadeIn > 5 && clampedRel < fadeIn) {
-    factor *= clampedRel / fadeIn;
+    const u = Math.max(0, Math.min(1, clampedRel / fadeIn));
+    factor *= Math.pow(Math.sin((Math.PI / 2) * u), 1.45);
   }
   if (fadeOut > 5 && clampedRel > dur - fadeOut) {
-    factor *= Math.max(0, (dur - clampedRel) / fadeOut);
+    const u = Math.max(0, Math.min(1, (dur - clampedRel) / fadeOut));
+    factor *= Math.pow(Math.sin((Math.PI / 2) * u), 1.45);
   }
   return Math.max(0, Math.min(2, factor));
+}
+
+interface WebAudioChain {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  hpf: BiquadFilterNode;
+  eq: BiquadFilterNode;
+  gain: GainNode;
+}
+const webAudioChains = new WeakMap<HTMLAudioElement, WebAudioChain>();
+let sharedAudioCtx: AudioContext | null = null;
+function ensureWebAudioChain(el: HTMLAudioElement): WebAudioChain | null {
+  const existing = webAudioChains.get(el);
+  if (existing) return existing;
+  try {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return null;
+    if (!sharedAudioCtx) sharedAudioCtx = new Ctx();
+    const ctx = sharedAudioCtx;
+    const source = ctx.createMediaElementSource(el);
+    const hpf = ctx.createBiquadFilter();
+    hpf.type = "highpass";
+    hpf.frequency.value = 40;
+    const eq = ctx.createBiquadFilter();
+    eq.type = "peaking";
+    eq.frequency.value = 2050;
+    eq.Q.value = 0.82;
+    eq.gain.value = 0;
+    const gain = ctx.createGain();
+    gain.gain.value = 1;
+    source.connect(hpf);
+    hpf.connect(eq);
+    eq.connect(gain);
+    gain.connect(ctx.destination);
+    const chain: WebAudioChain = { ctx, source, hpf, eq, gain };
+    webAudioChains.set(el, chain);
+    return chain;
+  } catch {
+    return null;
+  }
 }
 
 function evalSmoothDuckFactor(dubClips: AudioClip[], atMs: number, duckGain: number): number {
@@ -1648,6 +1697,7 @@ export default function LocalEditor() {
             : (activeClip?.volume ?? 1.0) *
               (vTrack?.volume ?? 1.0) *
               effectiveMix.original_volume *
+              origLoudnessTrim *
               duckFactor;
         const original = clock.current;
         if (original && !playing) {
@@ -1697,11 +1747,14 @@ export default function LocalEditor() {
 
         const url = buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, clip.path);
         if (!el) {
-          el = new Audio(url);
+          el = new Audio();
+          el.crossOrigin = "anonymous";
           el.preload = "auto";
+          el.src = url;
           el.dataset.hmUrl = url;
           pool.set(clip.clip_id, el);
         } else if (el.dataset.hmUrl !== url) {
+          el.crossOrigin = "anonymous";
           el.src = url;
           el.dataset.hmUrl = url;
         }
@@ -1714,9 +1767,30 @@ export default function LocalEditor() {
               : (project?.audio_tracks?.find((t) => t.track_id === clip.track_id)?.volume ?? 1);
         const envGain = evalGainEnvelope(clip, Math.max(0, atMs - clip.start_ms));
         const dialogueGain = clip.track_id === "a3" ? autoLevel(ducking, atMs) : 1;
-        // 盲切原声时保持音频管线静音续播（不 pause），切回混音实现零卡顿瞬时切换
+        const targetGain = Math.max(0, Math.min(2, clip.volume * envGain * trackGain * dialogueGain));
+        // 盲切原声时保持音频管线静音续播（不 pause），切回混音实现零卡顿瞬时切换；
+        // 优先走 WebAudio（支持 0..2.0 增益及 A3 人声让位 EQ），异常时平滑降级为 el.volume。
         el.muted = blindMuted;
-        el.volume = blindMuted ? 0 : Math.max(0, Math.min(1, clip.volume * envGain * trackGain * dialogueGain));
+        const chain = ensureWebAudioChain(el);
+        if (chain) {
+          el.volume = 1;
+          chain.gain.gain.value = blindMuted ? 0 : targetGain;
+          const usePocketEq = clip.track_id === "a3" && effectiveMix.bgm_vocal_pocket_eq !== false;
+          if (usePocketEq) {
+            const isVocalSong = (clip.stem_origin || "").startsWith("vocal_song_");
+            const activeDuck = isVocalSong && dialogueGain < 0.99;
+            chain.hpf.type = "highpass";
+            chain.hpf.frequency.value = 40;
+            chain.eq.frequency.value = activeDuck ? 1950 : 2050;
+            chain.eq.Q.value = activeDuck ? 0.75 : 0.82;
+            chain.eq.gain.value = activeDuck ? -3.6 : -2.15;
+          } else {
+            chain.hpf.type = "allpass";
+            chain.eq.gain.value = 0;
+          }
+        } else {
+          el.volume = blindMuted ? 0 : Math.min(1, targetGain);
+        }
         const spd = Math.max(0.25, Math.min(4, clip.speed || 1));
         if (Math.abs(el.playbackRate - spd) > 0.01) {
           el.playbackRate = spd;
@@ -1733,6 +1807,9 @@ export default function LocalEditor() {
             }
           }
           if (playing && el.paused) {
+            if (chain && chain.ctx.state === "suspended") {
+              void chain.ctx.resume().catch(() => {});
+            }
             void el.play().catch(() => {});
           } else if (!playing && !el.paused) {
             el.pause();
@@ -1750,7 +1827,7 @@ export default function LocalEditor() {
         }
       }
     },
-    [audioClips, dubClips, bootstrap, effectiveMix, activeClipIndex, videoClips, vTrack, ducking, clock, project?.audio_tracks, auditionMode],
+    [audioClips, dubClips, bootstrap, effectiveMix, activeClipIndex, videoClips, vTrack, ducking, clock, project?.audio_tracks, project?.last_analysis?.measured_lufs, auditionMode],
   );
 
   // 在备用播放器接管、开始出声前应用新片段的静音与音量。
@@ -3539,7 +3616,7 @@ export default function LocalEditor() {
     void runAction("匹配剧情配乐", () =>
       invoke<EditorActionResult>("editor_arrange_music", {
         projectId: project.project_id, expectedRevision: project.revision, paths: music.paths,
-        musicDensity: effectiveMix.music_density ?? epScoreDensity,
+        musicDensity: effectiveMix.music_density ?? "standard",
         vocalPolicy: effectiveMix.vocal_policy ?? "auto",
       }), (res) => {
         setSelection(null);
@@ -5768,7 +5845,7 @@ export default function LocalEditor() {
                           onChange={(e) => setStemsFormat(e.target.value as "wav" | "mp3")}
                         >
                           <option value="wav">48kHz 16-bit WAV（母带无损）</option>
-                          <option value="mp3">320kbps MP3（轻量分发）</option>
+                          <option value="mp3">256kbps MP3（轻量分发）</option>
                         </select>
                       </label>
                       <label className="hm-check-row">

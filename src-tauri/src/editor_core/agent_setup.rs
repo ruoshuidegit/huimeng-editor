@@ -65,11 +65,11 @@ description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对
      - 密集对白戏拦截中文唱词并路由至纯器乐或同目录成对 `(伴奏)`，按截取乐段 P75 活跃响度自动配平底床；
      - 集尾钩子（`>= 3s` 无词尾段）、低对白抒情蒙太奇及霸气出场可解锁歌曲，自动对齐 `chorus_entry_ms` 副歌高潮（或对白铺 `(伴奏)` → 末句落音切原唱副歌）。
    - **智能自动混音与人声咬字让位 EQ**：
-     - `hm_audio_automix`（CLI：`hm-edit audio automix --profile tense --duck-db 8.0 [--apply]`）自动执行对白中位响度底床配平、对白联动 `music_duck_db`、2.25s 乐句起伏平滑与 750ms 突发峰值抑制；渲染与分轨默认挂载 `2050 Hz` 人声咬字让位 EQ（`bgm_vocal_pocket_eq`）。
+     - `hm_audio_automix`（CLI：`hm-edit audio automix --profile tense --duck-db 8.0 [--apply]`）自动执行对白中位响度底床配平、对白联动 `music_duck_db`、2.25s 乐句起伏平滑与 750ms 突发峰值抑制；微调避让包络参数使用 `hm_audio_mix`（CLI：`hm-edit audio mix [--music-duck|--no-music-duck] [--music-duck-db <DB>] [--music-attack-ms <MS>] [--music-release-ms <MS>] [--music-bridge-gap-ms <MS>]`）；渲染与分轨默认挂载 `2050 Hz` 人声咬字让位 EQ（`bgm_vocal_pocket_eq`）。
    - **20ms 微声学体检、实听凭据闸门与跨集连续性**：
      - `hm_audio_audition_mix`（CLI：`hm-edit audio audition-mix --video <MP4> --start-ms 0 --seconds 30`）切片生成当前版本混音试听 MP3 并写入 `audition_receipt`；交付签收前用 `hm_music_audit` 携带 `require_audition_receipt: true`（CLI：`--require-audition-receipt`）确认已完成当前版本的实听校验；
      - `hm_music_audit`（CLI：`hm-edit music audit --video <MP4>`）除了验证覆盖率与可听度，还输出 20ms 微声学告警（`DIALOGUE_SPECTRAL_MASK` 含建议 `reduce_db`、`VOCAL_LYRIC_CLASH`、`MUSIC_FRAGMENTED`、`MUSIC_HARD_JUMP`）及 `audition_receipt`；
-     - `hm_audio_audition_join` 将上一集尾与本集头混音拼成单条过渡试听 MP3；配合 `--series-key` 自动维持非主题曲 2 集冷却防疲劳。
+     - `hm_audio_audition_join`（CLI：`hm-edit audio audition-join --prev-project <HMPROJ>|--prev-video <MP4> [--seconds 8]`）将上一集尾与本集头混音拼成单条过渡试听 MP3；配合 `--series-key` 自动维持非主题曲 2 集冷却防疲劳。
    - 导入本地配乐使用 `hm_audio_add`（支持 `source_in_ms`；CLI：`hm-edit audio add --track a3 --file <BGM>`）。
    - 调整音频淡入淡出与分段线性音量包络：`hm_audio_envelope`（CLI：`hm-edit audio envelope --clip-id <ID> --fade-in-ms 150 --fade-out-ms 250 --gain-points '...'`）或修剪音频 `hm-edit audio trim`；
    - 0.01 BPM 节奏检测与避对白自动卡点：`hm_rhythm_analyze` 与 `hm_rhythm_plan`（CLI：`hm-edit rhythm analyze`、`hm-edit rhythm plan --mode beat_cuts --pace natural`）；

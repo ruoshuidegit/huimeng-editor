@@ -2044,6 +2044,110 @@ impl ProjectFile {
         (e_out > s_out).then_some((s_out, e_out))
     }
 
+    /// 将时间线区间按插入跳时黑场切分为多个成片时钟子段：
+    /// 返回 `(rendered_start_ms, rendered_end_ms, src_offset_delta_ms)`，绝不丢弃黑场后的剩余音频。
+    pub fn project_interval_across_time_jumps(&self, start_ms: u64, end_ms: u64) -> Vec<(u64, u64, u64)> {
+        if end_ms <= start_ms {
+            return Vec::new();
+        }
+        let shifts = self.time_jump_shifts_ms();
+        if shifts.is_empty() {
+            return vec![(start_ms, end_ms, 0)];
+        }
+        let shift_at = |ms: u64, strict: bool| -> u64 {
+            let mut extra = 0u64;
+            for &(cut_ms, add_ms) in &shifts {
+                if if strict { ms > cut_ms } else { ms >= cut_ms } {
+                    extra = extra.saturating_add(add_ms);
+                }
+            }
+            ms.saturating_add(extra)
+        };
+        let mut out = Vec::new();
+        let mut cur_s = start_ms;
+        for &(cut_ms, _) in &shifts {
+            if cut_ms <= cur_s {
+                continue;
+            }
+            if cut_ms >= end_ms {
+                break;
+            }
+            let r_s = shift_at(cur_s, false);
+            let r_e = shift_at(cut_ms, true);
+            if r_e > r_s {
+                out.push((r_s, r_e, cur_s.saturating_sub(start_ms)));
+            }
+            cur_s = cut_ms;
+        }
+        if cur_s < end_ms {
+            let r_s = shift_at(cur_s, false);
+            let r_e = shift_at(end_ms, true);
+            if r_e > r_s {
+                out.push((r_s, r_e, cur_s.saturating_sub(start_ms)));
+            }
+        }
+        out
+    }
+
+    /// 将跨跳时黑场的音频片段切分为黑场前/后两段（保留原始 source 与按比例插值后的包络关键帧），
+    /// 黑场切点两侧加 80ms 短淡出/淡入消除爆音，绝不删除黑场后半段 BGM 或环境音。
+    pub fn split_audio_clips_across_time_jumps(&self, clips: Vec<AudioClip>) -> Vec<AudioClip> {
+        let shifts = self.time_jump_shifts_ms();
+        if shifts.is_empty() {
+            return clips;
+        }
+        let mut out = Vec::with_capacity(clips.len());
+        for clip in clips {
+            let segs = self.project_interval_across_time_jumps(clip.start_ms, clip.end_ms());
+            if segs.is_empty() {
+                continue;
+            }
+            if segs.len() == 1 && segs[0].2 == 0 && segs[0].1.saturating_sub(segs[0].0) == clip.duration_ms {
+                let mut c = clip;
+                c.start_ms = segs[0].0;
+                out.push(c);
+                continue;
+            }
+            let seg_count = segs.len();
+            let orig_dur = clip.duration_ms;
+            let spd = clip.speed.clamp(0.25, 4.0);
+            for (idx, (r_s, r_e, delta_ms)) in segs.into_iter().enumerate() {
+                let seg_dur = r_e.saturating_sub(r_s);
+                if seg_dur == 0 {
+                    continue;
+                }
+                let mut part = clip.clone();
+                if seg_count > 1 {
+                    part.clip_id = format!("{}__tj{idx}", clip.clip_id);
+                }
+                part.start_ms = r_s;
+                part.duration_ms = seg_dur;
+                part.source_in_ms = clip
+                    .source_in_ms
+                    .saturating_add((delta_ms as f64 * spd).round() as u64);
+                part.fade_in_ms = if idx == 0 {
+                    clip.fade_in_ms.min(seg_dur)
+                } else {
+                    clip.fade_in_ms.max(80).min(seg_dur / 2)
+                };
+                part.fade_out_ms = if idx + 1 == seg_count {
+                    clip.fade_out_ms.min(seg_dur)
+                } else {
+                    clip.fade_out_ms.max(80).min(seg_dur / 2)
+                };
+                if !clip.gain_points.is_empty() {
+                    part.gain_points = super::automix::slice_gain_points_window(
+                        &clip.gain_points,
+                        delta_ms,
+                        delta_ms.saturating_add(seg_dur).min(orig_dur),
+                    );
+                }
+                out.push(part);
+            }
+        }
+        out
+    }
+
     pub fn rendered_total_duration_ms(&self) -> u64 {
         let base = self.total_duration_ms();
         let fps = if self.fps > 1.0 { self.fps } else { 30.0 };

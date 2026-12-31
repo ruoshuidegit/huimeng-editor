@@ -192,10 +192,10 @@ where
     if project.subtitles.is_empty() {
         return Ok(Vec::new());
     }
-    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_state(project, "a1");
-    let (a2_muted, a2_vol, _) = super::model::effective_audio_track_state(project, "a2");
+    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+    let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
     let has_orig = !a1_muted && a1_vol > 0.001;
-    let sep_dub_clips: Vec<_> = if !has_orig && !a2_muted && a2_vol > 0.001 {
+    let sep_dub_clips: Vec<_> = if !a2_muted && a2_vol > 0.001 {
         project
             .audio_clips
             .iter()
@@ -603,7 +603,8 @@ pub fn compute_speech_sidechain_env(
         return env;
     }
     let gate = build_dialogue_gate(total_frames, sample_rate, verified_spans_ms);
-    let speech_lin_thresh = 10.0_f64.powf(-36.0 / 20.0);
+    let low_thresh = 10.0_f64.powf(-42.0 / 20.0);
+    let high_thresh = 10.0_f64.powf(-26.0 / 20.0);
     let det_rel = coeff_ms(40.0, sample_rate);
     let atk = coeff_ms(80.0, sample_rate);
     let rel = coeff_ms(260.0, sample_rate);
@@ -612,6 +613,7 @@ pub fn compute_speech_sidechain_env(
 
     for i in 0..total_frames {
         let mut active_pow = 0.0_f64;
+        let in_gate = verified_spans_ms.is_empty() || gate[i] > 0.05;
         if let Some(buf) = orig {
             if i < buf.len() && gate[i] > 0.05 {
                 let [l, r] = buf[i];
@@ -620,8 +622,7 @@ pub fn compute_speech_sidechain_env(
             }
         }
         if let Some(buf) = dub {
-            let gate_ok = orig.is_some() || verified_spans_ms.is_empty() || gate[i] > 0.05;
-            if i < buf.len() && gate_ok {
+            if i < buf.len() && in_gate {
                 let [l, r] = buf[i];
                 let p = 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
                 active_pow = active_pow.max(p);
@@ -632,10 +633,14 @@ pub fn compute_speech_sidechain_env(
         } else {
             det_rel * det_pow + (1.0 - det_rel) * active_pow
         };
-        let target = if det_pow.sqrt() > speech_lin_thresh {
+        let det_amp = det_pow.sqrt();
+        // 软膝连续包络（-42..-26 dBFS 平滑过渡），消除 -36 dBFS 二值抖动抽吸
+        let target = if det_amp <= low_thresh {
+            0.0
+        } else if det_amp >= high_thresh {
             1.0
         } else {
-            0.0
+            (det_amp - low_thresh) / (high_thresh - low_thresh)
         };
         let c = if target > smoothed { atk } else { rel };
         smoothed = c * smoothed + (1.0 - c) * target;
@@ -644,7 +649,7 @@ pub fn compute_speech_sidechain_env(
     env
 }
 
-/// DSP 版 M/S 中置人声关键带柔和让位（`-3.2 dB @ 1200 Hz, Q=0.55`）
+/// DSP 版 M/S 中置人声关键带柔和让位（`-2.0 dB @ 1200 Hz, Q=0.55`，避免与 `bgm_eq_prefix` 双重挖空）
 /// 与 `<120 Hz` Side 超低频单声道相位锚定（完整保留 `>180 Hz` 立体声宽度）。
 pub fn process_bgm_ms_duck_and_mono_anchor(
     bgm: &mut [[f32; 2]],
@@ -657,7 +662,7 @@ pub fn process_bgm_ms_duck_and_mono_anchor(
     let fs = sample_rate as f64;
     let mut bp_mid = Biquad::bandpass_0db(fs, 1200.0, 0.55);
     let mut hpf_side_120 = Biquad::highpass_butterworth(fs, 120.0);
-    let max_dip_k = 1.0 - 10.0_f64.powf(-3.2 / 20.0);
+    let max_dip_k = 1.0 - 10.0_f64.powf(-2.0 / 20.0);
 
     for (i, frame) in bgm.iter_mut().enumerate() {
         let l = frame[0] as f64;
@@ -679,28 +684,54 @@ pub fn process_bgm_ms_duck_and_mono_anchor(
     }
 }
 
-/// 透明线性峰值限幅器（瞬时起振、`80ms` 释放，严格禁用 `tanh` 软削波）。
+/// 带 3ms 前瞻的平滑线性峰值限幅器（`80ms` 释放，消除零前瞻瞬时台阶硬削波）。
 pub fn apply_linear_ceiling_limiter(pcm: &mut [[f32; 2]], sample_rate: u32, ceiling: f32) {
     if pcm.is_empty() || sample_rate == 0 {
         return;
     }
     let ceil = (ceiling as f64).clamp(0.1, 1.0);
+    let lookahead = ((sample_rate as f64) * 0.003).round().clamp(1.0, 512.0) as usize;
     let rel = coeff_ms(80.0, sample_rate);
+    let n = pcm.len();
+    let mut required_gain = vec![1.0_f64; n];
+    // 前向窗口取未来 lookahead 样本内所需最小增益（避免零前瞻硬削波）
+    let mut deque: std::collections::VecDeque<(usize, f64)> = std::collections::VecDeque::new();
+    for i in (0..n).rev() {
+        let l = if pcm[i][0].is_finite() { pcm[i][0] as f64 } else { 0.0 };
+        let r = if pcm[i][1].is_finite() { pcm[i][1] as f64 } else { 0.0 };
+        let peak = l.abs().max(r.abs());
+        let g = if peak > ceil { ceil / peak } else { 1.0 };
+        while let Some(&(_, back_g)) = deque.back() {
+            if back_g >= g {
+                deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        deque.push_back((i, g));
+        while let Some(&(front_i, _)) = deque.front() {
+            if front_i > i + lookahead {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        required_gain[i] = deque.front().map_or(1.0, |&(_, fg)| fg);
+    }
+    let atk = coeff_ms(1.0, sample_rate);
     let mut gain = 1.0_f64;
-    for frame in pcm.iter_mut() {
+    for (i, frame) in pcm.iter_mut().enumerate() {
         let l = if frame[0].is_finite() { frame[0] as f64 } else { 0.0 };
         let r = if frame[1].is_finite() { frame[1] as f64 } else { 0.0 };
-        let peak = l.abs().max(r.abs());
-        let needed = if peak > ceil { ceil / peak } else { 1.0 };
-        gain = if needed < gain {
-            needed
+        let target = required_gain[i];
+        let coeff = if target < gain { atk } else { rel };
+        gain = (coeff * gain + (1.0 - coeff) * target).min(if l.abs().max(r.abs()) > ceil {
+            ceil / l.abs().max(r.abs())
         } else {
-            rel * gain + (1.0 - rel) * 1.0
-        };
-        let gl = (l * gain).clamp(-ceil, ceil);
-        let gr = (r * gain).clamp(-ceil, ceil);
-        frame[0] = gl as f32;
-        frame[1] = gr as f32;
+            1.0
+        });
+        frame[0] = (l * gain).clamp(-ceil, ceil) as f32;
+        frame[1] = (r * gain).clamp(-ceil, ceil) as f32;
     }
 }
 
@@ -840,7 +871,8 @@ pub fn master_buses_pcm_f32(
     if let Some(ref mut orig_buf) = orig {
         process_dialogue_vocoder_dsp(orig_buf, DSP_SAMPLE_RATE, verified_dialogue_spans_ms);
         apply_quiet_gap_hf_dehiss(orig_buf, DSP_SAMPLE_RATE);
-    } else if let Some(ref mut dub_buf) = dub {
+    }
+    if let Some(ref mut dub_buf) = dub {
         process_dialogue_vocoder_dsp(dub_buf, DSP_SAMPLE_RATE, verified_dialogue_spans_ms);
         apply_quiet_gap_hf_dehiss(dub_buf, DSP_SAMPLE_RATE);
     }
@@ -1079,8 +1111,8 @@ mod tests {
             rms_db_slice(&proc_1200[sr as usize / 4..], Some(1))
                 - rms_db_slice(&mid_side_1200[sr as usize / 4..], Some(1));
         assert!(
-            (-3.8..=-2.5).contains(&mid_delta),
-            "expected Mid dip in [-3.8, -2.5] dB, got {mid_delta:.2}"
+            (-2.5..=-1.6).contains(&mid_delta),
+            "expected Mid dip in [-2.5, -1.6] dB, got {mid_delta:.2}"
         );
         assert!(
             side_delta.abs() <= 0.3,

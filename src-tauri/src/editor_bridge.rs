@@ -2091,8 +2091,12 @@ pub async fn editor_library_search(
 
 #[tauri::command]
 pub async fn editor_music_audit(
-    window: WebviewWindow, state: State<'_, EditorBridgeState>,
-    video_path: Option<String>, music_density: Option<String>,
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    video_path: Option<String>,
+    music_density: Option<String>,
+    require_audition_receipt: Option<bool>,
+    persist_audit: Option<bool>,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
@@ -2104,7 +2108,14 @@ pub async fn editor_music_audit(
         if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
             params["music_density"] = json!(d);
         }
-        run_active_rpc(&server, "music.audit", params, false).map(|r| r.data)
+        if let Some(req_rec) = require_audition_receipt {
+            params["require_audition_receipt"] = json!(req_rec);
+        }
+        let persist = persist_audit.unwrap_or(false);
+        if persist {
+            params["persist_audit"] = json!(true);
+        }
+        run_active_rpc(&server, "music.audit", params, persist).map(|r| r.data)
     }).await.map_err(|e| format!("配乐验收异常: {e}"))?
 }
 
@@ -3106,8 +3117,8 @@ pub async fn editor_cloud_import_sound(
     let clean_path = dunce::simplified(&path).display().to_string();
     let target_track = track_id
         .as_deref()
-        .filter(|t| matches!(*t, "a2" | "a3"))
-        .unwrap_or(if kind.as_deref() == Some("sfx") { "a3" } else { "a3" });
+        .filter(|t| matches!(*t, "a2" | "a3" | "a4" | "a5" | "a6"))
+        .unwrap_or(if kind.as_deref() == Some("sfx") { "a5" } else { "a3" });
     let params = json!({
         "track_id": target_track,
         "path": clean_path,

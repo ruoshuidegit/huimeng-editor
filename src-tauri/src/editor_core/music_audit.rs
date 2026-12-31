@@ -12,7 +12,7 @@ use super::{
     dialogue::Ducking,
     draft::merge_intervals,
     ffmpeg::{make_command, FfmpegTools},
-    model::{editor_data_root, effective_audio_track_state, now_iso, EditorError, ProjectFile},
+    model::{editor_data_root, effective_audio_track_export_state, now_iso, EditorError, ProjectFile},
     story_music::{self, MusicDensity, SoundRole},
 };
 
@@ -165,7 +165,7 @@ fn analyze_micro_acoustics_inner(
         (wide, speech_band, lyric_band)
     };
 
-    let (src_wide, src_sp, src_ly) = frame_metrics(src_pcm_16k);
+    let (_src_wide, src_sp, src_ly) = frame_metrics(src_pcm_16k);
     let (bgm_wide, bgm_sp, bgm_ly) = frame_metrics(bgm_pcm_16k);
 
     let smooth = |x: &[f64], w: usize| -> Vec<f64> {
@@ -214,8 +214,6 @@ fn analyze_micro_acoustics_inner(
     }
 
     // 1. DIALOGUE_SPECTRAL_MASK
-    let sw_src = smooth(&src_wide, 9);
-    let sw_bgm = smooth(&bgm_wide, 9);
     let ss_src = smooth(&src_sp, 9);
     let ss_bgm = smooth(&bgm_sp, 9);
     let mut mask_hits = vec![false; n_frames];
@@ -245,8 +243,8 @@ fn analyze_micro_acoustics_inner(
                 continue;
             }
             let sp_margin = src_sp_db - bgm_sp_db;
-            let wide_margin = to_db(sw_src[f]) - to_db(sw_bgm[f]) - 3.0;
-            let margin = sp_margin.max(wide_margin);
+            // 直接使用 200–4500 Hz 语音频段余量，严禁用宽频低音能量 .max(wide_margin) 掩盖人声遮蔽
+            let margin = sp_margin;
             gaps_db[f] = margin;
             if margin < 7.0 {
                 mask_hits[f] = true;
@@ -270,41 +268,45 @@ fn analyze_micro_acoustics_inner(
         }
     }
 
-    // 2. VOCAL_LYRIC_CLASH（中文唱词歌曲重叠连续 >2.5s 对白）
+    // 2. VOCAL_LYRIC_CLASH（中文唱词歌曲重叠连续 >2.5s 对白；原声静音时不误报，并计入 -3.6 dB 歌曲人声凹槽 EQ）
     let mut lyric_clash_count = 0usize;
     let ly_src = smooth(&src_ly, 9);
     let ly_bgm = smooth(&bgm_ly, 9);
-    for clip in a3_clips {
-        if !is_chinese_vocal_song_clip(clip) {
-            continue;
-        }
-        for &(s, e) in speech_spans {
-            let lo = clip.start_ms.max(s);
-            let hi = clip.end_ms().min(e);
-            if hi.saturating_sub(lo) < 2_500 {
+    let vocal_pocket_bonus_db = if pocket_eq_cut_db > 0.0 { 3.60 } else { 0.0 };
+    if !src_pcm_16k.is_empty() && !bgm_pcm_16k.is_empty() {
+        for clip in a3_clips {
+            if !is_chinese_vocal_song_clip(clip) {
                 continue;
             }
-            let f0 = (lo as usize / 20).min(n_frames);
-            let f1 = (hi as usize).div_ceil(20).min(n_frames);
-            let margin = if !src_pcm_16k.is_empty() && !bgm_pcm_16k.is_empty() && f1 > f0 {
-                let mut ms: Vec<f64> = (f0..f1).map(|k| to_db(ly_src[k]) - to_db(ly_bgm[k])).collect();
+            for &(s, e) in speech_spans {
+                let lo = clip.start_ms.max(s);
+                let hi = clip.end_ms().min(e);
+                if hi.saturating_sub(lo) < 2_500 {
+                    continue;
+                }
+                let f0 = (lo as usize / 20).min(n_frames);
+                let f1 = (hi as usize).div_ceil(20).min(n_frames);
+                if f1 <= f0 {
+                    continue;
+                }
+                let mut ms: Vec<f64> = (f0..f1)
+                    .map(|k| to_db(ly_src[k]) - (to_db(ly_bgm[k]) - vocal_pocket_bonus_db))
+                    .collect();
                 ms.sort_by(|a, b| a.total_cmp(b));
-                ms[ms.len() / 2]
-            } else {
-                0.0
-            };
-            if margin < 10.0 {
-                lyric_clash_count += 1;
-                let reduce_db = ((10.0 - margin).clamp(2.0, 12.0) * 10.0).round() / 10.0;
-                flags.push(json!({
-                    "code": "VOCAL_LYRIC_CLASH",
-                    "level": if margin < 7.0 { "high" } else { "review" },
-                    "start_ms": lo,
-                    "end_ms": hi,
-                    "gap_db": (margin * 10.0).round() / 10.0,
-                    "reduce_db": reduce_db,
-                    "message": format!("中文歌曲「{}」与 {:.1}s 连续对白重叠，建议切回同名伴奏/纯配乐或压低 {reduce_db:.1} dB", clip.label, (hi - lo) as f64 / 1000.0)
-                }));
+                let margin = ms[ms.len() / 2];
+                if margin < 10.0 {
+                    lyric_clash_count += 1;
+                    let reduce_db = ((10.0 - margin).clamp(2.0, 12.0) * 10.0).round() / 10.0;
+                    flags.push(json!({
+                        "code": "VOCAL_LYRIC_CLASH",
+                        "level": if margin < 7.0 { "high" } else { "review" },
+                        "start_ms": lo,
+                        "end_ms": hi,
+                        "gap_db": (margin * 10.0).round() / 10.0,
+                        "reduce_db": reduce_db,
+                        "message": format!("中文歌曲「{}」与 {:.1}s 连续对白重叠，建议切回同名伴奏/纯配乐或压低 {reduce_db:.1} dB", clip.label, (hi - lo) as f64 / 1000.0)
+                    }));
+                }
             }
         }
     }
@@ -342,8 +344,9 @@ fn analyze_micro_acoustics_inner(
         }
     }
 
-    // 4. MUSIC_HARD_JUMP（80ms 内前后稳态跳变 > 10 dB）
+    // 4. MUSIC_HARD_JUMP（80ms 内前后稳态跳变 > 10 dB；区分剪辑边界/包络阶跃 vs 曲目内部动态重音）
     let mut hard_jump_count = 0usize;
+    let mut hard_jump_boundary_count = 0usize;
     if !bgm_pcm_16k.is_empty() && n_frames >= 36 {
         let level_db: Vec<f64> = bgm_wide.iter().map(|&p| to_db(p)).collect();
         let close: Vec<f64> = smooth(&bgm_wide, 3).into_iter().map(to_db).collect();
@@ -384,13 +387,43 @@ fn analyze_micro_acoustics_inner(
                 .max_by(|&x, &y| jump_val[x].total_cmp(&jump_val[y]))
                 .unwrap_or(a);
             let louder = close[peak_i + 2] > close[peak_i - 2];
+            let jump_ms = (peak_i as u64) * 20;
+            let near_clip_edge = a3_clips
+                .iter()
+                .any(|c| c.start_ms.abs_diff(jump_ms) <= 700 || c.end_ms().abs_diff(jump_ms) <= 700);
+            let steep_envelope_step = a3_clips.iter().any(|c| {
+                if jump_ms < c.start_ms || jump_ms > c.end_ms() {
+                    return false;
+                }
+                let rel = jump_ms - c.start_ms;
+                c.gain_points.windows(2).any(|w| {
+                    let (pa, pb) = (&w[0], &w[1]);
+                    let in_win = rel >= pa.time_ms.saturating_sub(500)
+                        && rel <= pb.time_ms.saturating_add(500);
+                    let dt = pb.time_ms.saturating_sub(pa.time_ms);
+                    let hi = pa.level.max(pb.level).max(1e-4);
+                    let lo = pa.level.min(pb.level).max(1e-4);
+                    in_win && dt <= 350 && hi / lo >= 2.0
+                })
+            });
+            let is_cut_or_env_jump = near_clip_edge || steep_envelope_step;
             hard_jump_count += 1;
+            if is_cut_or_env_jump {
+                hard_jump_boundary_count += 1;
+            }
+            let dir = if louder { "变响" } else { "变轻" };
+            let message = if is_cut_or_env_jump {
+                format!("配乐在 80ms 内突然{dir}，请检查是否缺少淡入淡出或存在硬切")
+            } else {
+                format!("曲目内部在 80ms 内出现明显动态突增/突降（{dir}），如听感突兀可微调包络")
+            };
             flags.push(json!({
                 "code": "MUSIC_HARD_JUMP",
-                "level": "review",
+                "level": if is_cut_or_env_jump { "high" } else { "review" },
+                "boundary_jump": is_cut_or_env_jump,
                 "start_ms": ((peak_i as u64).saturating_sub(11)) * 20,
                 "end_ms": ((peak_i as u64) + 12) * 20,
-                "message": format!("配乐在 80ms 内突然{}，请检查是否缺少淡入淡出或存在硬切", if louder { "变响" } else { "变轻" })
+                "message": message
             }));
         }
     }
@@ -445,14 +478,14 @@ fn analyze_micro_acoustics_inner(
             };
             let mut w = 4usize;
             while w + 4 < n_win {
-                if win_cov[w] && win_db[w] >= -36.0 {
+                if win_cov[w] && win_db[w] >= -46.0 {
                     let lo = w;
-                    while w < n_win && win_cov[w] && win_db[w] >= -36.0 {
+                    while w < n_win && win_cov[w] && win_db[w] >= -46.0 {
                         w += 1;
                     }
                     let hi = w;
                     let len = hi - lo;
-                    if (1..=5).contains(&len) && lo >= 4 && hi + 4 <= n_win {
+                    if (1..=7).contains(&len) && lo >= 4 && hi + 4 <= n_win {
                         let pre_ok = (lo - 4..lo).all(|k| win_cov[k]);
                         let post_ok = (hi..hi + 4).all(|k| win_cov[k]);
                         if pre_ok && post_ok {
@@ -492,11 +525,39 @@ fn analyze_micro_acoustics_inner(
         "vocal_lyric_clash_count": lyric_clash_count,
         "music_fragmented_count": fragmented_count,
         "music_hard_jump_count": hard_jump_count,
+        "music_hard_jump_boundary_count": hard_jump_boundary_count,
         "music_too_short_cue_count": short_cue_count,
         "bgm_pumping_burst_count": pumping_bursts.len(),
         "flag_count": flags.len()
     });
     (flags, metrics)
+}
+
+fn apply_vocal_pocket_peaking_16k(samples: &mut [f32], freq_hz: f64, q: f64, gain_db: f64) {
+    if samples.is_empty() || gain_db.abs() < 0.05 {
+        return;
+    }
+    const FS: f64 = 16_000.0;
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f64::consts::PI * freq_hz / FS;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha / a;
+    let b0 = (1.0 + alpha * a) / a0;
+    let b1 = (-2.0 * cos_w0) / a0;
+    let b2 = (1.0 - alpha * a) / a0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha / a) / a0;
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for s in samples.iter_mut() {
+        let x = *s as f64;
+        let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+        *s = y.clamp(-1.0, 1.0) as f32;
+    }
 }
 
 fn synthesize_a3_pcm_16k(
@@ -506,7 +567,8 @@ fn synthesize_a3_pcm_16k(
     duck: Option<&Ducking>,
     total_ms: u64,
 ) -> Vec<i16> {
-    let total_samples = ((total_ms.min(300_000) as usize) * 16).max(0);
+    let cap_ms = total_ms.min(900_000);
+    let total_samples = (cap_ms as usize) * 16;
     if total_samples == 0 || a3_clips.is_empty() || a3_vol <= 0.001 {
         return Vec::new();
     }
@@ -514,38 +576,54 @@ fn synthesize_a3_pcm_16k(
     let mut any = false;
     for clip in a3_clips {
         let p = Path::new(&clip.path);
-        if !p.is_file() || clip.start_ms >= total_ms.min(300_000) {
+        if !p.is_file() || clip.start_ms >= cap_ms {
             continue;
         }
-        let dur = clip
-            .duration_ms
-            .min(total_ms.min(300_000).saturating_sub(clip.start_ms));
+        let dur = clip.duration_ms.min(cap_ms.saturating_sub(clip.start_ms));
         if dur < 40 {
             continue;
         }
-        let pcm = decode_clip_pcm_16k(tools, p, clip.source_in_ms, dur);
+        let spd = clip.speed.clamp(0.25, 4.0);
+        let src_dur = ((dur as f64) * spd).round() as u64;
+        let pcm = decode_clip_pcm_16k(tools, p, clip.source_in_ms, src_dur);
         if pcm.is_empty() {
             continue;
         }
         any = true;
         let offset = (clip.start_ms as usize) * 16;
         let base_gain = (clip.volume * a3_vol) as f32;
-        let fi = ((clip.fade_in_ms as usize) * 16).max(1);
-        let fo = ((clip.fade_out_ms as usize) * 16).max(1);
-        let len = pcm.len().min(total_samples.saturating_sub(offset));
-        for i in 0..len {
+        let target_len = ((dur as usize) * 16).min(total_samples.saturating_sub(offset));
+        let raw_fi = clip.fade_in_ms.min(dur);
+        let raw_fo = clip.fade_out_ms.min(dur);
+        let (fi_ms, fo_ms) = if raw_fi.saturating_add(raw_fo) > dur && raw_fi + raw_fo > 0 {
+            let scale = dur as f64 / (raw_fi + raw_fo) as f64;
+            ((raw_fi as f64 * scale).round() as u64, (raw_fo as f64 * scale).round() as u64)
+        } else {
+            (raw_fi, raw_fo)
+        };
+        let fi = ((fi_ms as usize) * 16).max(1);
+        let fo = ((fo_ms as usize) * 16).max(1);
+        for i in 0..target_len {
+            let src_idx = if (spd - 1.0).abs() <= 0.005 {
+                i
+            } else {
+                ((i as f64) * spd).round() as usize
+            };
+            if src_idx >= pcm.len() {
+                break;
+            }
             let rel_ms = (i / 16) as u64;
             let duck_gain = duck.map_or(1.0, |d| d.level(clip.start_ms + rel_ms)) as f32;
             let mut g = base_gain * super::dialogue::manual_gain(clip, rel_ms) as f32 * duck_gain;
-            if clip.fade_in_ms > 0 && i < fi {
+            if fi_ms > 0 && i < fi {
                 let u = (i as f32 / fi as f32).clamp(0.0, 1.0);
                 g *= (std::f32::consts::FRAC_PI_2 * u).sin().powf(1.45);
             }
-            if clip.fade_out_ms > 0 && i + fo > len {
-                let u = ((len - i) as f32 / fo as f32).clamp(0.0, 1.0);
+            if fo_ms > 0 && i + fo > target_len {
+                let u = ((target_len - i) as f32 / fo as f32).clamp(0.0, 1.0);
                 g *= (std::f32::consts::FRAC_PI_2 * u).sin().powf(1.45);
             }
-            mix[offset + i] += (pcm[i] as f32 / 32768.0) * g;
+            mix[offset + i] += (pcm[src_idx] as f32 / 32768.0) * g;
         }
     }
     if !any {
@@ -561,13 +639,14 @@ fn decode_source_dialogue_pcm_16k(
     project: &ProjectFile,
     total_ms: u64,
 ) -> Vec<i16> {
-    let cap_ms = total_ms.min(300_000);
+    let cap_ms = total_ms.min(900_000);
     if cap_ms == 0 {
         return Vec::new();
     }
     let mut mix = vec![0.0_f32; (cap_ms as usize) * 16];
     let mut any = false;
-    if !project.audio_mix.mute_original_audio && project.audio_mix.original_volume > 0.001 {
+    let (a1_muted, a1_vol, _) = effective_audio_track_export_state(project, "a1");
+    if !a1_muted && a1_vol > 0.001 {
         if let Some(vtrack) = project.primary_video_track() {
             if !vtrack.muted && vtrack.volume > 0.001 {
                 for clip in &vtrack.clips {
@@ -581,44 +660,55 @@ fn decode_source_dialogue_pcm_16k(
                         continue;
                     }
                     let dur = clip.duration_ms.min(cap_ms.saturating_sub(clip.start_ms));
-                    let pcm = decode_clip_pcm_16k(tools, Path::new(&asset.path), clip.source_in_ms, dur);
+                    let spd = clip.speed.clamp(0.25, 4.0);
+                    let src_dur = ((dur as f64) * spd).round() as u64;
+                    let pcm = decode_clip_pcm_16k(tools, Path::new(&asset.path), clip.source_in_ms, src_dur);
                     if pcm.is_empty() {
                         continue;
                     }
                     any = true;
-                    let gain = (project.audio_mix.original_volume * vtrack.volume * clip.volume) as f32;
+                    let gain = (a1_vol * vtrack.volume * clip.volume) as f32;
                     let offset = (clip.start_ms as usize) * 16;
-                    let len = pcm.len().min(mix.len().saturating_sub(offset));
+                    let len = ((dur as usize) * 16).min(mix.len().saturating_sub(offset));
                     for i in 0..len {
-                        mix[offset + i] += (pcm[i] as f32 / 32768.0) * gain;
+                        let si = ((i as f64) * spd).round() as usize;
+                        if si >= pcm.len() {
+                            break;
+                        }
+                        mix[offset + i] += (pcm[si] as f32 / 32768.0) * gain;
                     }
                 }
             }
         }
     }
-    if project.audio_mix.dub_volume > 0.001 {
-        let (a2_muted, a2_vol, _) = effective_audio_track_state(project, "a2");
-        if !a2_muted && a2_vol > 0.001 {
-            for clip in &project.audio_clips {
-                if clip.track_id != "a2"
-                    || clip.muted
-                    || clip.start_ms >= cap_ms
-                    || clip.volume <= 0.001
-                {
-                    continue;
+    let (a2_muted, a2_vol, _) = effective_audio_track_export_state(project, "a2");
+    if !a2_muted && a2_vol > 0.001 {
+        for clip in &project.audio_clips {
+            if clip.track_id != "a2"
+                || clip.muted
+                || clip.start_ms >= cap_ms
+                || clip.volume <= 0.001
+            {
+                continue;
+            }
+            let dur = clip.duration_ms.min(cap_ms.saturating_sub(clip.start_ms));
+            let spd = clip.speed.clamp(0.25, 4.0);
+            let src_dur = ((dur as f64) * spd).round() as u64;
+            let pcm = decode_clip_pcm_16k(tools, Path::new(&clip.path), clip.source_in_ms, src_dur);
+            if pcm.is_empty() {
+                continue;
+            }
+            any = true;
+            // 修复 dub_volume^2 双重相乘：a2_vol 已等于 project.audio_mix.dub_volume
+            let gain = (a2_vol * clip.volume) as f32;
+            let offset = (clip.start_ms as usize) * 16;
+            let len = ((dur as usize) * 16).min(mix.len().saturating_sub(offset));
+            for i in 0..len {
+                let si = ((i as f64) * spd).round() as usize;
+                if si >= pcm.len() {
+                    break;
                 }
-                let dur = clip.duration_ms.min(cap_ms.saturating_sub(clip.start_ms));
-                let pcm = decode_clip_pcm_16k(tools, Path::new(&clip.path), clip.source_in_ms, dur);
-                if pcm.is_empty() {
-                    continue;
-                }
-                any = true;
-                let gain = (project.audio_mix.dub_volume * a2_vol * clip.volume) as f32;
-                let offset = (clip.start_ms as usize) * 16;
-                let len = pcm.len().min(mix.len().saturating_sub(offset));
-                for i in 0..len {
-                    mix[offset + i] += (pcm[i] as f32 / 32768.0) * gain;
-                }
+                mix[offset + i] += (pcm[si] as f32 / 32768.0) * gain;
             }
         }
     }
@@ -631,12 +721,30 @@ fn decode_source_dialogue_pcm_16k(
     }
 }
 
+/// 按时间积分计算片段包络均值（取代易失真的关键帧无权算术平均）。
 fn clip_mean_envelope_gain(clip: &super::model::AudioClip) -> f64 {
     if clip.gain_points.is_empty() {
         return 1.0;
     }
-    let sum: f64 = clip.gain_points.iter().map(|p| p.level.clamp(0.0, 2.0)).sum();
-    (sum / clip.gain_points.len() as f64).clamp(0.0, 2.0)
+    let dur = clip.duration_ms.max(1);
+    let mut pts = clip.gain_points.clone();
+    pts.sort_by_key(|p| p.time_ms);
+    let mut area = 0.0_f64;
+    if pts[0].time_ms > 0 {
+        area += pts[0].level.clamp(0.0, 2.0) * (pts[0].time_ms.min(dur) as f64);
+    }
+    for w in pts.windows(2) {
+        let t0 = w[0].time_ms.min(dur) as f64;
+        let t1 = w[1].time_ms.min(dur) as f64;
+        if t1 > t0 {
+            area += 0.5 * (w[0].level.clamp(0.0, 2.0) + w[1].level.clamp(0.0, 2.0)) * (t1 - t0);
+        }
+    }
+    let last_t = pts.last().unwrap().time_ms.min(dur);
+    if last_t < dur {
+        area += pts.last().unwrap().level.clamp(0.0, 2.0) * ((dur - last_t) as f64);
+    }
+    (area / dur as f64).clamp(0.0, 2.0)
 }
 
 fn invert_covered(covered: &[(u64, u64)], total_ms: u64) -> Vec<(u64, u64)> {
@@ -702,7 +810,7 @@ fn verify_rendered_mp4_music(
     if total_ms < 200 {
         return None;
     }
-    let rendered_pcm = decode_clip_pcm_16k(tools, video_path, 0, total_ms.min(600_000));
+    let rendered_pcm = decode_clip_pcm_16k(tools, video_path, 0, total_ms.min(900_000));
     if rendered_pcm.is_empty() {
         return Some(json!({
             "video_path": dunce::simplified(video_path).display().to_string(),
@@ -714,6 +822,20 @@ fn verify_rendered_mp4_music(
             "detail": "最终 MP4 无法解码出有效音轨"
         }));
     }
+
+    // 按跳时黑场投影 A3 与语音区间至成片时钟再与 MP4 对齐
+    let projected_a3: Vec<super::model::AudioClip> = project.split_audio_clips_across_time_jumps(
+        active_a3.iter().map(|c| (*c).clone()).collect(),
+    );
+    let projected_speech: Vec<(u64, u64)> = speech_spans
+        .iter()
+        .flat_map(|&(s, e)| {
+            project
+                .project_interval_across_time_jumps(s, e)
+                .into_iter()
+                .map(|(rs, re, _)| (rs, re))
+        })
+        .collect();
 
     let rendered_bins = compute_energy_bins_250ms(&rendered_pcm, 0, 1.0);
     let mut bin_map: HashMap<u64, f64> = HashMap::with_capacity(rendered_bins.len());
@@ -727,8 +849,8 @@ fn verify_rendered_mp4_music(
     let mut bgm_non_speech_dbs = Vec::new();
     let mut uncovered_non_speech_dbs = Vec::new();
     for &(t, db) in &rendered_bins {
-        let in_speech = speech_spans.iter().any(|&(a, b)| t + 250 > a && t < b);
-        let in_bgm = active_a3.iter().any(|c| t + 250 > c.start_ms && t < c.end_ms());
+        let in_speech = projected_speech.iter().any(|&(a, b)| t + 250 > a && t < b);
+        let in_bgm = projected_a3.iter().any(|c| t + 250 > c.start_ms && t < c.end_ms());
         if in_speech {
             speech_dbs.push(db);
             if in_bgm {
@@ -756,7 +878,7 @@ fn verify_rendered_mp4_music(
     let mut audible_spans: Vec<(u64, u64)> = Vec::new();
     let mut segment_checks = Vec::new();
 
-    for clip in active_a3 {
+    for clip in &projected_a3 {
         let dur = clip.duration_ms.min(total_ms.saturating_sub(clip.start_ms));
         if dur < 100 {
             continue;
@@ -772,14 +894,13 @@ fn verify_rendered_mp4_music(
         let seg_mean_db = mean_opt(&mp4_seg_dbs).unwrap_or(-96.0);
         let eff_gain = (clip.volume * a3_track_vol * clip_mean_envelope_gain(clip)).clamp(0.0, 5.0);
 
-        // 读取 BGM 源片段，计算源曲可听度及与成片能量的相关性
         let src_path = Path::new(&clip.path);
         let (src_mean_db, energy_corr) = if src_path.is_file() {
             let src_pcm = decode_clip_pcm_16k(
                 tools,
                 src_path,
                 clip.source_in_ms,
-                clip.effective_source_duration_ms().min(30_000),
+                clip.effective_source_duration_ms().min(90_000),
             );
             if !src_pcm.is_empty() {
                 let src_bins = compute_energy_bins_250ms(&src_pcm, 0, eff_gain.max(0.01));
@@ -795,8 +916,6 @@ fn verify_rendered_mp4_music(
         };
 
         let expected_bgm_db = src_mean_db.unwrap_or(-32.0);
-        // 判定该段配乐在成片中是否实际可听：
-        // 1) 渲染成片在该段非静音 (> -46 dBFS)，2) 源曲叠加有效增益本身可听 (> -44 dBFS)，3) 有效增益 > 0.04。
         let seg_audible = eff_gain >= 0.04 && seg_mean_db > -46.0 && expected_bgm_db > -44.0;
         if seg_audible {
             audible_segments += 1;
@@ -839,12 +958,13 @@ fn verify_rendered_mp4_music(
         "mp4_has_audio": true,
         "bgm_detected_in_mp4": audible_segments > 0,
         "bgm_audible_segment_count": audible_segments,
-        "bgm_total_segment_count": active_a3.len(),
+        "bgm_total_segment_count": projected_a3.len(),
         "rendered_audible_ms": audible_ms,
         "rendered_audible_coverage_ratio": rendered_audible_ratio,
         "mp4_speech_mean_dbfs": speech_rms,
         "mp4_speech_in_bgm_mean_dbfs": speech_in_bgm_rms,
         "mp4_bgm_window_mean_dbfs": bgm_rms,
+        "mp4_bgm_window_count": bgm_non_speech_dbs.len(),
         "mp4_uncovered_mean_dbfs": uncovered_rms,
         "bgm_to_dialogue_db_delta": bgm_to_dialogue_db,
         "mp4_ducking_contrast_db": ducking_contrast_db,
@@ -862,6 +982,12 @@ struct AuditionReceiptLedger {
     #[serde(default)]
     mix_video_path: Option<String>,
     #[serde(default)]
+    mix_video_mtime_ms: Option<u64>,
+    #[serde(default)]
+    mix_video_size_bytes: Option<u64>,
+    #[serde(default)]
+    mix_source_kind: Option<String>,
+    #[serde(default)]
     mix_spans_ms: Vec<(u64, u64)>,
     #[serde(default)]
     join_revision: Option<u64>,
@@ -872,14 +998,29 @@ struct AuditionReceiptLedger {
 }
 
 fn audition_receipt_path(project_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
     let root = editor_data_root().ok()?;
     let safe: String = project_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(40)
         .collect();
+    let short_hash = hex::encode(&Sha256::digest(project_id.as_bytes())[..6]);
     let dir = root.join("audition-receipts");
     let _ = fs::create_dir_all(&dir);
-    Some(dir.join(format!("{safe}.json")))
+    Some(dir.join(format!("{safe}_{short_hash}.json")))
+}
+
+fn file_stamp(path: &Path) -> (Option<u64>, Option<u64>) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (None, None);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    (mtime, Some(meta.len()))
 }
 
 fn load_audition_ledger(project_id: &str) -> AuditionReceiptLedger {
@@ -901,7 +1042,14 @@ fn load_audition_ledger(project_id: &str) -> AuditionReceiptLedger {
 fn save_audition_ledger(ledger: &AuditionReceiptLedger) {
     if let Some(path) = audition_receipt_path(&ledger.project_id) {
         if let Ok(raw) = serde_json::to_string_pretty(ledger) {
-            let _ = fs::write(path, raw);
+            let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if fs::write(&tmp, raw).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -929,12 +1077,24 @@ pub fn record_audition_mix(
     }
     let mut ledger = load_audition_ledger(project_id);
     let canon_video = video_path.map(|p| super::render::canonical_path_key(p));
-    if ledger.mix_revision != Some(revision)
-        || (canon_video.is_some() && ledger.mix_video_path != canon_video)
-    {
+    let (v_mtime, v_size) = video_path.map(file_stamp).unwrap_or((None, None));
+    let src_kind = if video_path.is_some() {
+        "rendered_mp4".to_string()
+    } else {
+        "timeline_synth".to_string()
+    };
+    let reset = ledger.mix_revision != Some(revision)
+        || ledger.mix_source_kind.as_deref() != Some(src_kind.as_str())
+        || ledger.mix_video_path != canon_video
+        || ledger.mix_video_mtime_ms != v_mtime
+        || ledger.mix_video_size_bytes != v_size;
+    if reset {
         ledger.mix_spans_ms.clear();
         ledger.mix_revision = Some(revision);
         ledger.mix_video_path = canon_video;
+        ledger.mix_video_mtime_ms = v_mtime;
+        ledger.mix_video_size_bytes = v_size;
+        ledger.mix_source_kind = Some(src_kind);
     }
     ledger.mix_spans_ms.push((start_ms, end_ms));
     ledger.mix_spans_ms = merge_intervals(ledger.mix_spans_ms);
@@ -952,18 +1112,25 @@ pub fn record_audition_join(project_id: &str, revision: u64) {
 
 pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Path>) -> Value {
     let ledger = load_audition_ledger(&project.project_id);
-    let total_ms = project.total_duration_ms().max(1);
+    let total_ms = project.rendered_total_duration_ms().max(project.total_duration_ms()).max(1);
     let raw_heard_ms: u64 = ledger
         .raw_spans_ms
         .iter()
         .map(|&(s, e)| e.min(total_ms).saturating_sub(s.min(total_ms)))
         .sum();
     let raw_coverage_ratio = round3((raw_heard_ms as f64 / total_ms as f64).clamp(0.0, 1.0));
-    let video_matches = match (rendered_mp4, ledger.mix_video_path.as_deref()) {
-        (Some(vp), Some(recorded)) => super::render::canonical_path_key(vp) == recorded,
-        _ => false,
+    // 严格校验：核验成片 MP4 时必须真正听审过“该份同名同 mtime 同字节数的 rendered_mp4”，
+    // 彻底堵死同名覆盖重渲绕过与渲染前 timeline_synth 冒充签收！
+    let revision_matched = if let Some(vp) = rendered_mp4 {
+        let (mtime, size) = file_stamp(vp);
+        ledger.mix_source_kind.as_deref() == Some("rendered_mp4")
+            && ledger.mix_video_path.as_deref() == Some(super::render::canonical_path_key(vp).as_str())
+            && ledger.mix_video_mtime_ms == mtime
+            && ledger.mix_video_size_bytes == size
+            && mtime.is_some()
+    } else {
+        ledger.mix_revision == Some(project.revision)
     };
-    let revision_matched = ledger.mix_revision == Some(project.revision) || video_matches;
     let mix_spans = if revision_matched {
         ledger.mix_spans_ms.clone()
     } else {
@@ -981,6 +1148,7 @@ pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Pa
         "raw_heard_ms": raw_heard_ms,
         "raw_coverage_ratio": raw_coverage_ratio,
         "mix_revision": ledger.mix_revision,
+        "mix_source_kind": ledger.mix_source_kind,
         "current_revision": project.revision,
         "revision_matched": revision_matched,
         "mix_heard_ms": mix_heard_ms,
@@ -1000,7 +1168,10 @@ pub fn render_mix_audition_mp3(
     seconds: f64,
     out_path: &Path,
 ) -> Result<Value, EditorError> {
-    let total_ms = project.total_duration_ms().max(1_000);
+    let total_ms = project
+        .rendered_total_duration_ms()
+        .max(project.total_duration_ms())
+        .max(1_000);
     let safe_start = start_ms.min(total_ms.saturating_sub(500));
     let dur_ms = ((seconds.clamp(2.0, 60.0) * 1000.0).round() as u64)
         .min(total_ms.saturating_sub(safe_start))
@@ -1009,6 +1180,10 @@ pub fn render_mix_audition_mp3(
         fs::create_dir_all(parent)
             .map_err(|e| EditorError::io_error(format!("创建混音试听目录失败: {e}")))?;
     }
+    // 仅当显式指定 video_path，或 last_render 文件 mtime 不早于工程 updated_at 时才切片成片 MP4，防止拿过期旧成片盖新 revision 章
+    let updated_at_ms = chrono::DateTime::parse_from_rfc3339(&project.updated_at)
+        .ok()
+        .map(|dt| dt.timestamp_millis().max(0) as u64);
     let resolved_video = video_path
         .map(Path::to_path_buf)
         .filter(|p| p.is_file())
@@ -1017,7 +1192,13 @@ pub fn render_mix_audition_mp3(
                 .last_render
                 .as_ref()
                 .map(|r| PathBuf::from(&r.output_path))
-                .filter(|p| p.is_file())
+                .filter(|p| {
+                    p.is_file()
+                        && match (file_stamp(p).0, updated_at_ms) {
+                            (Some(mtime), Some(upd)) => mtime >= upd,
+                            _ => false,
+                        }
+                })
         });
 
     let source_kind;
@@ -1039,27 +1220,27 @@ pub fn render_mix_audition_mp3(
         }
     } else {
         source_kind = "timeline_synth";
-        let (_, a3_vol, _) = effective_audio_track_state(project, "a3");
+        let (_, a3_vol, _) = effective_audio_track_export_state(project, "a3");
         let active_a3: Vec<&super::model::AudioClip> = project
             .audio_clips
             .iter()
             .filter(|c| c.track_id == "a3" && !c.muted && c.duration_ms > 0 && c.volume > 0.001)
             .collect();
-        let duck = Ducking::analyze(project, tools).ok();
+        let duck = Ducking::for_export(project, tools).ok();
         let dlg_pcm = decode_source_dialogue_pcm_16k(tools, project, total_ms);
         let bgm_pcm = synthesize_a3_pcm_16k(tools, &active_a3, a3_vol, duck.as_ref(), total_ms);
-        let pocket_scale = if project.audio_mix.bgm_vocal_pocket_eq != Some(false) {
-            10.0_f32.powf(-2.15 / 20.0)
-        } else {
-            1.0
-        };
+        let mut bgm_f32: Vec<f32> = bgm_pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+        if project.audio_mix.bgm_vocal_pocket_eq != Some(false) {
+            // 与 render.rs 对齐：使用真实 2050 Hz Q=0.82 -2.15 dB 二阶 peaking 凹槽滤波
+            apply_vocal_pocket_peaking_16k(&mut bgm_f32, 2050.0, 0.82, -2.15);
+        }
         let lo = (safe_start as usize) * 16;
         let n = (dur_ms as usize) * 16;
         let mut raw_bytes = Vec::with_capacity(n * 2);
         for i in 0..n {
             let idx = lo + i;
             let d = dlg_pcm.get(idx).copied().unwrap_or(0) as f32 / 32768.0;
-            let b = bgm_pcm.get(idx).copied().unwrap_or(0) as f32 / 32768.0 * pocket_scale;
+            let b = bgm_f32.get(idx).copied().unwrap_or(0.0);
             let sample = ((d + b).clamp(-1.0, 1.0) * 32767.0) as i16;
             raw_bytes.extend_from_slice(&sample.to_le_bytes());
         }
@@ -1142,7 +1323,7 @@ pub fn audit_project_with_options(
     );
     let (target_min, target_max) = density.coverage_band(super::script_context::current(project));
 
-    let (a3_muted, a3_vol, _) = effective_audio_track_state(project, "a3");
+    let (a3_muted, a3_vol, _) = effective_audio_track_export_state(project, "a3");
     let active_a3: Vec<&super::model::AudioClip> = project
         .audio_clips
         .iter()
@@ -1184,7 +1365,7 @@ pub fn audit_project_with_options(
             unique_moods.insert(profile_tag.clone());
         }
         let track_key = if !clip.path.trim().is_empty() {
-            clip.path.clone()
+            super::render::canonical_path_key(Path::new(&clip.path))
         } else {
             clip.label.clone()
         };
@@ -1436,43 +1617,109 @@ pub fn audit_project_with_options(
         ));
     }
 
-    // 异常 4：音乐轨存在但最终成片听不到
+    // 提前合成真实 A3 PCM 并逐 500ms 窗判定真实可听区间（含 Ducking + gain_points + a3_vol）
+    let utterance_spans = {
+        let raw = super::automix::dialogue_focus_spans(project);
+        if raw.is_empty() {
+            speech_spans.clone()
+        } else {
+            raw
+        }
+    };
+    let synth_bgm_pcm = if !a3_muted && a3_vol > 0.001 && !active_a3.is_empty() {
+        tools.map(|ff| synthesize_a3_pcm_16k(ff, &active_a3, a3_vol, duck_opt.as_ref(), total_ms))
+    } else {
+        None
+    };
+    let (audible_bgm_ms, audible_coverage_ratio) = if let Some(ref bgm_pcm) = synth_bgm_pcm {
+        if !bgm_pcm.is_empty() {
+            const W: usize = 8000; // 500ms @ 16kHz
+            let mut spans = Vec::new();
+            for (wi, chunk) in bgm_pcm.chunks(W).enumerate() {
+                let sum_sq: f64 = chunk.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+                let db = 10.0 * (sum_sq / chunk.len().max(1) as f64 + 1e-10).log10();
+                if db > -44.0 {
+                    let s = (wi as u64) * 500;
+                    spans.push((s, (s + 500).min(total_ms)));
+                }
+            }
+            let ms: u64 = merge_intervals(spans).iter().map(|(a, b)| b - a).sum();
+            let cov = if total_ms > 0 { round3(ms as f64 / total_ms as f64) } else { 0.0 };
+            (ms, cov)
+        } else {
+            (audible_bgm_ms, audible_coverage_ratio)
+        }
+    } else {
+        (audible_bgm_ms, audible_coverage_ratio)
+    };
+
+    // 异常 4：音乐轨存在但最终成片听不到（含可听覆盖率低于目标下限与非对白 BGM 窗过低）
     if !active_a3.is_empty() {
         if a3_muted || a3_vol <= 0.01 || audible_bgm_ms == 0 {
             anomalies.push(MusicAuditAnomaly::err(
                 "BGM_INAUDIBLE_IN_MP4",
-                "A3 轨道存在配乐片段，但轨道静音或有效增益过低导致听不到配乐",
+                "A3 轨道存在配乐片段，但轨道静音或实际响度过低导致听不到配乐",
             ));
         } else if let Some(ref mp4) = mp4_verification {
             let detected = mp4["bgm_detected_in_mp4"].as_bool().unwrap_or(false);
             let audible_segs = mp4["bgm_audible_segment_count"].as_u64().unwrap_or(0);
+            let ren_cov = mp4["rendered_audible_coverage_ratio"].as_f64().unwrap_or(0.0);
+            let win_cnt = mp4["mp4_bgm_window_count"].as_u64().unwrap_or(0);
+            let win_db = mp4["mp4_bgm_window_mean_dbfs"].as_f64();
             if !detected || audible_segs == 0 {
                 anomalies.push(MusicAuditAnomaly::err(
                     "BGM_INAUDIBLE_IN_MP4",
                     "时间线存在 A3 配乐，但最终导出 MP4 实测听不到有效背景音乐",
                 ));
+            } else if density != MusicDensity::DiegeticOnly && ren_cov < target_min {
+                anomalies.push(MusicAuditAnomaly::err(
+                    "BGM_INAUDIBLE_IN_MP4",
+                    format!(
+                        "最终导出 MP4 实测可听配乐覆盖率仅 {:.1}%（低于目标 {:.0}%）",
+                        ren_cov * 100.0,
+                        target_min * 100.0
+                    ),
+                ));
+            } else if win_cnt >= 8 && win_db.is_some_and(|v| v < -40.0) {
+                anomalies.push(MusicAuditAnomaly::err(
+                    "BGM_OVER_DUCKED",
+                    format!(
+                        "最终 MP4 非对白区 BGM 平均响度仅 {:.1} dBFS（低于 -40 dBFS 可听下限）",
+                        win_db.unwrap_or(-96.0)
+                    ),
+                ));
             }
         }
     }
 
-    // 异常 5：音乐被全程过度闪避或包络被环境噪压死
-    if !active_a3.is_empty()
-        && ((ducked_ratio_in_bgm >= 0.85 && project.audio_mix.music_duck_db > 8.0)
-            || mean_clip_env < 0.35)
+    // 异常 5：音乐被全程过度闪避或包络被压死
+    if !active_a3.is_empty() && mean_clip_env < 0.35 {
+        anomalies.push(MusicAuditAnomaly::err(
+            "BGM_OVER_DUCKED",
+            format!("配乐包络增益过低（平均包络增益 {mean_clip_env:.2} < 0.35），请检查是否被持续压死"),
+        ));
+    } else if !active_a3.is_empty()
+        && ducked_ratio_in_bgm >= 0.85
+        && project.audio_mix.music_duck_db > 8.0
     {
         anomalies.push(MusicAuditAnomaly::warn(
             "BGM_OVER_DUCKED",
             format!(
-                "配乐疑似被过度压低（闪避占比 {:.0}%，平均包络增益 {:.2}），请检查是否受持续环境声影响",
+                "配乐疑似被过度压低（闪避占比 {:.0}%，深度 {:.1} dB），请核对听感",
                 ducked_ratio_in_bgm * 100.0,
-                mean_clip_env
+                project.audio_mix.music_duck_db
             ),
         ));
     }
 
-    // 异常 6：所有不同情绪使用同一首音乐
+    // 异常 6：所有不同情绪使用同一首音乐（单条长曲通篇硬铺 >= 4 种不同剧本情绪同样拦阻）
     let expected_multi_mood = distinct_script_moods.len() >= 2 || unique_moods.len() >= 2;
-    if unique_tracks.len() == 1 && active_a3.len() >= 2 && expected_multi_mood && density != MusicDensity::DiegeticOnly {
+    let single_clip_monotony = active_a3.len() == 1 && distinct_script_moods.len() >= 4;
+    if unique_tracks.len() == 1
+        && (active_a3.len() >= 2 || single_clip_monotony)
+        && expected_multi_mood
+        && density != MusicDensity::DiegeticOnly
+    {
         anomalies.push(MusicAuditAnomaly::err(
             "SINGLE_TRACK_MONOTONY",
             format!(
@@ -1519,14 +1766,6 @@ pub fn audit_project_with_options(
         }
     }
 
-    let utterance_spans = {
-        let raw = super::automix::dialogue_focus_spans(project);
-        if raw.is_empty() {
-            speech_spans.clone()
-        } else {
-            raw
-        }
-    };
     let pocket_db = if project.audio_mix.bgm_vocal_pocket_eq != Some(false) {
         2.15
     } else {
@@ -1534,7 +1773,7 @@ pub fn audit_project_with_options(
     };
     let (micro_flags, micro_metrics) = if let Some(ff) = tools {
         let src_pcm = decode_source_dialogue_pcm_16k(ff, project, total_ms);
-        let bgm_pcm = synthesize_a3_pcm_16k(ff, &active_a3, a3_vol, duck_opt.as_ref(), total_ms);
+        let bgm_pcm = synth_bgm_pcm.unwrap_or_default();
         analyze_micro_acoustics_inner(
             &src_pcm,
             &bgm_pcm,
@@ -1557,11 +1796,28 @@ pub fn audit_project_with_options(
             "中文歌曲与对白存在轻度频段叠加，建议复听核对台词清晰度",
         ));
     }
-
+    if micro_flags.iter().any(|f| f["code"] == "DIALOGUE_SPECTRAL_MASK" && f["level"] == "high") {
+        anomalies.push(MusicAuditAnomaly::err(
+            "DIALOGUE_SPECTRAL_MASK",
+            "200–4500 Hz 语音频段内配乐逼近或盖住台词（余量 ≤ 0 dB），请降低配乐底床或加大闪避",
+        ));
+    }
+    if micro_metrics["music_hard_jump_boundary_count"].as_u64().unwrap_or(0) >= 1 {
+        anomalies.push(MusicAuditAnomaly::err(
+            "MUSIC_HARD_JUMP",
+            "检测到 A3 配乐剪辑边界或包络无平滑淡入淡出硬切硬跳，请补齐交叉叠化或淡入淡出",
+        ));
+    }
+    if micro_metrics["music_too_short_cue_count"].as_u64().unwrap_or(0) >= 3 {
+        anomalies.push(MusicAuditAnomaly::err(
+            "MUSIC_TOO_SHORT_CUE",
+            "检测到多处过短碎切配乐片段，请重新按宏观乐章合并排乐",
+        ));
+    }
     if micro_flags.iter().any(|f| f["code"] == "BGM_PUMPING_BURSTS") {
         anomalies.push(MusicAuditAnomaly::err(
             "BGM_PUMPING_BURSTS",
-            "检测到配乐多处突冒 0.5–2.5s 后骤降消失（起伏 ≥ 9 dB），请改用温和闪避（5.2–5.8 dB）与长句间桥接（≥ 2.5s）",
+            "检测到配乐多处突冒 0.5–3.5s 后骤降消失（起伏 ≥ 9 dB），请改用温和闪避与长句间桥接",
         ));
     }
 

@@ -278,6 +278,9 @@ pub fn assess_silence_justification(
         return SilenceVerdict::ExplicitScriptSilence;
     }
     if let Some(ref win) = d.silence_window {
+        if win.mode == "whole" {
+            return SilenceVerdict::ExplicitScriptSilence;
+        }
         if matches!(win.mode.as_str(), "head" | "tail" | "range") {
             return SilenceVerdict::LocalizedPause;
         }
@@ -772,7 +775,7 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
             .filter(|s| s.start_ms >= start && s.start_ms < end)
             .count()
     });
-    let rapid = shots > 1 && (end - start) / (shots as u64) < 2200;
+    let rapid = shots > 1 && end.saturating_sub(start) / (shots as u64) < 2200;
     if rapid {
         add("追逐", 1);
         evidence.push("快切".to_string());
@@ -780,7 +783,7 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
     if emphasis >= 2 && line_count >= 3 {
         add("激动", 1);
     }
-    if weights.iter().all(|v| *v == 0) && line_count == 0 && !marker && !overlay {
+    if weights.iter().all(|v| *v == 0) {
         for (i, profile) in profiles.iter().enumerate() {
             weights[i] = relevance(&p.name, profile);
         }
@@ -789,22 +792,14 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
         }
     }
     let total_dur = p.total_duration_ms().max(1);
-    let fallback_idx = if weights.iter().all(|v| *v == 0) && line_count == 0 && !marker && !overlay {
-        let ratio = start as f64 / total_dur as f64;
+    let fallback_idx = if weights.iter().all(|v| *v == 0) {
+        // 无关键词对白严禁回落到喜剧 `daily`，改按题材与叙事弧推进保持整集连贯基调
         let preferred = if rapid {
             "chase"
-        } else if ratio < 0.16 {
-            "vigilance"
-        } else if ratio < 0.36 {
-            "suspense"
-        } else if ratio < 0.62 {
-            "standoff"
-        } else if ratio < 0.80 {
-            "reversal"
         } else {
-            "resolve"
+            infer_default_dramatic_profile(p, start, total_dur)
         };
-        evidence.push("叙事位置推进".to_string());
+        evidence.push("叙事基调推进".to_string());
         profiles
             .iter()
             .position(|sp| sp.id == preferred)
@@ -851,6 +846,96 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
         feeling: feeling.to_owned(),
         intensity: (energy + 0.045 * (emphasis.min(3) as f64)).min(1.),
         evidence: evidence.join(" · "),
+    }
+}
+
+/// 综合剧本（era/genre/style/tone/title）、项目名与字幕前 40 句识别题材时代，
+/// 修复“科幻校园/机甲校园/公路怪谈/无剧本秦宫/大乾战争”时代识别失效导致的跨年代串曲。
+pub fn infer_era_hint(p: &ProjectFile, script: Option<&ScriptContext>) -> Option<&'static str> {
+    let mut parts: Vec<String> = vec![p.name.clone()];
+    if let Some(sc) = script {
+        parts.push(sc.era.clone());
+        parts.push(sc.genre.clone());
+        parts.push(sc.style.clone());
+        parts.push(sc.tone.clone());
+        for scene in sc.scenes.iter().take(12) {
+            parts.push(scene.title.clone());
+        }
+    }
+    for sub in p.subtitles.iter().take(40) {
+        parts.push(sub.text.clone());
+    }
+    let text = parts.join(" ").to_lowercase();
+    const GUZHUANG_KW: &[&str] = &[
+        "古装", "仙侠", "修仙", "古风", "宫廷", "宫斗", "武侠", "宅斗", "古代", "朝堂",
+        "皇上", "朕", "殿下", "王爷", "丞相", "奴才", "将军", "末将", "陛下", "太后",
+        "皇后", "御书房", "江湖", "大乾", "大秦", "大雍", "赵高", "李斯", "悍卒", "世子",
+        "娘娘", "公公", "朕旨", "宗门", "炼丹",
+    ];
+    const PERIOD_KW: &[&str] = &[
+        "年代", "民国", "乡村", "谍战", "军阀", "八零", "七零", "九零", "知青", "大帅", "督军",
+    ];
+    const MODERN_KW: &[&str] = &[
+        "现代", "都市", "总裁", "豪门", "霸总", "科幻", "机甲", "校园", "异能", "公路",
+        "国道", "规则怪谈", "职场", "医院", "警察", "手机", "微信", "外卖", "高铁", "汽车",
+        "教授", "宿舍", "同学", "公司", "老板", "赛博", "太空", "飞船", "警局", "直播间",
+    ];
+    let gz_hits = GUZHUANG_KW.iter().filter(|k| text.contains(**k)).count();
+    let pe_hits = PERIOD_KW.iter().filter(|k| text.contains(**k)).count();
+    let mo_hits = MODERN_KW.iter().filter(|k| text.contains(**k)).count();
+    if mo_hits > gz_hits && mo_hits >= pe_hits && mo_hits > 0 {
+        Some("modern")
+    } else if gz_hits > mo_hits && gz_hits >= pe_hits && gz_hits > 0 {
+        Some("guzhuang")
+    } else if pe_hits > 0 {
+        Some("period")
+    } else {
+        None
+    }
+}
+
+fn looks_like_ancient_track_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    [
+        "古风", "古装", "国风", "宫廷", "宫斗", "宅斗", "仙侠", "修仙", "武侠", "江湖",
+        "凤凰于飞", "一念关山", "大梦归离", "墨雨云间", "卿卿日常", "莲花楼", "琅琊榜",
+        "庆余年", "延禧攻略", "古相思曲", "大奉打更人", "春闺梦里人", "宫女扶摇录",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn looks_like_modern_pop_track_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    [
+        "che'nelle", "destiny", "remix", "edm", "dj", "电音", "赛博", "hiphop", "rap",
+        "抖音", "神曲", "热歌", "社会摇", "蹦迪",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn infer_default_dramatic_profile(p: &ProjectFile, start: u64, total_dur: u64) -> &'static str {
+    let ratio = start as f64 / total_dur.max(1) as f64;
+    let name_low = p.name.to_lowercase();
+    let is_light_show = ["甜宠", "喜剧", "轻喜", "搞笑", "萌宝", "日常"]
+        .iter()
+        .any(|kw| name_low.contains(kw))
+        && !["惊悚", "恐怖", "怪谈", "权谋", "战", "悍卒", "赵高", "悬疑"]
+            .iter()
+            .any(|kw| name_low.contains(kw));
+    if is_light_show {
+        if ratio < 0.20 { "daily" } else { "lively" }
+    } else if ratio < 0.18 {
+        "vigilance"
+    } else if ratio < 0.42 {
+        "suspense"
+    } else if ratio < 0.68 {
+        "standoff"
+    } else if ratio < 0.85 {
+        "reversal"
+    } else {
+        "resolve"
     }
 }
 
@@ -947,13 +1032,55 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                 } else {
                     SoundRole::DramaticBgm
                 };
-                // 支持显式局部留白窗口（如 30s 惊悚场最后 2s 骤停）
+                // 完整支持显式局部留白窗口（whole / head / tail / range + offset_ms）
                 let (mut head_sil, mut tail_sil) = (0u64, 0u64);
+                let mut explicit_sil_reason = String::new();
                 if let Some(win) = dir.and_then(|d| d.silence_window.as_ref()) {
-                    let dur = win.duration_ms.unwrap_or(2_000).min(span / 3);
+                    let dur = win.duration_ms.unwrap_or(2_000).min(span / 2);
                     match win.mode.as_str() {
-                        "head" => head_sil = dur,
-                        "tail" => tail_sil = dur,
+                        "whole" => {
+                            items.push((
+                                PlannedEpisodeScene {
+                                    start_ms,
+                                    end_ms,
+                                    music_start_ms: start_ms,
+                                    music_end_ms: start_ms,
+                                    title: sc.title.clone(),
+                                    feeling: sc.mood.clone(),
+                                    profile: &SILENCE,
+                                    dramatic_function: "留白",
+                                    intensity_ref: 0,
+                                    sound_role: SoundRole::Silence,
+                                    silence_kind: "full_silence",
+                                    silence_reason: "剧本显式整场留白".into(),
+                                    evidence: format!("剧本显式留白 · {}", sc.title),
+                                    original_was_silence: true,
+                                    rectified: false,
+                                    local_silence_tail_ms: 0,
+                                    local_silence_head_ms: 0,
+                                },
+                                SilenceVerdict::ExplicitScriptSilence,
+                                false,
+                            ));
+                            continue;
+                        }
+                        "head" => {
+                            head_sil = dur;
+                            explicit_sil_reason = "剧本显式前段留白".into();
+                        }
+                        "tail" => {
+                            tail_sil = dur;
+                            explicit_sil_reason = "剧本显式尾段留白".into();
+                        }
+                        "range" => {
+                            let off = win.offset_ms.unwrap_or(0).min(span);
+                            if off <= span / 4 {
+                                head_sil = off.saturating_add(dur).min(span / 2);
+                            } else {
+                                tail_sil = span.saturating_sub(off).min(span / 2).max(dur.min(span / 3));
+                            }
+                            explicit_sil_reason = "剧本显式区间留白".into();
+                        }
                         _ => {}
                     }
                 }
@@ -972,7 +1099,7 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                         intensity_ref: inferred.intensity_ref,
                         sound_role: role,
                         silence_kind: if diegetic { "keep_diegetic" } else { "duck_bgm" },
-                        silence_reason: String::new(),
+                        silence_reason: explicit_sil_reason,
                         evidence: inferred.evidence,
                         original_was_silence: false,
                         rectified: false,
@@ -1047,40 +1174,54 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                             false,
                         ));
                     }
-                    SilenceVerdict::LocalizedPause if span >= 6_000 => {
-                        // 局部留白：保留前段情绪铺垫/悬念张力，仅在局部尾段(2–3.5s)骤停留出脚步/呼吸/惊吓真空！
-                        let tail_ms = dir
-                            .and_then(|d| d.silence_window.as_ref())
+                    SilenceVerdict::LocalizedPause => {
+                        let win_opt = dir.and_then(|d| d.silence_window.as_ref());
+                        let w_mode = win_opt.map(|w| w.mode.as_str()).unwrap_or("tail");
+                        let w_dur = win_opt
                             .and_then(|w| w.duration_ms)
-                            .unwrap_or_else(|| if span >= 16_000 { 3_500 } else { 2_200 })
-                            .min(span / 3);
-                        let music_end = end_ms.saturating_sub(tail_ms).max(start_ms + 3_000).min(end_ms);
+                            .unwrap_or_else(|| if span >= 16_000 { 3_500 } else { 2_000 })
+                            .min((span / 2).max(500));
+                        let (head_sil, tail_sil) = match w_mode {
+                            "head" => (w_dur, 0),
+                            "range" => {
+                                let off = win_opt.and_then(|w| w.offset_ms).unwrap_or(0).min(span);
+                                if off <= span / 4 {
+                                    (off.saturating_add(w_dur).min(span / 2), 0)
+                                } else {
+                                    (0, span.saturating_sub(off).min(span / 2).max(w_dur.min(span / 3)))
+                                }
+                            }
+                            _ => (0, w_dur),
+                        };
+                        let music_start = start_ms.saturating_add(head_sil).min(end_ms);
+                        let music_end = end_ms.saturating_sub(tail_sil).max(music_start).min(end_ms);
+                        let pause_s = (head_sil.max(tail_sil)) as f64 / 1000.0;
                         items.push((
                             PlannedEpisodeScene {
                                 start_ms,
                                 end_ms,
-                                music_start_ms: start_ms,
+                                music_start_ms: music_start,
                                 music_end_ms: music_end,
                                 title: sc.title.clone(),
                                 feeling: inferred.feeling,
                                 profile: inferred.profile,
                                 dramatic_function: inferred.dramatic_function,
                                 intensity_ref: inferred.intensity_ref,
-                                sound_role: SoundRole::DramaticBgm,
+                                sound_role: if diegetic { SoundRole::DiegeticMusic } else { SoundRole::DramaticBgm },
                                 silence_kind: "keep_ambient",
-                                silence_reason: format!("局部尾段 {:.1}s 留白收束呼吸感", (end_ms - music_end) as f64 / 1000.0),
-                                evidence: format!("{}（局部尾段留白 {:.1}s）", inferred.evidence, (end_ms - music_end) as f64 / 1000.0),
+                                silence_reason: format!("剧本显式局部留白 {pause_s:.1}s"),
+                                evidence: format!("{}（局部留白 {pause_s:.1}s）", inferred.evidence),
                                 original_was_silence: true,
                                 rectified: true,
-                                local_silence_tail_ms: end_ms.saturating_sub(music_end),
-                                local_silence_head_ms: 0,
+                                local_silence_tail_ms: tail_sil,
+                                local_silence_head_ms: head_sil,
                             },
                             verdict,
-                            false,
+                            diegetic,
                         ));
                     }
                     _ => {
-                        // 反过度静音纠偏：将仅因雨声/引擎/音效/对白恐惧而被整段静音的剧情场次恢复为情绪 BGM！
+                        // 反过度静音纠偏：将仅因雨声/引擎/音效/对白恐惧而被整段静音的剧情场次恢复为情绪 BGM（保留 Diegetic 角色）！
                         items.push((
                             PlannedEpisodeScene {
                                 start_ms,
@@ -1092,8 +1233,8 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                                 profile: inferred.profile,
                                 dramatic_function: inferred.dramatic_function,
                                 intensity_ref: inferred.intensity_ref,
-                                sound_role: SoundRole::DramaticBgm,
-                                silence_kind: "duck_bgm",
+                                sound_role: if diegetic { SoundRole::DiegeticMusic } else { SoundRole::DramaticBgm },
+                                silence_kind: if diegetic { "keep_diegetic" } else { "duck_bgm" },
                                 silence_reason: String::new(),
                                 evidence: inferred.evidence,
                                 original_was_silence: true,
@@ -1102,14 +1243,38 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                                 local_silence_head_ms: 0,
                             },
                             verdict,
-                            false,
+                            diegetic,
                         ));
                     }
                 }
             }
         }
+    } else if density == MusicDensity::DiegeticOnly {
+        items.push((
+            PlannedEpisodeScene {
+                start_ms: 0,
+                end_ms: total,
+                music_start_ms: 0,
+                music_end_ms: 0,
+                title: "保留原声".into(),
+                feeling: "平静".into(),
+                profile: &SILENCE,
+                dramatic_function: "留白",
+                intensity_ref: 0,
+                sound_role: SoundRole::Silence,
+                silence_kind: "no_bgm",
+                silence_reason: "仅剧情内音乐模式（无剧本）：保留原声与环境声".into(),
+                evidence: "仅剧情内音乐模式 · 无剧本源乐标记".into(),
+                original_was_silence: true,
+                rectified: false,
+                local_silence_tail_ms: 0,
+                local_silence_head_ms: 0,
+            },
+            SilenceVerdict::ExplicitScriptSilence,
+            false,
+        ));
     } else {
-        // 无 ScriptContext 时按镜头切点/标记分段并按情绪曲线铺排
+        // 无 ScriptContext 时按镜头场次边界分段并结合真实字幕文本判断戏剧功能
         let boundaries = cuts(p);
         for (idx, pair) in boundaries.windows(2).enumerate() {
             let (s, e) = (pair[0], pair[1]);
@@ -1117,8 +1282,16 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                 continue;
             }
             let m = infer(p, s, e);
+            let seg_sub: String = p
+                .subtitles
+                .iter()
+                .filter(|sub| sub.end_ms > s && sub.start_ms < e)
+                .map(|sub| sub.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ctx_text = if seg_sub.is_empty() { &m.evidence } else { &seg_sub };
             let is_end = e >= total.saturating_sub(2_000);
-            let df = dramatic_function_for(m.profile.id, &m.evidence, is_end);
+            let df = dramatic_function_for(m.profile.id, ctx_text, is_end);
             items.push((
                 PlannedEpisodeScene {
                     start_ms: s,
@@ -1201,7 +1374,7 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
         // - standard / adaptive / dense 模式：仅对原本被标为 silence 后刚纠偏的候选场次择优留出 1-2 处合理呼吸，
         //   绝不擅自删除剧本原本明确指定了情绪配乐的非 silence 场次！
         if calc_cov(&items) > max_cov && items.len() >= 3 {
-            let allow_trim_explicit = density == MusicDensity::Restrained;
+            let allow_trim_explicit = density == MusicDensity::Restrained || ctx.is_none();
             let mut candidates: Vec<(usize, u32)> = items
                 .iter()
                 .enumerate()
@@ -1209,6 +1382,7 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
                     !*is_diegetic
                         && s.profile.id != "silence"
                         && s.music_end_ms > s.music_start_ms
+                        && !s.silence_reason.starts_with("剧本显式")
                         && (allow_trim_explicit || s.original_was_silence)
                         // 保护核心强冲突/动作/反转/结尾悬念，不随意砍掉关键高能段
                         && s.intensity_ref < 78
@@ -1309,6 +1483,13 @@ fn snap_scene_boundaries_to_visual_cuts(p: &ProjectFile, scenes: &mut [PlannedEp
         return;
     }
     for i in 0..scenes.len().saturating_sub(1) {
+        if scenes[i].sound_role == SoundRole::DiegeticMusic
+            || scenes[i + 1].sound_role == SoundRole::DiegeticMusic
+            || scenes[i].silence_reason.starts_with("剧本显式")
+            || scenes[i + 1].silence_reason.starts_with("剧本显式")
+        {
+            continue;
+        }
         let b = scenes[i].end_ms;
         if scenes[i + 1].start_ms != b {
             continue;
@@ -1348,29 +1529,35 @@ fn snap_scene_boundaries_to_visual_cuts(p: &ProjectFile, scenes: &mut [PlannedEp
     }
 }
 
-/// 根据整集情绪曲线生成 `ScorePlan`（供 `script.apply` 与 `music.arrange` 共用，杜绝过度静音落盘）。
-pub fn build_score_plan_from_episode(
+/// 根据最终宏观乐章与实际落轨 A3 片段生成 `ScorePlan`（保障 `score_plan.cues` 与 A3 轨严格一致）。
+pub fn build_score_plan_from_movements(
     p: &ProjectFile,
-    density: MusicDensity,
+    movements: &[PlannedEpisodeScene],
+    clips: &[AudioClip],
 ) -> Option<ScorePlan> {
-    let planned = plan_episode_scenes(p, density);
-    if planned.is_empty() {
+    if movements.is_empty() {
         return None;
     }
     let ctx = super::script_context::current(p);
     let mut cues = Vec::new();
     let mut prev_end = 0u64;
+    let total = p.total_duration_ms();
 
-    for (idx, sc) in planned.iter().enumerate() {
+    for (idx, sc) in movements.iter().enumerate() {
         let start_ms = sc.start_ms.max(prev_end);
-        let end_ms = sc.end_ms.min(p.total_duration_ms());
+        let end_ms = sc.end_ms.min(total);
         if end_ms <= start_ms {
             continue;
         }
         let is_silent = sc.profile.id == "silence" || sc.music_end_ms <= sc.music_start_ms;
         if is_silent {
+            let title: String = if sc.title.trim().is_empty() {
+                format!("第{}段留白", idx + 1)
+            } else {
+                sc.title.trim().chars().take(80).collect()
+            };
             cues.push(ScoreCue {
-                title: sc.title.chars().take(80).collect(),
+                title,
                 reason: if sc.silence_reason.is_empty() {
                     sc.evidence.chars().take(300).collect()
                 } else {
@@ -1399,31 +1586,13 @@ pub fn build_score_plan_from_episode(
 
         let m_start = sc.music_start_ms.max(start_ms).min(end_ms);
         let m_end = sc.music_end_ms.max(m_start).min(end_ms);
-        if m_start > start_ms + 500 {
-            cues.push(ScoreCue {
-                title: format!("{} · 入前留白", sc.title).chars().take(80).collect(),
-                reason: "局部前段呼吸留白".into(),
-                music_prompt: String::new(),
-                action: "silence".into(),
-                start_ms,
-                end_ms: m_start,
-                locked: false,
-                bed_id: None,
-                bed_in_ms: 0,
-                music_id: None,
-                music_in_ms: 0,
-                auto_mix: false,
-                gain: 0.0,
-                fade_in_ms: 0,
-                return_ms: 0,
-                local_bed_path: None,
-                local_music_path: None,
-                local_source: Some("keep_ambient".into()),
-            });
-        }
         if m_end > m_start {
-            // 情绪强度是参考值，实际推子音量控制在清晰舒适的混音区间内（0.18..0.42）。
-            let gain = (0.18 + (f64::from(sc.intensity_ref) / 100.0) * 0.24).clamp(0.18, 0.44);
+            let matched_clip = clips
+                .iter()
+                .find(|c| c.start_ms < m_end && c.end_ms() > m_start);
+            let gain = matched_clip
+                .map(|c| (c.volume * p.audio_mix.bgm_volume).clamp(0.05, 0.95))
+                .unwrap_or_else(|| (0.18 + (f64::from(sc.intensity_ref) / 100.0) * 0.24).clamp(0.18, 0.44));
             let prompt = if let Some(c) = ctx {
                 format!("{} {} {} · {}", c.era, c.tone, sc.dramatic_function, sc.profile.name)
             } else {
@@ -1445,40 +1614,14 @@ pub fn build_score_plan_from_episode(
                 bed_id: None,
                 bed_in_ms: 0,
                 music_id: None,
-                music_in_ms: 0,
+                music_in_ms: matched_clip.map_or(0, |c| c.source_in_ms),
                 auto_mix: true,
                 gain,
-                fade_in_ms: 400,
-                return_ms: if sc.local_silence_tail_ms > 0 { 180 } else { 400 },
+                fade_in_ms: matched_clip.map_or(400, |c| c.fade_in_ms),
+                return_ms: matched_clip.map_or(400, |c| c.fade_out_ms),
                 local_bed_path: None,
-                local_music_path: None,
+                local_music_path: matched_clip.map(|c| c.path.clone()),
                 local_source: Some(sc.sound_role.as_str().to_string()),
-            });
-        }
-        if end_ms > m_end + 500 {
-            cues.push(ScoreCue {
-                title: format!("{} · 尾段留白", sc.title).chars().take(80).collect(),
-                reason: if sc.silence_reason.is_empty() {
-                    "局部尾段呼吸留白".into()
-                } else {
-                    sc.silence_reason.chars().take(300).collect()
-                },
-                music_prompt: String::new(),
-                action: "silence".into(),
-                start_ms: m_end,
-                end_ms,
-                locked: false,
-                bed_id: None,
-                bed_in_ms: 0,
-                music_id: None,
-                music_in_ms: 0,
-                auto_mix: false,
-                gain: 0.0,
-                fade_in_ms: 0,
-                return_ms: 0,
-                local_bed_path: None,
-                local_music_path: None,
-                local_source: Some("keep_ambient".into()),
             });
         }
         prev_end = end_ms;
@@ -1497,6 +1640,17 @@ pub fn build_score_plan_from_episode(
     Some(plan)
 }
 
+/// 根据整集情绪曲线生成 `ScorePlan`（供 `script.apply` 等外部入口使用，复用宏乐章合并保持一致）。
+pub fn build_score_plan_from_episode(
+    p: &ProjectFile,
+    density: MusicDensity,
+) -> Option<ScorePlan> {
+    let planned = plan_episode_scenes(p, density);
+    let jump_cuts: Vec<u64> = p.time_jump_shifts_ms().into_iter().map(|(c, _)| c).collect();
+    let movements = merge_scenes_into_musical_movements_with_guards(&planned, &jump_cuts, &HashSet::new());
+    build_score_plan_from_movements(p, &movements, &[])
+}
+
 // 优先用明确转折、画面边界或镜头切点；避免在一句对白正中换曲。
 fn cuts(p: &ProjectFile) -> Vec<u64> {
     let total = p.total_duration_ms();
@@ -1505,36 +1659,69 @@ fn cuts(p: &ProjectFile) -> Vec<u64> {
         points.push(total);
         return points;
     }
-    let mut anchors: Vec<u64> = p
+    let real_spans = super::script_context::video_scene_spans(p);
+    if real_spans.len() >= 2 {
+        let mut pts = vec![0u64];
+        for &(_, s, _) in &real_spans {
+            if s > 0 && s < total && s.saturating_sub(*pts.last().unwrap()) >= 18_000 {
+                pts.push(s);
+            }
+        }
+        if total.saturating_sub(*pts.last().unwrap()) >= 6_000 {
+            pts.push(total);
+        } else if pts.len() >= 2 {
+            *pts.last_mut().unwrap() = total;
+        } else {
+            pts.push(total);
+        }
+        return pts;
+    }
+    // 显式剧情转折锚点（markers / overlays）在无剧本时也应按 >= 6s 步距尊重，杜绝忽略用户/导演打点
+    let mut explicit_turns: Vec<u64> = p
         .markers
         .iter()
         .map(|m| m.at_ms)
         .chain(p.overlays.iter().map(|o| o.start_ms))
-        .chain(
-            p.primary_video_track()
-                .into_iter()
-                .flat_map(|t| t.clips.iter().map(|c| c.start_ms)),
-        )
+        .filter(|&t| t >= 6_000 && t + 3_500 < total)
+        .collect();
+    explicit_turns.sort_unstable();
+    explicit_turns.dedup();
+    if !explicit_turns.is_empty() {
+        let mut pts = vec![0u64];
+        for t in explicit_turns {
+            if t.saturating_sub(*pts.last().unwrap()) >= 6_000 {
+                pts.push(t);
+            }
+        }
+        pts.push(total);
+        return pts;
+    }
+    let mut anchors: Vec<u64> = p
+        .primary_video_track()
+        .into_iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.start_ms))
         .collect();
     anchors.sort_unstable();
     let mut out = vec![0];
     let mut at = 0;
-    while total.saturating_sub(at) > 8500 {
+    // 无剧本时按 28–52s 宏观乐段自然分段，杜绝 14s 机械碎切
+    while total.saturating_sub(at) > 30_000 {
         let mut next = anchors
             .iter()
             .copied()
-            .find(|t| *t >= at + 6000 && *t <= at + 20000 && *t + 3500 < total)
+            .filter(|t| *t >= at + 22_000 && *t <= at + 52_000 && *t + 12_000 < total)
+            .min_by_key(|t| t.abs_diff(at + 36_000))
             .unwrap_or_else(|| {
-                if total - at < 20000 {
+                if total - at < 52_000 {
                     return total;
                 }
                 p.last_analysis
                     .iter()
                     .flat_map(|a| &a.shots)
                     .map(|s| s.start_ms)
-                    .filter(|t| *t > at + 9500 && *t < at + 18000)
-                    .min_by_key(|t| t.abs_diff(at + 14000))
-                    .unwrap_or(at + 14000)
+                    .filter(|t| *t > at + 24_000 && *t < at + 48_000)
+                    .min_by_key(|t| t.abs_diff(at + 36_000))
+                    .unwrap_or(at + 36_000)
             });
         if next >= total {
             break;
@@ -1549,7 +1736,7 @@ fn cuts(p: &ProjectFile) -> Vec<u64> {
             } else {
                 cue.end_ms
             };
-            if best > at + 4000 && best + 3000 < total && best.abs_diff(next) < 1800 {
+            if best > at + 16_000 && best + 8_000 < total && best.abs_diff(next) < 2_500 {
                 next = best;
             }
         }
@@ -1767,6 +1954,7 @@ struct Track {
     path: String,
     name: String,
     duration: u64,
+    analyzed_duration: u64,
     bpm: Option<f64>,
     peaks: Vec<f32>,
     energy: Vec<f64>,
@@ -1783,6 +1971,7 @@ struct Track {
     mood_tags: Vec<String>,
     is_diegetic_candidate: bool,
     vocal_class: VocalClass,
+    root_policy: sound_library::LibraryRootPolicy,
     bank_id: Option<usize>,
     paired_bank_id: Option<usize>,
     is_motif: bool,
@@ -1820,8 +2009,12 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
     let meta = path
         .metadata()
         .map_err(|_| EditorError::not_found("配乐素材不存在，请重新选择"))?;
+    let canon_str = dunce::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
     let key = (
-        path.to_string_lossy().into_owned(),
+        canon_str,
         meta.len(),
         meta.modified()
             .ok()
@@ -1835,7 +2028,8 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
     if duration < 1000 {
         return Err(EditorError::invalid_input("匹配曲目不能短于一秒"));
     }
-    let pcm = decode_clip_pcm_16k(tools, path, 0, duration.min(180000));
+    let analyzed_duration = duration.min(180_000);
+    let pcm = decode_clip_pcm_16k(tools, path, 0, analyzed_duration);
     if pcm.is_empty() {
         return Err(EditorError::io_error("无法解码候选配乐"));
     }
@@ -1917,19 +2111,21 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
         }
     }
     let climax_ms = (best_climax_idx as u64 * 250).min(duration);
-    // 节拍对齐循环点（避开曲首/曲尾淡入淡出边缘）
+    // 节拍对齐循环点（严格保证 loop_start_ms >= active_start_ms，避开曲首静音与曲尾淡出边缘）
     let beat_ms = bpm.map(|b| (60_000.0 / b).round() as u64).unwrap_or(500).max(250);
     let bar_ms = beat_ms * 4;
     let loop_start_ms = if duration > bar_ms * 3 {
-        bar_ms.min(duration / 6)
+        bar_ms.min(duration / 6).max(active_start_ms)
     } else {
-        0
+        active_start_ms
     };
-    let usable_bars = duration.saturating_sub(loop_start_ms + beat_ms) / bar_ms.max(1);
+    let tail_trim_ms = if duration > 20_000 { 2_500u64 } else { 500u64 };
+    let usable_end = duration.saturating_sub(tail_trim_ms).max(loop_start_ms + 1_000).min(duration);
+    let usable_bars = usable_end.saturating_sub(loop_start_ms) / bar_ms.max(1);
     let loop_end_ms = if usable_bars >= 2 {
-        (loop_start_ms + usable_bars * bar_ms).min(duration)
+        (loop_start_ms + usable_bars * bar_ms).min(usable_end)
     } else {
-        duration.saturating_sub(250).max(loop_start_ms + 500).min(duration)
+        usable_end
     };
     let name = path
         .file_stem()
@@ -1942,6 +2138,7 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
         path: key.0.clone(),
         name,
         duration,
+        analyzed_duration,
         bpm,
         peaks,
         energy,
@@ -1958,6 +2155,7 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
         mood_tags,
         is_diegetic_candidate,
         vocal_class: VocalClass::Instrumental,
+        root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
         bank_id: None,
         paired_bank_id: None,
         is_motif: false,
@@ -2075,14 +2273,33 @@ impl Track {
     }
 
     fn slice_continuity_and_max_hole_ms(&self, start_ms: u64, span_ms: u64) -> (f64, u64) {
+        self.slice_continuity_and_max_hole_ms_with_delicate(start_ms, span_ms, false)
+    }
+
+    fn slice_continuity_and_max_hole_ms_with_delicate(
+        &self,
+        start_ms: u64,
+        span_ms: u64,
+        delicate: bool,
+    ) -> (f64, u64) {
         if self.energy.is_empty() || span_ms == 0 {
             return (1.0, 0);
         }
+        // 严格限定在 analyzed_duration 内，绝不拿 179.75s 的单一末格伪造 3:00–4:00 连续性
+        let max_ms = self.analyzed_duration.max(250);
+        if start_ms >= max_ms {
+            return (0.0, span_ms);
+        }
+        let end_ms = start_ms.saturating_add(span_ms).min(max_ms);
         let lo = ((start_ms / 250) as usize).min(self.energy.len() - 1);
-        let hi = (start_ms.saturating_add(span_ms).div_ceil(250) as usize)
+        let hi = (end_ms.div_ceil(250) as usize)
             .max(lo + 1)
             .min(self.energy.len());
-        let floor_e = (self.energy_mean * 0.48).clamp(0.18, 0.30);
+        let floor_e = if delicate {
+            (self.energy_mean * 0.32).clamp(0.10, 0.22)
+        } else {
+            (self.energy_mean * 0.48).clamp(0.18, 0.30)
+        };
         let mut active_bins = 0usize;
         let mut cur_hole = 0usize;
         let mut max_hole = 0usize;
@@ -2102,9 +2319,9 @@ impl Track {
     }
 
     fn find_first_sustained_entry(&self, span_ms: u64) -> Option<u64> {
-        let fit_len = span_ms.min(self.duration);
-        let max_start = self
-            .duration
+        let cap_dur = self.analyzed_duration.min(self.duration);
+        let fit_len = span_ms.min(cap_dur);
+        let max_start = cap_dur
             .saturating_sub(fit_len)
             .max(self.active_start_ms);
         let start_bin = (self.active_start_ms / 250) as usize;
@@ -2213,12 +2430,13 @@ impl Track {
     }
 
     fn section_active_p75_dbfs(&self, start_ms: u64, duration_ms: u64) -> f64 {
-        if self.energy.is_empty() {
-            return -18.5;
+        if self.energy.is_empty() || start_ms >= self.analyzed_duration {
+            return (self.energy_mean * 36.0 - 45.0).clamp(-38.0, -8.0);
         }
         let s = (start_ms / 250) as usize;
         let e = start_ms
             .saturating_add(duration_ms)
+            .min(self.analyzed_duration)
             .div_ceil(250) as usize;
         let lo = s.min(self.energy.len().saturating_sub(1));
         let hi = e.max(lo + 1).min(self.energy.len());
@@ -2280,16 +2498,23 @@ fn choose(
 
 fn enrich_track_from_library(t: &mut Track, entry: &SoundAssetEntry) {
     t.name = entry.title.clone();
+    t.is_diegetic_candidate = looks_like_diegetic_track_name(&t.name);
     t.vocal_class = entry.vocal_class;
-    t.active_start_ms = entry.active_start_ms;
-    if entry.chorus_entry_ms > 0 {
-        t.chorus_entry_ms = entry.chorus_entry_ms;
-    }
-    if entry.pre_chorus_ms > 0 {
-        t.pre_chorus_ms = entry.pre_chorus_ms;
-    }
-    if !entry.entries_ms.is_empty() {
-        t.entries_ms = entry.entries_ms.clone();
+    t.root_policy = entry.root_policy;
+    // 仅当音库探测算法版本最新且非零时才复用，绝不用旧版/未探测的 0ms 覆盖新鲜 K-weighted 计算
+    if entry.probed && entry.probe_version == sound_library::CURRENT_PROBE_VERSION {
+        if entry.active_start_ms > t.active_start_ms && entry.active_start_ms + 3_000 < t.duration {
+            t.active_start_ms = entry.active_start_ms;
+        }
+        if entry.chorus_entry_ms > t.active_start_ms {
+            t.chorus_entry_ms = entry.chorus_entry_ms;
+        }
+        if entry.pre_chorus_ms > t.active_start_ms {
+            t.pre_chorus_ms = entry.pre_chorus_ms;
+        }
+        if entry.entries_ms.len() > t.entries_ms.len() {
+            t.entries_ms = entry.entries_ms.clone();
+        }
     }
     t.bank_id = Some(entry.bank_id);
     t.paired_bank_id = entry.paired_bank_id;
@@ -2325,6 +2550,7 @@ fn choose_diverse(
         SongWindowKind::StandardScene,
         0.25,
         &HashSet::new(),
+        None,
         None,
     )
 }
@@ -2370,15 +2596,23 @@ fn choose_diverse_routed(
     speech_ratio: f64,
     cooldown_paths: &HashSet<String>,
     impact_offset_ms: Option<u64>,
+    era_hint: Option<&str>,
 ) -> Option<(usize, u64, &'static str)> {
     if scene.profile.id == "silence" || pool.is_empty() {
         return None;
     }
-    let has_inst = pool.iter().any(|t| t.vocal_class == VocalClass::Instrumental);
     let has_non_diegetic_tracks = pool.iter().any(|t| !t.is_diegetic_candidate);
+    let has_auto_tracks = pool
+        .iter()
+        .any(|t| t.root_policy == sound_library::LibraryRootPolicy::AutoAndManual);
     let is_light_mood = matches!(scene.profile.id, "lively" | "daily" | "quiet")
         || (script.is_some_and(|s| s.edit_genre == "comedy")
-            && !matches!(scene.profile.id, "ambush" | "chase" | "standoff" | "suspense"));
+            && !matches!(scene.profile.id, "ambush" | "chase" | "standoff" | "suspense" | "lament" | "vigilance"));
+    let is_dark_or_tense = matches!(
+        scene.profile.id,
+        "ambush" | "chase" | "standoff" | "suspense" | "vigilance" | "lament"
+    );
+    let is_delicate_mood = matches!(scene.profile.id, "quiet" | "lament" | "suspense");
     let is_sad_or_dark = |t: &Track| -> bool {
         let ln = t.name.to_lowercase();
         t.mood_tags.iter().any(|tag| tag == "lament")
@@ -2389,7 +2623,16 @@ fn choose_diverse_routed(
             .iter()
             .any(|kw| ln.contains(kw))
     };
+    let is_cheerful_track = |t: &Track| -> bool {
+        let ln = t.name.to_lowercase();
+        (t.mood_tags.iter().any(|tag| tag == "lively")
+            && !t.mood_tags.iter().any(|tag| matches!(tag.as_str(), "suspense" | "ambush" | "standoff" | "chase" | "lament")))
+            || ["轻快", "欢快", "搞笑", "喜剧", "吃肉肉", "小甜曲", "playful", "comedy", "happy"]
+                .iter()
+                .any(|kw| ln.contains(kw))
+    };
     let has_non_sad_tracks = pool.iter().any(|t| !is_sad_or_dark(t));
+    let has_non_cheerful_tracks = pool.iter().any(|t| !is_cheerful_track(t));
     let has_full_length_ost = pool
         .iter()
         .any(|x| !x.is_official_fallback && x.duration >= 55_000 && x.sustained_continuity >= 0.72);
@@ -2411,18 +2654,26 @@ fn choose_diverse_routed(
     let mut low = f64::MAX;
 
     for (i, t) in pool.iter().enumerate() {
-        // 人声歌曲与对白密度防火墙：
-        // - 仅纯器乐模式：硬拦截全部人声歌曲；
-        // - 密集对白窗口：硬拦截中文唱词歌曲（若 speech_ratio > 0.42 连外语歌也拦截）
-        if has_inst && t.vocal_class.is_vocal() {
+        // 人声歌曲与高光策略防火墙（InstrumentalOnly 绝对硬拦截，即使池中暂无纯器乐也不偷偷放行人声）
+        if t.vocal_class.is_vocal() {
             if vocal_policy == VocalPolicy::InstrumentalOnly {
                 continue;
             }
-            if song_window == SongWindowKind::DenseDialogue
-                && (t.vocal_class == VocalClass::VocalChinese || speech_ratio > 0.42)
+            if matches!(song_window, SongWindowKind::DenseDialogue | SongWindowKind::StandardScene)
+                && (t.vocal_class == VocalClass::VocalChinese || speech_ratio > 0.35)
             {
                 continue;
             }
+        }
+        // HighlightAndManualOnly 目录严禁泄露到普通对白/背景铺底
+        if has_auto_tracks
+            && t.root_policy == sound_library::LibraryRootPolicy::HighlightAndManualOnly
+            && !matches!(
+                song_window,
+                SongWindowKind::CliffhangerHook | SongWindowKind::EmotionalMontage
+            )
+        {
+            continue;
         }
 
         let low_name = t.name.to_lowercase();
@@ -2443,7 +2694,7 @@ fn choose_diverse_routed(
                 SongWindowKind::CliffhangerHook | SongWindowKind::EmotionalMontage
             )
             && t.chorus_entry_ms > t.active_start_ms
-            && t.chorus_entry_ms + 3_000 <= t.duration
+            && t.chorus_entry_ms + 8_000 <= t.duration
         {
             off = t.chorus_entry_ms;
         }
@@ -2463,17 +2714,19 @@ fn choose_diverse_routed(
             0.68 + ((duration.saturating_sub(t.duration)) as f64 / duration.max(1) as f64).clamp(0.0, 0.52)
         };
         let bumper_or_sparse_pen = if has_full_length_ost {
-            let (slice_cont, slice_hole_ms) = if duration >= 18_000 && !t.vocal_class.is_vocal() {
-                t.slice_continuity_and_max_hole_ms(off, duration)
+            let (slice_cont, slice_hole_ms) = if duration >= 18_000 {
+                t.slice_continuity_and_max_hole_ms_with_delicate(off, duration, is_delicate_mood)
             } else {
                 (t.sustained_continuity, 0)
             };
-            let sparse = if slice_cont < 0.82 {
-                (0.82 - slice_cont) * 5.5
+            let min_cont = if is_delicate_mood { 0.72 } else { 0.82 };
+            let hole_limit = if is_delicate_mood { 2_250 } else { 1_250 };
+            let sparse = if slice_cont < min_cont {
+                (min_cont - slice_cont) * 4.5
             } else {
                 0.0
-            } + if slice_hole_ms > 1_250 {
-                ((slice_hole_ms - 1_250) as f64 / 1_000.0).min(3.5) * 0.85
+            } + if slice_hole_ms > hole_limit {
+                ((slice_hole_ms - hole_limit) as f64 / 1_000.0).min(3.0) * 0.75
             } else {
                 0.0
             };
@@ -2489,6 +2742,25 @@ fn choose_diverse_routed(
             sparse + bumper
         } else {
             0.0
+        };
+        // 时代强隔离惩罚：杜绝现代剧混入古装宫廷 OST，也杜绝古装剧混入现代电音/流行歌曲
+        let era_penalty = match era_hint {
+            Some("modern")
+                if t.era.as_deref() == Some("guzhuang") || looks_like_ancient_track_name(&t.name) =>
+            {
+                12.0
+            }
+            Some("guzhuang")
+                if t.era.as_deref() == Some("modern") || looks_like_modern_pop_track_name(&t.name) =>
+            {
+                12.0
+            }
+            Some("period")
+                if t.era.as_deref() == Some("guzhuang") && looks_like_ancient_track_name(&t.name) =>
+            {
+                8.0
+            }
+            _ => 0.0,
         };
 
         // 声音分层强隔离：剧情内舞曲优先给剧情内音乐段，严禁强套到悬疑/恐怖/危机/反转剧情 BGM！
@@ -2546,7 +2818,9 @@ fn choose_diverse_routed(
 
         let tag_hit = if t.mood_tags.iter().any(|tag| tag == scene.profile.id) { 1u32 } else { 0 };
         let match_bonus = (exact_match + func_match + tag_hit).min(6) as f64 * 0.48;
-        let polarity_penalty = if is_light_mood && has_non_sad_tracks && is_sad_or_dark(t) {
+        let polarity_penalty = if (is_light_mood && has_non_sad_tracks && is_sad_or_dark(t))
+            || (is_dark_or_tense && has_non_cheerful_tracks && is_cheerful_track(t))
+        {
             8.0
         } else {
             0.0
@@ -2555,6 +2829,7 @@ fn choose_diverse_routed(
             + err
             + short_pen
             + bumper_or_sparse_pen
+            + era_penalty
             + role_adj
             + vocal_adj
             + continuity_adj
@@ -2637,22 +2912,58 @@ fn mood_family(profile_id: &str) -> u8 {
     }
 }
 
-/// 将相邻剧情节拍合并为 45–95s 完整整曲宏观乐章（1–3 首贯穿全集），并桥接自动密度裁切的短气口。
+/// 将相邻剧情节拍合并为 45–95s 完整整曲宏观乐章（1–3 首贯穿全集），
+/// 严格隔离情绪家族（悲伤/抒情 Family 3 绝不与危机/高燃 Family 1/2 混并）、
+/// 绝不跨越 `time_jumps` / `DiegeticMusic` / 剧本显式留白 / 受保护高光歌曲窗口。
+#[cfg(test)]
 fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<PlannedEpisodeScene> {
+    merge_scenes_into_musical_movements_with_guards(scenes, &[], &HashSet::new())
+}
+
+pub(crate) fn merge_scenes_into_musical_movements_with_guards(
+    scenes: &[PlannedEpisodeScene],
+    time_jump_cuts: &[u64],
+    protected_indices: &HashSet<usize>,
+) -> Vec<PlannedEpisodeScene> {
+    let crosses_time_jump = |a_end: u64, b_start: u64| -> bool {
+        time_jump_cuts
+            .iter()
+            .any(|&cut| cut >= a_end.saturating_sub(250) && cut <= b_start.saturating_add(250))
+    };
+    let families_compatible = |a_id: &str, b_id: &str| -> bool {
+        let fa = mood_family(a_id);
+        let fb = mood_family(b_id);
+        match (fa, fb) {
+            (0, _) | (_, 0) => false,
+            (1 | 2, 1 | 2) => true,
+            (3, 3) => true,
+            (4, 4) => true,
+            _ => false,
+        }
+    };
+    let is_explicit_pause = |s: &PlannedEpisodeScene| -> bool {
+        s.silence_reason.starts_with("剧本显式")
+    };
+
     let mut bridged = scenes.to_vec();
     for k in 0..bridged.len().saturating_sub(1) {
-        let same_polarity = (mood_family(bridged[k].profile.id) == 4)
-            == (mood_family(bridged[k + 1].profile.id) == 4);
+        if crosses_time_jump(bridged[k].end_ms, bridged[k + 1].start_ms)
+            || protected_indices.contains(&k)
+            || protected_indices.contains(&(k + 1))
+        {
+            continue;
+        }
         if bridged[k].sound_role == SoundRole::DramaticBgm
             && bridged[k + 1].sound_role == SoundRole::DramaticBgm
             && bridged[k].profile.id != "silence"
             && bridged[k + 1].profile.id != "silence"
-            && same_polarity
+            && families_compatible(bridged[k].profile.id, bridged[k + 1].profile.id)
             && bridged[k].end_ms == bridged[k + 1].start_ms
             && bridged[k + 1].local_silence_head_ms == 0
             && bridged[k].local_silence_tail_ms > 0
             && bridged[k].local_silence_tail_ms <= 3_500
             && bridged[k].silence_reason.starts_with("按「")
+            && !is_explicit_pause(&bridged[k])
         {
             bridged[k].music_end_ms = bridged[k].end_ms;
             bridged[k].local_silence_tail_ms = 0;
@@ -2660,6 +2971,16 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
         }
     }
 
+    let fold_title = |a: &str, b: &str| -> String {
+        let first = a.split(" → ").next().unwrap_or(a);
+        let last = b.split(" → ").last().unwrap_or(b);
+        let s = if first == last {
+            first.to_string()
+        } else {
+            format!("{first} → {last}")
+        };
+        s.chars().take(72).collect()
+    };
     let fold_into = |cur: &mut PlannedEpisodeScene, sc: &PlannedEpisodeScene| {
         let cur_span = cur.music_end_ms.saturating_sub(cur.music_start_ms);
         let next_span = sc.music_end_ms.saturating_sub(sc.music_start_ms);
@@ -2667,7 +2988,7 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
         cur.music_end_ms = sc.music_end_ms;
         cur.local_silence_tail_ms = sc.local_silence_tail_ms;
         cur.rectified |= sc.rectified;
-        cur.title = format!("{} → {}", cur.title, sc.title);
+        cur.title = fold_title(&cur.title, &sc.title);
         if sc.intensity_ref > cur.intensity_ref.saturating_add(6)
             || (next_span > cur_span && sc.intensity_ref >= cur.intensity_ref)
         {
@@ -2683,14 +3004,41 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
             && a.profile.id != "silence"
             && b.profile.id != "silence"
             && a.music_end_ms == b.music_start_ms
-            && (mood_family(a.profile.id) == 4) == (mood_family(b.profile.id) == 4)
+            && !is_explicit_pause(a)
+            && !is_explicit_pause(b)
+            && !crosses_time_jump(a.end_ms, b.start_ms)
+            && families_compatible(a.profile.id, b.profile.id)
+    };
+    // 二次孤立短乐段收口专用：温情 `quiet` 与低强度 `lament`(<72) 绝不与危机/动作混并，
+    // 仅允许高强度悲壮转折 `lament`(>=72) 并入相邻 Family 1/2 戏剧乐章避免 12s 碎切。
+    let compat_short_fold = |a: &PlannedEpisodeScene, b: &PlannedEpisodeScene| -> bool {
+        if compat(a, b) {
+            return true;
+        }
+        let base_ok = a.sound_role == SoundRole::DramaticBgm
+            && b.sound_role == SoundRole::DramaticBgm
+            && a.profile.id != "silence"
+            && b.profile.id != "silence"
+            && a.music_end_ms == b.music_start_ms
+            && !is_explicit_pause(a)
+            && !is_explicit_pause(b)
+            && !crosses_time_jump(a.end_ms, b.start_ms);
+        if !base_ok {
+            return false;
+        }
+        let is_intense_tragic = |s: &PlannedEpisodeScene| s.profile.id == "lament" && s.intensity_ref >= 72;
+        let is_dramatic_12 = |s: &PlannedEpisodeScene| matches!(mood_family(s.profile.id), 1 | 2);
+        (is_intense_tragic(a) && is_dramatic_12(b)) || (is_dramatic_12(a) && is_intense_tragic(b))
     };
 
     let total_end = bridged.last().map_or(0, |s| s.end_ms);
     let mut movements: Vec<PlannedEpisodeScene> = Vec::with_capacity(bridged.len());
-    for sc in &bridged {
+    let mut movement_protected: Vec<bool> = Vec::with_capacity(bridged.len());
+    for (idx, sc) in bridged.iter().enumerate() {
+        let cur_prot = protected_indices.contains(&idx);
         let should_merge = if let Some(cur) = movements.last() {
-            if !compat(cur, sc) {
+            let prev_prot = movement_protected.last().copied().unwrap_or(false);
+            if cur_prot || prev_prot || !compat(cur, sc) {
                 false
             } else {
                 let cur_span = cur.music_end_ms.saturating_sub(cur.music_start_ms);
@@ -2698,10 +3046,10 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
                 let combined = cur_span.saturating_add(next_span);
                 let remaining_after_cur = total_end.saturating_sub(cur.music_end_ms);
                 let major_turn = mood_family(cur.profile.id) != mood_family(sc.profile.id)
-                    && sc.intensity_ref >= 84;
-                let start_new_act = cur_span >= 44_000
-                    && remaining_after_cur >= 34_000
-                    && (combined > 92_000 || major_turn);
+                    && ((sc.intensity_ref >= 78 && sc.intensity_ref >= cur.intensity_ref.saturating_add(12))
+                        || (cur.intensity_ref >= 78 && cur.intensity_ref >= sc.intensity_ref.saturating_add(18)));
+                let start_new_act = (cur_span >= 40_000 && remaining_after_cur >= 30_000 && combined > 92_000)
+                    || (major_turn && cur_span >= 24_000 && next_span >= 24_000 && remaining_after_cur >= 24_000);
                 !start_new_act && combined <= 96_000
             }
         } else {
@@ -2711,25 +3059,29 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
             fold_into(movements.last_mut().unwrap(), sc);
         } else {
             movements.push(sc.clone());
+            movement_protected.push(cur_prot);
         }
     }
-    // 二次收口：任何 < 24s 的孤立短乐段优先并入相邻较短的同极性乐章（≤ 110s）
+    // 二次收口：任何 < 24s 的非受保护孤立短乐段优先并入相邻较短的兼容乐章（≤ 110s）
     let mut i = 0usize;
     while i < movements.len() {
         let span = movements[i].music_end_ms.saturating_sub(movements[i].music_start_ms);
-        if movements[i].sound_role == SoundRole::DramaticBgm
+        if !movement_protected[i]
+            && movements[i].sound_role == SoundRole::DramaticBgm
             && movements[i].profile.id != "silence"
             && span < 24_000
         {
             let can_prev = i > 0
-                && compat(&movements[i - 1], &movements[i])
+                && !movement_protected[i - 1]
+                && compat_short_fold(&movements[i - 1], &movements[i])
                 && movements[i - 1]
                     .music_end_ms
                     .saturating_sub(movements[i - 1].music_start_ms)
                     + span
                     <= 110_000;
             let can_next = i + 1 < movements.len()
-                && compat(&movements[i], &movements[i + 1])
+                && !movement_protected[i + 1]
+                && compat_short_fold(&movements[i], &movements[i + 1])
                 && movements[i + 1]
                     .music_end_ms
                     .saturating_sub(movements[i + 1].music_start_ms)
@@ -2749,6 +3101,7 @@ fn merge_scenes_into_musical_movements(scenes: &[PlannedEpisodeScene]) -> Vec<Pl
                 }
             };
             let cur = movements.remove(i);
+            movement_protected.remove(i);
             if pick_prev {
                 fold_into(&mut movements[i - 1], &cur);
                 i = i.saturating_sub(1);
@@ -2791,13 +3144,16 @@ pub fn plan(
         params["vocal_policy"].as_str(),
         p.audio_mix.vocal_policy.as_deref(),
     );
+    // 双兼容 CLI `series_key` 与 RPC/MCP `series_id`
     let series_id = params["series_id"]
         .as_str()
+        .or_else(|| params["series_key"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let episode_index = params["episode_index"]
         .as_u64()
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
         .unwrap_or(1);
     let continue_tail = params["continue_tail"].as_bool().unwrap_or(false);
     let ledger = series_id.and_then(|sid| {
@@ -2828,18 +3184,13 @@ pub fn plan(
         }
         v
     };
-    let era_hint: Option<&str> = script.and_then(|sc| {
-        let g = format!("{} {}", sc.genre, sc.tone).to_lowercase();
-        if ["古装", "仙侠", "修仙", "古风", "宫廷", "武侠", "宅斗"].iter().any(|k| g.contains(k)) {
-            Some("guzhuang")
-        } else if ["年代", "民国", "乡村", "谍战"].iter().any(|k| g.contains(k)) {
-            Some("period")
-        } else if ["现代", "都市", "总裁", "豪门"].iter().any(|k| g.contains(k)) {
-            Some("modern")
-        } else {
-            None
-        }
-    });
+    let era_hint: Option<&str> = infer_era_hint(p, script);
+    let rotation_seed: u64 = {
+        use sha2::{Digest, Sha256};
+        let key = format!("{}:{}:{episode_index}", p.project_id, series_id.unwrap_or(""));
+        let h = Sha256::digest(key.as_bytes());
+        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+    };
 
     let spoken = Ducking::analyze(p, tools)?;
     let mut paths = Vec::new();
@@ -2854,19 +3205,41 @@ pub fn plan(
         }
         explicit_paths = !paths.is_empty();
     }
+    let has_script_ctx = script.is_some();
+    let vocal_policy = if vocal_policy == VocalPolicy::Auto
+        && !has_script_ctx
+        && p.subtitles.is_empty()
+        && !explicit_paths
+    {
+        VocalPolicy::InstrumentalOnly
+    } else {
+        vocal_policy
+    };
     let strict_paths = params["strict_paths"].as_bool().unwrap_or(false);
     let mut library_meta_by_path: HashMap<String, SoundAssetEntry> = HashMap::new();
     if !strict_paths {
-        // 优先从持久化本地音库中按需预筛最多 36 首多元纯器乐 + 高光歌曲（突破旧 24 首限制）
+        // 若用户显式传入 music_dir，优先使用指定目录而非被全局音库静默忽略
         if !explicit_paths {
+            if let Some(dir) = params["music_dir"].as_str().filter(|s| !s.trim().is_empty()) {
+                let search_dirs = vec![
+                    std::path::PathBuf::from(dir).join("配乐素材"),
+                    std::path::PathBuf::from(dir),
+                ];
+                paths.extend(discover_local_music_paths(&search_dirs));
+            }
+        }
+        // 优先从持久化本地音库中按时代/冷却/轮换种子预筛最多 36 首多元纯器乐 + 高光歌曲
+        if !explicit_paths && paths.is_empty() {
             if let Ok(root) = super::model::editor_data_root() {
-                let lib_entries = sound_library::select_pool_for_episode_at(
+                let lib_entries = sound_library::select_pool_for_episode_at_with_context(
                     &root,
                     tools,
                     &needed_profiles,
                     era_hint,
                     vocal_policy != VocalPolicy::InstrumentalOnly,
                     36,
+                    rotation_seed,
+                    &cooldown_paths,
                 );
                 for entry in lib_entries {
                     if Path::new(&entry.path).is_file() {
@@ -2892,17 +3265,19 @@ pub fn plan(
                 }
             }
         }
-        // 兼容旧 music-library 目录兜底
-        if paths.len() < 12 {
-            let mut search_dirs = Vec::new();
-            if let Some(dir) = params["music_dir"].as_str().filter(|s| !s.trim().is_empty()) {
-                search_dirs.push(std::path::PathBuf::from(dir).join("配乐素材"));
-                search_dirs.push(std::path::PathBuf::from(dir));
+        // 若需要跨集续接且上集尾音曲目不在池中，显式补入候选池
+        if continue_tail {
+            if let Some(ref prev_tail) = ledger.as_ref().and_then(|l| l.tail.as_ref()) {
+                if episode_index > prev_tail.episode_index && Path::new(&prev_tail.path).is_file() {
+                    paths.push(prev_tail.path.clone());
+                }
             }
+        }
+        // 兼容旧 music-library 目录兜底（仅当显式传入路径不足或未挂载全局音库）
+        if paths.len() < 12 && !explicit_paths {
             if let Ok(root) = super::model::editor_data_root() {
-                search_dirs.push(root.join("music-library"));
+                paths.extend(discover_local_music_paths(&[root.join("music-library")]));
             }
-            paths.extend(discover_local_music_paths(&search_dirs));
         }
     }
     let mut seen = HashSet::new();
@@ -2913,8 +3288,16 @@ pub fn plan(
     }
 
     let mut pool = Vec::new();
+    let mut skipped_corrupt_tracks = 0usize;
     for path in &paths {
-        let mut track = inspect_track(tools, Path::new(path))?;
+        // 单首损坏或 <1s 文件跳过而不中断整集配乐规划
+        let mut track = match inspect_track(tools, Path::new(path)) {
+            Ok(t) => t,
+            Err(_) => {
+                skipped_corrupt_tracks += 1;
+                continue;
+            }
+        };
         if let Some(meta) = library_meta_by_path.get(path) {
             enrich_track_from_library(&mut track, meta);
         }
@@ -2923,17 +3306,47 @@ pub fn plan(
             .iter()
             .find(|c| c.track_id == "a3" && c.path == *path && !c.label.trim().is_empty())
         {
-            track.name = clip.label.clone();
-            if clip.stem_origin.as_deref().is_some_and(|s| s.starts_with("diegetic_music"))
-                || looks_like_diegetic_track_name(&track.name)
-            {
+            // 仅当未从音库拿到元数据时回退 clip 标签，避免用户重命名抹掉曲库情绪词
+            if !library_meta_by_path.contains_key(path) {
+                track.name = clip.label.clone();
+            }
+            if clip.stem_origin.as_deref().is_some_and(|s| s.starts_with("diegetic_music")) {
                 track.is_diegetic_candidate = true;
             }
         }
         pool.push(track);
     }
+    let _ = skipped_corrupt_tracks;
 
-    let movement_scenes = merge_scenes_into_musical_movements(&planned_scenes);
+    // 关键修复：先用未桥接的原始语音区间识别受保护高光歌曲窗口，再做宏观乐章合并，
+    // 既杜绝合并稀释对白占比误杀高光歌曲，又彻底根除 music_bridge_gap_ms 写回导致的二次运行不幂等。
+    let last_raw_active = planned_scenes
+        .iter()
+        .rposition(|sc| sc.profile.id != "silence" && sc.music_end_ms > sc.music_start_ms);
+    let mut protected_highlights: HashSet<usize> = HashSet::new();
+    for (idx, sc) in planned_scenes.iter().enumerate() {
+        let (wk, _, _, _) = classify_song_window(
+            sc,
+            &spoken.raw_spans,
+            &spoken.system_spans,
+            Some(idx) == last_raw_active,
+        );
+        if matches!(
+            wk,
+            SongWindowKind::CliffhangerHook | SongWindowKind::EmotionalMontage
+        ) {
+            protected_highlights.insert(idx);
+        }
+    }
+    let jump_cuts: Vec<u64> = p.time_jump_shifts_ms().into_iter().map(|(c, _)| c).collect();
+    let movement_scenes = merge_scenes_into_musical_movements_with_guards(
+        &planned_scenes,
+        &jump_cuts,
+        &protected_highlights,
+    );
+    let first_active_scene_idx = movement_scenes
+        .iter()
+        .position(|sc| sc.profile.id != "silence" && sc.music_end_ms > sc.music_start_ms);
     let last_active_scene_idx = movement_scenes
         .iter()
         .rposition(|sc| sc.profile.id != "silence" && sc.music_end_ms > sc.music_start_ms);
@@ -2946,22 +3359,23 @@ pub fn plan(
         .unwrap_or_default();
     let mut rows = vec![];
     let mut clips: Vec<AudioClip> = Vec::new();
+    let mut twin_vocal_seams: HashSet<u64> = HashSet::new();
     let mut prev: Option<(usize, u64, &'static str)> = None;
     let mut used_moods_by_track: HashMap<usize, HashSet<&'static str>> = HashMap::new();
     let mut track_scene_counts: HashMap<usize, usize> = HashMap::new();
     let mut matched_moods: Vec<Value> = Vec::new();
     let mut missing_moods: Vec<Value> = Vec::new();
     let mut missing_seen: HashSet<String> = HashSet::new();
-    let mut rectified_count = 0usize;
+    let rectified_count = planned_scenes.iter().filter(|sc| sc.rectified).count();
 
     for (sc_idx, sc) in movement_scenes.iter().enumerate() {
-        if sc.rectified {
-            rectified_count += 1;
+        if sc.profile.id == "silence" {
+            prev = None;
         }
         let (song_window, speech_ratio, last_speech_end_ms, _tail_unspoken_ms) =
             classify_song_window(
                 sc,
-                &spoken.spans,
+                &spoken.raw_spans,
                 &spoken.system_spans,
                 Some(sc_idx) == last_active_scene_idx,
             );
@@ -2982,13 +3396,22 @@ pub fn plan(
                 speech_ratio,
                 &cooldown_paths,
                 impact_off,
+                era_hint,
             );
-            // 跨集尾音续接：若显式要求 continue_tail 且首段情绪与上集片尾一致，从上集 offset 续播
-            if continue_tail && sc_idx == 0 {
+            // 跨集尾音续接：匹配首个非静音段、验证集号递增且严守人声防火墙
+            if continue_tail && Some(sc_idx) == first_active_scene_idx {
                 if let Some(ref prev_tail) = ledger.as_ref().and_then(|l| l.tail.as_ref()) {
-                    if prev_tail.profile_id == sc.profile.id {
+                    if episode_index > prev_tail.episode_index
+                        && prev_tail.profile_id == sc.profile.id
+                    {
                         if let Some(ti) = pool.iter().position(|t| t.path == prev_tail.path) {
-                            if prev_tail.end_source_offset_ms + 3_000 < pool[ti].duration {
+                            let vocal_ok = !pool[ti].vocal_class.is_vocal()
+                                || (vocal_policy != VocalPolicy::InstrumentalOnly
+                                    && !matches!(
+                                        song_window,
+                                        SongWindowKind::DenseDialogue | SongWindowKind::StandardScene
+                                    ));
+                            if vocal_ok && prev_tail.end_source_offset_ms + 3_000 < pool[ti].duration {
                                 chosen = Some((ti, prev_tail.end_source_offset_ms, "continuity"));
                             }
                         }
@@ -2999,16 +3422,30 @@ pub fn plan(
             let mut seg_idx = 0usize;
             if let Some((idx, mut first_source_in, match_quality)) = chosen {
                 let t = &pool[idx];
-                // 集尾钩子配歌曲 + 伴奏双胞胎时：前段台词铺伴奏，台词落音切入副歌人声版！
+                // 集尾钩子配歌曲 + 伴奏双胞胎时：前段台词循环铺满伴奏，台词落音后再切入副歌人声版！
                 if song_window == SongWindowKind::CliffhangerHook && t.vocal_class.is_vocal() {
                     if let Some(last_sp) = last_speech_end_ms {
                         let lead_ms = last_sp.saturating_sub(sc.music_start_ms);
                         if lead_ms >= 3_500 && last_sp + 2_500 <= sc.music_end_ms {
                             if let Some(twin_bank) = t.paired_bank_id {
                                 if let Some(twin) = pool.iter().find(|c| c.bank_id == Some(twin_bank)) {
-                                    let inst_dur = lead_ms.min(twin.duration.saturating_sub(twin.active_start_ms));
-                                    if inst_dur >= 1_500 && clips.len() < MAX_TRACK_CLIPS {
-                                        let id = stable_uuid(&p.project_id, &format!("story:{at}:twin"));
+                                    let mut rem_lead = lead_ms;
+                                    let mut twin_seg = 0usize;
+                                    while rem_lead >= 1_200 && clips.len() < MAX_TRACK_CLIPS {
+                                        let src_in = if twin_seg == 0 {
+                                            twin.active_start_ms
+                                        } else {
+                                            twin.loop_start_ms.max(twin.active_start_ms)
+                                        };
+                                        let avail = twin.duration.saturating_sub(src_in);
+                                        if avail < 500 {
+                                            break;
+                                        }
+                                        let inst_dur = rem_lead.min(avail);
+                                        let id = stable_uuid(
+                                            &p.project_id,
+                                            &format!("story:{}:{at}:twin{twin_seg}", p.revision),
+                                        );
                                         clips.push(AudioClip {
                                             clip_id: id,
                                             track_id: "a3".into(),
@@ -3016,14 +3453,14 @@ pub fn plan(
                                             label: twin.name.clone(),
                                             start_ms: at,
                                             duration_ms: inst_dur,
-                                            source_in_ms: twin.active_start_ms,
+                                            source_in_ms: src_in,
                                             source_duration_ms: twin.duration,
                                             speed: 1.,
                                             volume: 0.68,
                                             muted: false,
                                             locked: false,
-                                            fade_in_ms: 260.min(inst_dur / 4),
-                                            fade_out_ms: 300.min(inst_dur / 4),
+                                            fade_in_ms: if twin_seg == 0 { 260.min(inst_dur / 4) } else { 180.min(inst_dur / 4) },
+                                            fade_out_ms: 280.min(inst_dur / 4),
                                             gain_points: Vec::new(),
                                             subtitle_cue_id: None,
                                             voice_name: None,
@@ -3032,24 +3469,31 @@ pub fn plan(
                                             waveform_peaks: twin.peaks.clone(),
                                         });
                                         at += inst_dur;
+                                        rem_lead = rem_lead.saturating_sub(inst_dur);
+                                        twin_seg += 1;
+                                    }
+                                    if twin_seg > 0 {
+                                        twin_vocal_seams.insert(at);
                                         first_source_in = t.chorus_entry_ms.max(t.active_start_ms);
                                     }
                                 }
-                            } else if t.chorus_entry_ms > lead_ms && lead_ms >= 1_000 {
-                                first_source_in = t.chorus_entry_ms - lead_ms;
+                            } else if t.chorus_entry_ms > lead_ms {
+                                first_source_in = t.chorus_entry_ms.saturating_sub(lead_ms).max(t.active_start_ms);
                             }
                         }
                     }
                 }
                 while at < sc.music_end_ms {
                     let remaining = sc.music_end_ms - at;
-                    // 同场次循环收尾不足 1.8s 时，优先延长上一段的源音频尾音，避免生成生硬短碎段
                     if seg_idx > 0 && remaining < 1_800 {
                         if let Some(last_clip) = clips.last_mut() {
                             if last_clip.source_in_ms + last_clip.duration_ms + remaining
                                 <= last_clip.source_duration_ms
                             {
                                 last_clip.duration_ms += remaining;
+                                if sc.local_silence_tail_ms > 0 {
+                                    last_clip.fade_out_ms = 180.min(last_clip.duration_ms / 4);
+                                }
                                 if let Some(last_pick) = picks.last_mut() {
                                     last_pick["duration_ms"] = json!(last_clip.duration_ms);
                                 }
@@ -3060,18 +3504,19 @@ pub fn plan(
                             break;
                         }
                     }
-                    // 同一场次内保持同一首曲目连贯循环，不在场中突然切歌
                     let source_in = if seg_idx == 0 {
                         first_source_in
                     } else if t.loop_end_ms > t.loop_start_ms + 1_000 {
-                        t.loop_start_ms
+                        t.loop_start_ms.max(t.active_start_ms)
                     } else {
-                        0
+                        t.active_start_ms
                     };
-                    let avail_dur = if seg_idx > 0 && t.loop_end_ms > source_in {
+                    // 若该段后续仍需循环，则在 loop_end_ms 处切环（跳过曲尾自然淡出静音区）
+                    let avail_to_end = t.duration.saturating_sub(source_in);
+                    let avail_dur = if remaining > avail_to_end && t.loop_end_ms > source_in + 1_000 {
                         t.loop_end_ms - source_in
                     } else {
-                        t.duration.saturating_sub(source_in)
+                        avail_to_end
                     };
                     let duration = remaining.min(avail_dur);
                     if duration < 40 {
@@ -3081,7 +3526,6 @@ pub fn plan(
                         return Err(EditorError::track_clip_limit("a3", clips.len() + 1));
                     }
                     let id = stable_uuid(&p.project_id, &format!("story:{}:{at}:{idx}", p.revision));
-                    // 情绪强度参考值(0..100)映射为平衡的片段相对增益，并按实际截取乐段 P75 活跃响度配平底床
                     let base_vol = if sc.sound_role == SoundRole::DiegeticMusic {
                         (0.76 + (f64::from(sc.intensity_ref) / 100.0) * 0.16).clamp(0.72, 0.94)
                     } else {
@@ -3101,24 +3545,37 @@ pub fn plan(
                     } else {
                         420.min(duration / 4)
                     };
-                    // 若原视频疑似自带音乐且与本段剧情 BGM 重叠，自动在重叠区间压低 A3 包络防双曲打架
+                    // 若原视频疑似自带音乐且与本段剧情 BGM 重叠，先合并近邻区间再生成平滑避让包络（防 t=0 被吞 / 尖峰 / 尾端锁死）
                     let mut conflict_gain_points: Vec<super::model::GainPoint> = Vec::new();
                     if sc.sound_role == SoundRole::DramaticBgm && !original_music_spans.is_empty() {
                         let c_end = at + duration;
+                        let mut raw_ov: Vec<(u64, u64)> = original_music_spans
+                            .iter()
+                            .copied()
+                            .filter_map(|(os, oe)| {
+                                let lo = at.max(os);
+                                let hi = c_end.min(oe);
+                                (hi > lo.saturating_add(500)).then_some((lo - at, hi - at))
+                            })
+                            .collect();
+                        raw_ov.sort_by_key(|v| v.0);
                         let mut overlaps: Vec<(u64, u64)> = Vec::new();
-                        for &(os, oe) in &original_music_spans {
-                            let lo = at.max(os);
-                            let hi = c_end.min(oe);
-                            if hi > lo.saturating_add(500) {
-                                overlaps.push((lo - at, hi - at));
+                        for (rs, re) in raw_ov {
+                            if let Some(last) = overlaps.last_mut().filter(|v| rs <= v.1.saturating_add(600)) {
+                                last.1 = last.1.max(re);
+                            } else {
+                                overlaps.push((rs, re));
                             }
                         }
                         if !overlaps.is_empty() {
-                            let mut pts: Vec<(u64, f64)> = vec![(0, 1.0)];
+                            let mut pts: Vec<(u64, f64)> = Vec::new();
+                            if overlaps[0].0 > 0 {
+                                pts.push((0, 1.0));
+                            }
                             for (rs, re) in overlaps {
                                 let ramp_in = rs.saturating_sub(250);
                                 let ramp_out = (re + 300).min(duration);
-                                if ramp_in > 0 {
+                                if ramp_in > 0 && pts.last().is_none_or(|p| ramp_in > p.0) {
                                     pts.push((ramp_in, 1.0));
                                 }
                                 pts.push((rs, 0.28));
@@ -3129,8 +3586,21 @@ pub fn plan(
                             }
                             pts.push((duration, 1.0));
                             pts.sort_by_key(|(t_ms, _)| *t_ms);
-                            pts.dedup_by_key(|(t_ms, _)| *t_ms);
-                            for (time_ms, level) in pts.into_iter().take(24) {
+                            // 同一时间戳优先保留更深避让值，绝不用 (0, 1.0) 覆盖 (0, 0.28)
+                            let mut dedup: Vec<(u64, f64)> = Vec::new();
+                            for (t_ms, lvl) in pts {
+                                if let Some(last) = dedup.last_mut().filter(|p| p.0 == t_ms) {
+                                    last.1 = last.1.min(lvl);
+                                } else {
+                                    dedup.push((t_ms, lvl));
+                                }
+                            }
+                            if dedup.len() > 24 {
+                                let last_pt = dedup.pop().unwrap();
+                                dedup.truncate(23);
+                                dedup.push(last_pt);
+                            }
+                            for (time_ms, level) in dedup {
                                 conflict_gain_points.push(super::model::GainPoint { time_ms, level });
                             }
                         }
@@ -3242,26 +3712,41 @@ pub fn plan(
         }));
     }
 
-    // 宏观乐章间采用 1.1s 长等功率交叉叠化过渡，听感如同连续配乐推进
+    // 宏观乐章间与同曲循环接缝采用等功率交叉叠化过渡，严禁跨越 time_jumps / diegetic / twin->vocal 边界，
+    // 且仅当实际有 >=160ms 重叠余量时才拉大 fade_out/fade_in（杜绝 2.2s V 形掉静坑）
     if p.audio_mix.bgm_seamless_non_overlap != Some(true) && clips.len() >= 2 {
         for k in 0..clips.len() - 1 {
             let a_end = clips[k].end_ms();
             let b_start = clips[k + 1].start_ms;
-            if a_end == b_start
-                && clips[k].path != clips[k + 1].path
-                && clips[k].duration_ms >= 2_500
-                && clips[k + 1].duration_ms >= 2_500
+            if a_end != b_start
+                || clips[k].duration_ms < 2_500
+                || clips[k + 1].duration_ms < 2_500
+                || twin_vocal_seams.contains(&b_start)
+                || jump_cuts.iter().any(|&c| c >= b_start.saturating_sub(250) && c <= b_start.saturating_add(250))
             {
-                let is_macro = clips[k].duration_ms >= 25_000 && clips[k + 1].duration_ms >= 25_000;
-                let max_xfade = if is_macro { 1_100 } else { 380 };
-                let (fo_min, fi_min) = if is_macro { (1_200, 1_000) } else { (580, 480) };
-                let headroom = clips[k]
-                    .source_duration_ms
-                    .saturating_sub(clips[k].source_in_ms.saturating_add(clips[k].duration_ms));
-                let xfade = headroom.min(max_xfade);
-                if xfade >= 160 {
-                    clips[k].duration_ms += xfade;
-                }
+                continue;
+            }
+            let a_dieg = clips[k].stem_origin.as_deref().is_some_and(|s| s.starts_with("diegetic_music"));
+            let b_dieg = clips[k + 1].stem_origin.as_deref().is_some_and(|s| s.starts_with("diegetic_music"));
+            if a_dieg != b_dieg {
+                continue;
+            }
+            let same_track = clips[k].path == clips[k + 1].path;
+            let is_macro = clips[k].duration_ms >= 25_000 && clips[k + 1].duration_ms >= 25_000;
+            let max_xfade = if same_track { 550 } else if is_macro { 1_100 } else { 380 };
+            let (fo_min, fi_min) = if same_track {
+                (550, 500)
+            } else if is_macro {
+                (1_200, 1_000)
+            } else {
+                (580, 480)
+            };
+            let headroom = clips[k]
+                .source_duration_ms
+                .saturating_sub(clips[k].source_in_ms.saturating_add(clips[k].duration_ms));
+            let xfade = headroom.min(max_xfade);
+            if xfade >= 160 {
+                clips[k].duration_ms += xfade;
                 clips[k].fade_out_ms = clips[k].fade_out_ms.max(fo_min).min(clips[k].duration_ms / 3);
                 clips[k + 1].fade_in_ms = clips[k + 1]
                     .fade_in_ms
@@ -3297,7 +3782,7 @@ pub fn plan(
     });
 
     let arranged_clip_count = clips.len();
-    let audit = if apply {
+    let (audit, updated_ducking) = if apply {
         if clips.is_empty() {
             return Err(EditorError::invalid_input(
                 if rows.iter().all(|row| row["profile"] == "silence") {
@@ -3319,31 +3804,29 @@ pub fn plan(
             return Err(EditorError::track_clip_limit("a3", keep + clips.len()));
         }
         push_project_snapshot(p, "按剧情与人物情绪匹配配乐");
-        let last_tail_clip = clips.last().cloned();
-        let used_paths_ep: Vec<String> = {
-            let mut s = HashSet::new();
-            clips.iter().filter(|c| s.insert(c.path.clone())).map(|c| c.path.clone()).collect()
-        };
         p.audio_clips.retain(|a| a.track_id != "a3" || a.muted);
         p.audio_clips.extend(clips);
         p.audio_clips
             .sort_by_key(|c| (c.track_id.clone(), c.start_ms));
         p.audio_mix.music_density = Some(density.as_str().to_string());
         p.audio_mix.vocal_policy = Some(vocal_policy.as_str().to_string());
-        if p.audio_mix.bgm_volume < 0.36 || p.audio_mix.bgm_volume > 0.42 {
-            p.audio_mix.bgm_volume = 0.40;
-        }
-        let has_vocal_a3 = p.audio_clips.iter().any(|c| {
-            c.track_id == "a3"
-                && !c.muted
-                && c.stem_origin
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("vocal_song_"))
-        });
-        p.audio_mix.music_attack_ms = Some(600);
-        p.audio_mix.music_release_ms = 1_600;
-        p.audio_mix.music_bridge_gap_ms = Some(6_500);
-        p.audio_mix.music_duck_db = if has_vocal_a3 { 6.5 } else { 3.2 };
+        // 统一调用 automix 单一真源完成立体声 K-weighted 响度校准、包络平滑与混音预设同步
+        super::automix::calibrate_a3_clips_in_place(tools, p, None);
+        let active_a3: Vec<AudioClip> = p
+            .audio_clips
+            .iter()
+            .filter(|c| c.track_id == "a3" && !c.muted)
+            .cloned()
+            .collect();
+        let last_tail_clip = active_a3.last().cloned();
+        let used_paths_ep: Vec<String> = {
+            let mut s = HashSet::new();
+            active_a3
+                .iter()
+                .filter(|c| s.insert(c.path.clone()))
+                .map(|c| c.path.clone())
+                .collect()
+        };
         if let Some(sid) = series_id {
             if let Ok(root) = super::model::editor_data_root() {
                 let mut next_ledger = load_series_continuity(&root, sid);
@@ -3371,15 +3854,15 @@ pub fn plan(
                 let _ = save_series_continuity(&root, &next_ledger);
             }
         }
-        if let Some(mut sp) = build_score_plan_from_episode(p, density) {
+        if let Some(mut sp) = build_score_plan_from_movements(p, &movement_scenes, &active_a3) {
             sp.materialized = Some(true);
             sp.created_track_ids = Some(vec!["a3".into()]);
             p.score_plan = Some(sp);
         }
         p.revision += 1;
         p.touch();
-        // 新编排落轨后尚未导出新 MP4，忽略旧 last_render 避免拿旧成片误报 audio_rendered_ok
-        super::music_audit::audit_project_with_options(
+        let fresh_duck = Ducking::analyze(p, tools).unwrap_or_else(|_| spoken.clone());
+        let aud = super::music_audit::audit_project_with_options(
             p,
             Some(tools),
             None,
@@ -3389,17 +3872,29 @@ pub fn plan(
                 ignore_last_render: true,
                 require_audition_receipt: false,
             },
-        )
+        );
+        (aud, fresh_duck)
     } else {
+        // 预览与落轨严格执行完全相同的混音校准与乐章 score_plan 构建，彻底消除预览/落轨审计反转
         let mut preview = p.clone();
         preview.last_render = None;
         preview.audio_clips.retain(|a| a.track_id != "a3" || a.muted);
         preview.audio_clips.extend(clips);
+        preview.audio_clips.sort_by_key(|c| (c.track_id.clone(), c.start_ms));
         preview.audio_mix.music_density = Some(density.as_str().to_string());
-        if let Some(sp) = build_score_plan_from_episode(&preview, density) {
+        preview.audio_mix.vocal_policy = Some(vocal_policy.as_str().to_string());
+        super::automix::calibrate_a3_clips_in_place(tools, &mut preview, None);
+        let preview_a3: Vec<AudioClip> = preview
+            .audio_clips
+            .iter()
+            .filter(|c| c.track_id == "a3" && !c.muted)
+            .cloned()
+            .collect();
+        if let Some(sp) = build_score_plan_from_movements(&preview, &movement_scenes, &preview_a3) {
             preview.score_plan = Some(sp);
         }
-        super::music_audit::audit_project_with_options(
+        let fresh_duck = Ducking::analyze(&preview, tools).unwrap_or_else(|_| spoken.clone());
+        let aud = super::music_audit::audit_project_with_options(
             &preview,
             Some(tools),
             None,
@@ -3409,7 +3904,8 @@ pub fn plan(
                 ignore_last_render: true,
                 require_audition_receipt: false,
             },
-        )
+        );
+        (aud, fresh_duck)
     };
 
     Ok(json!({
@@ -3418,9 +3914,10 @@ pub fn plan(
         "music_density": density.as_str(),
         "music_density_label": density.label_cn(),
         "vocal_policy": vocal_policy.as_str(),
+        "era_hint": era_hint,
         "rectified_silence_count": rectified_count,
         "arranged_clip_count": arranged_clip_count,
-        "ducking": spoken,
+        "ducking": updated_ducking,
         "scenes": rows,
         "tracks": pool.len(),
         "library_coverage": library_coverage,
@@ -3458,6 +3955,7 @@ mod tests {
             path: format!("/lib/{name}.mp3"),
             name: name.to_owned(),
             duration: 24_000,
+            analyzed_duration: 24_000,
             bpm: Some(bpm),
             peaks: vec![],
             energy: vec![energy; 96],
@@ -3474,6 +3972,7 @@ mod tests {
             mood_tags: infer_track_mood_tags(name, Some(bpm), energy),
             is_diegetic_candidate: looks_like_diegetic_track_name(name),
             vocal_class: VocalClass::Instrumental,
+            root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
             bank_id: None,
             paired_bank_id: None,
             is_motif: false,
@@ -3576,6 +4075,7 @@ mod tests {
             path: String::new(),
             name: "无标签曲目".to_owned(),
             duration: 10000,
+            analyzed_duration: 10000,
             bpm: None,
             peaks: vec![],
             energy: [vec![0.19; 20], vec![0.92; 20]].concat(),
@@ -3592,6 +4092,7 @@ mod tests {
             mood_tags: vec![],
             is_diegetic_candidate: false,
             vocal_class: VocalClass::Instrumental,
+            root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
             bank_id: None,
             paired_bank_id: None,
             is_motif: false,
@@ -3619,6 +4120,7 @@ mod tests {
             path: String::new(),
             name: "测试".into(),
             duration: 10000,
+            analyzed_duration: 10000,
             bpm: None,
             peaks: vec![],
             energy: [vec![0.35; 20], vec![0.87; 20]].concat(),
@@ -3635,6 +4137,7 @@ mod tests {
             mood_tags: vec![],
             is_diegetic_candidate: false,
             vocal_class: VocalClass::Instrumental,
+            root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
             bank_id: None,
             paired_bank_id: None,
             is_motif: false,
@@ -4032,6 +4535,7 @@ mod tests {
             path: "/lib/lament_inst.mp3".into(),
             name: "虐恋纯音乐".into(),
             duration: 60_000,
+            analyzed_duration: 60_000,
             bpm: Some(72.0),
             peaks: vec![],
             energy: vec![0.5; 240],
@@ -4048,6 +4552,7 @@ mod tests {
             mood_tags: vec!["lament".into()],
             is_diegetic_candidate: false,
             vocal_class: VocalClass::Instrumental,
+            root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
             bank_id: Some(1),
             paired_bank_id: Some(2),
             is_motif: false,
@@ -4082,6 +4587,7 @@ mod tests {
             ratio_dense,
             &empty_cool,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(pick_dense, 0);
@@ -4100,6 +4606,7 @@ mod tests {
             0.33,
             &empty_cool,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(pick_cliff, 1);
@@ -4115,6 +4622,7 @@ mod tests {
             path: "/lib/action.mp3".into(),
             name: "追击动作".into(),
             duration: 40_000,
+            analyzed_duration: 40_000,
             bpm: Some(128.0),
             peaks: vec![],
             energy,
@@ -4131,6 +4639,7 @@ mod tests {
             mood_tags: vec!["chase".into(), "reversal".into()],
             is_diegetic_candidate: false,
             vocal_class: VocalClass::Instrumental,
+            root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
             bank_id: Some(1),
             paired_bank_id: None,
             is_motif: false,

@@ -63,13 +63,15 @@ fn usage_text() -> &'static str {
   hm-edit library remove-entry --bank-id <ID>
   hm-edit library backfill-ai [--only-adopted]
   hm-edit library search [--query <TEXT>] [--style <TEXT>] [--mood <ID>] [--vocal-filter all|instrumental|vocal] [--era guzhuang|modern|period] [--limit 24] [--exclude-highlight-roots]
-  hm-edit library audition --items <BANK@MS,...> [--seconds 8.0]
+  hm-edit library audition --items <BANK@MS,...> [--seconds 8.0] [--base64]
   hm-edit score status
   hm-edit score config [--provider auto|huimeng_cloud|volc_ark] [--auto-archive | --no-auto-archive]
-  hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>]
-  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--music-dir <DIR>] --confirm
+  hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--episode-index <N>] [--continue-tail] [--music-dir <DIR>]
+  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--vocal-policy auto|instrumental_only|prefer_songs_on_highlights] [--series-key <KEY>] [--episode-index <N>] [--continue-tail] [--music-dir <DIR>] --confirm
   hm-edit music audit [--project <HMPROJ>] [--video <MP4_FILE>] [--density diegetic_only|restrained|standard|dense|adaptive] [--require-audition-receipt]
   hm-edit audio audition-mix [--project <HMPROJ>] [--video <MP4_FILE>] [--start-ms <MS>] [--seconds 30] [--base64]
+  hm-edit audio audition-join [--project <HMPROJ>] (--prev-project <HMPROJ> | --prev-video <MP4_FILE>) [--seconds 8] [--base64]
+  hm-edit audio mix [--project <HMPROJ>] [--music-duck | --no-music-duck] [--music-duck-db <DB>] [--music-attack-ms <MS>] [--music-release-ms <MS>] [--music-bridge-gap-ms <MS>] [--original-volume <V>] [--dub-volume <V>] [--bgm-volume <V>] [--duck | --no-duck] [--duck-gain <G>] [--mute-original | --unmute-original]
   hm-edit score profiles
   hm-edit score jobs
   hm-edit script apply [--project <HMPROJ>] --expected-revision <N> (--input <JSON> | --input -) [--pack-code <CODE>]
@@ -138,7 +140,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed"
             | "purge-cloud-cache" | "enable" | "disable" | "exclude-highlight-roots"
             | "require-audition-receipt" | "base64"
-            | "auto-archive" | "no-auto-archive" | "no-archive" | "only-adopted" => {
+            | "auto-archive" | "no-auto-archive" | "no-archive" | "only-adopted"
+            | "music-duck" | "no-music-duck" | "continue-tail" => {
                 booleans.insert(key.to_string());
                 i += 1;
             }
@@ -158,7 +161,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "density" | "music-density" | "music-dir"
             | "path" | "policy" | "query" | "vocal-filter" | "era" | "limit" | "items" | "seconds" | "vocal-policy"
             | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id"
-            | "bank-id" => {
+            | "bank-id" | "music-duck-db" | "music-attack-ms" | "music-release-ms"
+            | "music-bridge-gap-ms" | "episode-index" | "prev-project" | "prev-video" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
                 }
@@ -790,6 +794,25 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             dispatch_smart("audio.audition_mix", &params, proj_ref)?
         }
+        ("audio", "audition-join") => {
+            let mut params = json!({});
+            if let Some(pp) = parsed.flags.get("prev-project") {
+                params["prev_project_path"] = json!(pp);
+            }
+            if let Some(pv) = parsed.flags.get("prev-video") {
+                params["prev_video_path"] = json!(pv);
+            }
+            if let Some(s) = parsed.flags.get("seconds") {
+                let val: f64 = s
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--seconds 必须为数值"))?;
+                params["seconds"] = json!(val);
+            }
+            if parsed.booleans.contains("base64") {
+                params["include_base64"] = json!(true);
+            }
+            dispatch_smart("audio.audition_join", &params, proj_ref)?
+        }
         ("audio", "mix") => {
             let mut params = json!({});
             for (flag, key) in [
@@ -797,6 +820,7 @@ fn run() -> Result<Option<Value>, EditorError> {
                 ("dub-volume", "dub_volume"),
                 ("bgm-volume", "bgm_volume"),
                 ("duck-gain", "duck_gain"),
+                ("music-duck-db", "music_duck_db"),
             ] {
                 if let Some(raw) = parsed.flags.get(flag) {
                     let val: f64 = raw
@@ -804,6 +828,23 @@ fn run() -> Result<Option<Value>, EditorError> {
                         .map_err(|_| EditorError::invalid_input(format!("--{flag} 必须为数值")))?;
                     params[key] = json!(val);
                 }
+            }
+            for (flag, key) in [
+                ("music-attack-ms", "music_attack_ms"),
+                ("music-release-ms", "music_release_ms"),
+                ("music-bridge-gap-ms", "music_bridge_gap_ms"),
+            ] {
+                if let Some(raw) = parsed.flags.get(flag) {
+                    let val: u64 = raw
+                        .parse()
+                        .map_err(|_| EditorError::invalid_input(format!("--{flag} 必须为非负整数")))?;
+                    params[key] = json!(val);
+                }
+            }
+            if parsed.booleans.contains("music-duck") {
+                params["music_duck"] = json!(true);
+            } else if parsed.booleans.contains("no-music-duck") {
+                params["music_duck"] = json!(false);
             }
             if parsed.booleans.contains("duck") {
                 params["duck_original_on_dub"] = json!(true);
@@ -982,6 +1023,16 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             if let Some(sk) = parsed.flags.get("series-key") {
                 params["series_key"] = json!(sk);
+                params["series_id"] = json!(sk);
+            }
+            if let Some(ep_raw) = parsed.flags.get("episode-index") {
+                let ep: u64 = ep_raw
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--episode-index 必须为正整数"))?;
+                params["episode_index"] = json!(ep);
+            }
+            if parsed.booleans.contains("continue-tail") {
+                params["continue_tail"] = json!(true);
             }
             if let Some(dir) = parsed.flags.get("music-dir") {
                 params["music_dir"] = json!(dir);
@@ -1003,6 +1054,16 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             if let Some(sk) = parsed.flags.get("series-key") {
                 params["series_key"] = json!(sk);
+                params["series_id"] = json!(sk);
+            }
+            if let Some(ep_raw) = parsed.flags.get("episode-index") {
+                let ep: u64 = ep_raw
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--episode-index 必须为正整数"))?;
+                params["episode_index"] = json!(ep);
+            }
+            if parsed.booleans.contains("continue-tail") {
+                params["continue_tail"] = json!(true);
             }
             if let Some(dir) = parsed.flags.get("music-dir") {
                 params["music_dir"] = json!(dir);
@@ -1442,6 +1503,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                     .parse::<f64>()
                     .map_err(|_| EditorError::invalid_input("seconds 必须为数字"))?;
                 params["seconds"] = json!(sec);
+            }
+            if parsed.booleans.contains("base64") {
+                params["include_base64"] = json!(true);
             }
             dispatch_smart("library.audition", &params, None)?
         }

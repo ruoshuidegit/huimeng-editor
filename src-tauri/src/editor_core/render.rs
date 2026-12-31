@@ -5,22 +5,23 @@ use std::path::{Path, PathBuf};
 use super::draft::merge_intervals;
 use super::ffmpeg::{make_command, parse_loudnorm_stats, parse_silence_and_loudnorm, probe_media, FfmpegTools, LoudnormStats};
 
-/// 构建与在线端对齐的两遍线性 loudnorm 滤镜（TP=-2.8 dBTP）；无有效测值时返回 acopy 避免抬高静音底噪。
+/// 构建与在线端对齐的两遍线性 loudnorm 滤镜（TP=-1.5 dBTP，保持正常人声波峰因数下 linear=true 不退化为 AGC）；
+/// 实测纯静音（<= -60 LUFS）返回 acopy；Pass 1 测值缺失或异常时使用软限幅兜底避免削波。
 pub fn build_two_pass_loudnorm_filter(target_lufs: f64, stats: Option<LoudnormStats>) -> String {
     let target = target_lufs.clamp(-24.0, -10.0);
     match stats {
-        Some(s) if s.input_i > -60.0
-            && s.input_tp.is_finite()
+        Some(s) if s.input_i <= -60.0 => "acopy".to_string(),
+        Some(s) if s.input_tp.is_finite()
             && s.input_lra.is_finite()
             && s.input_thresh.is_finite()
             && s.target_offset.is_finite() =>
         {
             format!(
-                "loudnorm=I={target:.1}:TP=-2.8:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=none",
+                "loudnorm=I={target:.1}:TP=-1.5:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=none",
                 s.input_i, s.input_tp, s.input_lra, s.input_thresh, s.target_offset
             )
         }
-        _ => "acopy".to_string(),
+        _ => "alimiter=limit=0.95:level=0:latency=1".to_string(),
     }
 }
 use super::{artwork, styles::{Frame, Motion, pages}};
@@ -173,8 +174,14 @@ pub fn build_audio_automation_filter(clip: &AudioClip, rendered_dur_s: f64) -> S
         }
     }
 
-    let fade_in_s = (clip.fade_in_ms as f64 / 1000.0).min(rendered_dur_s);
-    let fade_out_s = (clip.fade_out_ms as f64 / 1000.0).min((rendered_dur_s - fade_in_s).max(0.0));
+    let raw_fi_s = (clip.fade_in_ms as f64 / 1000.0).min(rendered_dur_s);
+    let raw_fo_s = (clip.fade_out_ms as f64 / 1000.0).min(rendered_dur_s);
+    let (fade_in_s, fade_out_s) = if raw_fi_s + raw_fo_s > rendered_dur_s && raw_fi_s + raw_fo_s > 0.0 {
+        let scale = rendered_dur_s / (raw_fi_s + raw_fo_s);
+        (raw_fi_s * scale, raw_fo_s * scale)
+    } else {
+        (raw_fi_s, raw_fo_s)
+    };
     if fade_in_s > 0.005 {
         factors.push(format!("pow(sin(PI/2*clip(t/{fade_in_s:.4},0,1)),1.45)"));
     }
@@ -238,10 +245,17 @@ pub fn build_smooth_duck_filter(dub_spans: &[(u64, u64)], orig_vol: f64, duck_ga
         }
     }
 
-    let sum = masks.join("+");
     let ducked = (clean_orig * clean_duck_gain).clamp(0.0, 3.0);
     let delta = ducked - clean_orig;
-    format!("[acat]volume='{clean_orig:.4}+({delta:.4})*min(1,{sum})':eval=frame[aorig]")
+    let mut chain = String::from("[acat]asetnsamples=n=480:p=0");
+    for chunk in masks.chunks(8) {
+        let sum = chunk.join("+");
+        chain.push_str(&format!(
+            ",volume='{clean_orig:.4}+({delta:.4})*min(1,{sum})':eval=frame"
+        ));
+    }
+    chain.push_str("[aorig]");
+    chain
 }
 
 /// 剪映恒速从入点向下取源帧。片前空隙只计入 tpad，不能摊进变速时长。
@@ -557,22 +571,11 @@ fn compose_with_policy(
         ms.saturating_add(extra)
     };
     if !inserted_shifts_ms.is_empty() {
-        let project_clips = |clips: &mut Vec<super::model::AudioClip>| {
-            *clips = clips
-                .drain(..)
-                .filter_map(|mut clip| {
-                    let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
-                    clip.start_ms = s;
-                    clip.duration_ms = e - s;
-                    Some(clip)
-                })
-                .collect();
-        };
-        project_clips(&mut dub_clips);
-        project_clips(&mut bgm_clips);
-        project_clips(&mut ambient_clips);
-        project_clips(&mut sfx_action_clips);
-        project_clips(&mut sfx_cue_clips);
+        dub_clips = project.split_audio_clips_across_time_jumps(dub_clips);
+        bgm_clips = project.split_audio_clips_across_time_jumps(bgm_clips);
+        ambient_clips = project.split_audio_clips_across_time_jumps(ambient_clips);
+        sfx_action_clips = project.split_audio_clips_across_time_jumps(sfx_action_clips);
+        sfx_cue_clips = project.split_audio_clips_across_time_jumps(sfx_cue_clips);
     }
     let rendered_total_ms = project.rendered_total_duration_ms();
     let audio_finish_preset =
@@ -1087,7 +1090,7 @@ fn compose_with_policy(
                 .args([
                     "-vn",
                     "-af",
-                    &format!("loudnorm=I={target_lufs:.1}:TP=-2.8:LRA=11:print_format=json"),
+                    &format!("loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11:print_format=json"),
                     "-f",
                     "null",
                     "-",
@@ -1101,19 +1104,28 @@ fn compose_with_policy(
             filters.push(format!("[{master_in_idx}:a]{norm_filter}[aout]"));
             mastered_audio_input = Some(mastered_wav);
         } else {
+            let tail_fade_st = (total_s - 0.12).max(0.0);
+            let tail_fade = if total_s > 0.25 {
+                format!(",afade=t=out:st={tail_fade_st:.3}:d=0.12")
+            } else {
+                String::new()
+            };
             let pre_norm = if audio_buses.len() == 1 {
-                format!("{}apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}", audio_buses[0])
+                format!(
+                    "{}alimiter=limit=0.98:level=0:latency=1,apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}{tail_fade}",
+                    audio_buses[0]
+                )
             } else {
                 format!(
-                    "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=0:latency=1,apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}",
+                    "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=0:latency=1,apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}{tail_fade}",
                     audio_buses.concat(),
                     audio_buses.len()
                 )
             };
             filters.extend(pass1_audio_filters.iter().cloned());
-            // 先只跑纯音频 Pass 1 获取实测响度，再在最终导出图中使用 linear=true 两遍线性归一化（TP=-2.8 dBTP）。
+            // 先只跑纯音频 Pass 1 获取实测响度，再在最终导出图中使用 linear=true 两遍线性归一化（TP=-1.5 dBTP）。
             pass1_audio_filters.push(format!(
-                "{pre_norm},loudnorm=I={target_lufs:.1}:TP=-2.8:LRA=11:print_format=json[aout]"
+                "{pre_norm},loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11:print_format=json[aout]"
             ));
             let pass1_script = overlay_dir.join("audio_pass1_filter.txt");
             let pass1_stats = fs::write(&pass1_script, pass1_audio_filters.join(";\n"))
@@ -2525,7 +2537,18 @@ mod tests {
 
     #[test]
     fn two_pass_loudnorm_filter_uses_linear_tp_28_and_skips_silence() {
-        let silent = build_two_pass_loudnorm_filter(-16.0, None);
+        let missing = build_two_pass_loudnorm_filter(-16.0, None);
+        assert_eq!(missing, "alimiter=limit=0.95:level=0:latency=1");
+        let silent = build_two_pass_loudnorm_filter(
+            -16.0,
+            Some(LoudnormStats {
+                input_i: -70.0,
+                input_tp: -60.0,
+                input_lra: 0.0,
+                input_thresh: -70.0,
+                target_offset: 0.0,
+            }),
+        );
         assert_eq!(silent, "acopy");
 
         let stats = LoudnormStats {
@@ -2536,7 +2559,7 @@ mod tests {
             target_offset: 0.4,
         };
         let f = build_two_pass_loudnorm_filter(-16.0, Some(stats));
-        assert!(f.contains("TP=-2.8"));
+        assert!(f.contains("TP=-1.5"));
         assert!(f.contains("linear=true"));
         assert!(f.contains("measured_I=-18.50"));
 

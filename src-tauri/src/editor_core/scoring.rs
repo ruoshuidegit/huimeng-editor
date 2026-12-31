@@ -1066,13 +1066,18 @@ fn write_receipt_atomic(path: &Path, receipt: &ScoringJobReceipt) -> Result<(), 
         fs::create_dir_all(parent)
             .map_err(|e| EditorError::io_error(format!("创建回执目录失败: {e}")))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
     let body = serde_json::to_string_pretty(receipt)
         .map_err(|e| EditorError::io_error(format!("序列化配乐回执失败: {e}")))?;
     fs::write(&tmp, body)
-        .map_err(|e| EditorError::io_error(format!("写入配乐回执失败: {e}")))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| EditorError::io_error(format!("提交配乐回执失败: {e}")))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            EditorError::io_error(format!("写入配乐回执失败: {e}"))
+        })?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        EditorError::io_error(format!("提交配乐回执失败: {e}"))
+    })?;
     Ok(())
 }
 
@@ -2194,7 +2199,13 @@ fn motif_bank_file_path(jobs_dir: &Path, series_key: &str) -> PathBuf {
     jobs_dir.join("motif_bank").join(format!("bank_{}.json", &key_hash[..16]))
 }
 
+fn motif_bank_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 fn save_motif_bank_entry(jobs_dir: &Path, entry: MotifBankEntry) {
+    let _g = motif_bank_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = motif_bank_file_path(jobs_dir, &entry.series_key);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -2211,9 +2222,13 @@ fn save_motif_bank_entry(jobs_dir: &Path, entry: MotifBankEntry) {
     }
     bank.entries.push(entry);
     if let Ok(bytes) = serde_json::to_vec_pretty(&bank) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -2290,7 +2305,8 @@ fn load_series_motif_bank(
                 continue;
             }
             if let Some(ref rs) = r.series_key {
-                if rs != series_key && rec_pal != palette_hash {
+                // 严格按 series_key 隔离，避免相同通用 palette_hash 的不同剧集串曲
+                if rs != series_key {
                     continue;
                 }
             }
@@ -2354,6 +2370,8 @@ fn match_local_music_library_with_mode(
                     p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
                     Some("mp3" | "wav" | "m4a" | "flac")
                 )
+                && p.metadata().map(|m| m.len() >= 120_000).unwrap_or(false)
+                && super::sound_library::is_safe_local_music_candidate(p)
         })
         .collect();
     if files.is_empty() {
@@ -2727,12 +2745,20 @@ pub fn plan_episode_cloud_score_with_lib_and_root(
 
     if let Some(_ctx) = super::script_context::current(project) {
         // 统一走反过度静音纠偏 + 五档配乐密度 + 三类声音分层规划器
-        let planned = super::story_music::plan_episode_scenes(project, density);
-        let mut eligible: Vec<(usize, &super::story_music::PlannedEpisodeScene, bool)> = Vec::new();
-        for (idx, sc) in planned.iter().enumerate() {
+        let raw_planned = super::story_music::plan_episode_scenes(project, density);
+        let jump_cuts: Vec<u64> = project.time_jump_shifts_ms().into_iter().map(|(c, _)| c).collect();
+        let planned = super::story_music::merge_scenes_into_musical_movements_with_guards(
+            &raw_planned,
+            &jump_cuts,
+            &std::collections::HashSet::new(),
+        );
+        for sc in &raw_planned {
             if sc.rectified {
                 rectified_silence_count += 1;
             }
+        }
+        let mut eligible: Vec<(usize, &super::story_music::PlannedEpisodeScene, bool)> = Vec::new();
+        for (idx, sc) in planned.iter().enumerate() {
             if sc.end_ms <= sc.start_ms + 500 {
                 continue;
             }
@@ -2803,20 +2829,14 @@ pub fn plan_episode_cloud_score_with_lib_and_root(
                 let (_, sc, next_is_silence) = eligible[scene_idx];
                 let start_ms = sc.music_start_ms;
                 let end_ms = sc.music_end_ms;
-                let span = end_ms.saturating_sub(start_ms);
+                let _span = end_ms.saturating_sub(start_ms);
                 let is_final = Some(scene_idx) == last_sel_idx && end_ms >= total_ms.saturating_sub(1_000);
-                // 紧接显式留白、局部留白或尾场时严丝合缝铺满；其余中长场次仅在场尾留 5s 呼吸转场。
-                let breath_ms = if next_is_silence || is_final || sc.local_silence_tail_ms > 0 {
-                    0
-                } else if span >= 38_000 {
-                    5_000
-                } else {
-                    0
-                };
-                let cover_end = end_ms.saturating_sub(breath_ms);
+                let cover_end = end_ms;
                 if cover_end < start_ms.saturating_add(min_s * 1000) {
                     continue;
                 }
+                let _ = next_is_silence;
+                let _ = is_final;
                 if sc.sound_role == super::story_music::SoundRole::DiegeticMusic {
                     diegetic_cue_count += 1;
                 } else {
@@ -2830,9 +2850,9 @@ pub fn plan_episode_cloud_score_with_lib_and_root(
                 } else {
                     let cut = split_midpoint_cut(start_ms, cover_end)
                         .unwrap_or_else(|| start_ms + cover_end.saturating_sub(start_ms) / 2);
-                    let first_end = cut.saturating_sub(2_000).max(start_ms + min_s * 1000);
+                    let first_end = cut.max(start_ms + min_s * 1000);
                     let second_start = cut.min(cover_end.saturating_sub(min_s * 1000));
-                    if second_start > first_end && first_end > start_ms && cover_end > second_start {
+                    if second_start >= first_end && first_end > start_ms && cover_end > second_start {
                         raw_add_cues.push((
                             start_ms,
                             first_end,
@@ -4025,6 +4045,16 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
     let mut align_reports: Vec<Value> = Vec::new();
     let mut archived_bank_ids: Vec<usize> = Vec::new();
     if !succeeded.is_empty() {
+        let lib_loop_starts: std::collections::HashMap<String, (u64, u64)> = library_data_root
+            .map(super::sound_library::load_index_at)
+            .map(|idx| {
+                idx.entries
+                    .into_iter()
+                    .filter(|e| e.probe_version == super::sound_library::CURRENT_PROBE_VERSION)
+                    .map(|e| (e.path, (e.active_start_ms, e.loop_start_ms)))
+                    .collect()
+            })
+            .unwrap_or_default();
         succeeded.sort_by_key(|item| item.start_ms);
         let mut new_clips = Vec::new();
         let total_ms = project.total_duration_ms();
@@ -4047,7 +4077,7 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
             let first_src_in = (*req_src_in).min(probed_ms / 3);
             let first_avail = probed_ms.saturating_sub(first_src_in);
             let mut aligned_single: Option<(PathBuf, u64, Vec<f32>)> = None;
-            if first_src_in == 0 && target_span >= 1_000 && probed_ms <= 65_000 {
+            if first_src_in == 0 && target_span >= 1_000 && probed_ms <= 65_000 && !item.is_from_local_library {
                 let target_bpm = parse_profile_tempo_midpoint(if profile_id.is_empty() {
                     None
                 } else {
@@ -4085,15 +4115,17 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
                     }
                 }
             }
-            let (clip_provider, clip_stem_origin) = if item.is_from_local_library {
+            let (clip_provider, clip_stem_origin) = {
                 let origin = if profile_id.is_empty() {
                     "dramatic_bgm".to_string()
                 } else {
                     format!("dramatic_bgm:{profile_id}")
                 };
-                ("local_library".to_string(), origin)
-            } else {
-                ("seed_audio_1_5".to_string(), "generated".to_string())
+                if item.is_from_local_library {
+                    ("local_library".to_string(), origin)
+                } else {
+                    ("seed_audio_1_5".to_string(), origin)
+                }
             };
             if let Some((a_wav, a_ms, a_peaks)) = aligned_single {
                 let dur_ms = target_span.min(a_ms);
@@ -4154,15 +4186,27 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
                     waveform_peaks: peaks,
                 });
             } else {
-                // 长场次无缝交叉淡化铺满（1500ms crossfade；首段按错峰 source_in_ms 起播，续段跳过起音 500ms）
+                // 长场次无缝交叉淡化铺满（1500ms crossfade；续段优先沿用曲库实测 loop_start_ms/active_start_ms）
                 let crossfade_ms = 1_500u64.min(probed_ms / 5);
+                let canon_key = dunce::simplified(wav_path).display().to_string();
+                let cont_src_in = lib_loop_starts
+                    .get(&canon_key)
+                    .map(|&(act, lp)| {
+                        let preferred = if lp > act && lp < probed_ms.saturating_sub(2_000) {
+                            lp
+                        } else {
+                            act
+                        };
+                        preferred.min(probed_ms.saturating_sub(2_000))
+                    })
+                    .unwrap_or_else(|| 500u64.min(probed_ms / 8));
                 let mut cursor = *start_ms;
                 let mut tile_idx = 0usize;
                 while cursor < end_ms && tile_idx < 8 {
                     let src_in = if tile_idx == 0 {
                         first_src_in
                     } else {
-                        500u64.min(probed_ms / 8)
+                        cont_src_in
                     };
                     let avail = probed_ms.saturating_sub(src_in);
                     if avail < 200 {
@@ -4235,21 +4279,18 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
         project.audio_clips.extend(new_clips);
         project.audio_clips.sort_by_key(|c| (c.track_id.clone(), c.start_ms));
         project.audio_mix.music_duck = true;
+        let explicit_duck = params["music_duck_db"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(2.0, 20.0));
         if let Some(bv) = params["bgm_volume"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
             project.audio_mix.bgm_volume = bv.clamp(0.05, 1.5);
-        } else if project.audio_mix.bgm_volume <= 0.35 {
-            project.audio_mix.bgm_volume = 0.46;
-        }
-        if let Some(dd) = params["music_duck_db"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
-            project.audio_mix.music_duck_db = dd.clamp(2.0, 20.0);
-        } else if project.audio_mix.music_duck_db >= 9.5 {
-            project.audio_mix.music_duck_db = 6.5;
         }
         if let Some(mr) = params["music_release_ms"].as_u64() {
             project.audio_mix.music_release_ms = mr.clamp(200, 2000);
-        } else if project.audio_mix.music_release_ms <= 750 {
-            project.audio_mix.music_release_ms = 900;
         }
+        // 统一调用 automix 单一真源完成响度校准、包络平滑与无抽吸预设同步
+        super::automix::calibrate_a3_clips_in_place(tools, project, explicit_duck);
         project.revision += 1;
         project.touch();
 
@@ -4620,18 +4661,20 @@ pub fn import_scoring_job_with_library(
             source_in_ms: 0,
             source_duration_ms: probed_ms,
             speed: 1.0,
-            volume: 1.0,
+            volume: 0.72,
             muted: false,
             locked: false,
-            fade_in_ms: 0,
-            fade_out_ms: 0,
+            fade_in_ms: 260.min(probed_ms / 4),
+            fade_out_ms: 420.min(probed_ms / 4),
             gain_points: Vec::new(),
             subtitle_cue_id: None,
             voice_name: None,
             provider: Some("seed_audio_1_5".to_string()),
-            stem_origin: Some("generated".to_string()),
+            stem_origin: Some("dramatic_bgm".to_string()),
             waveform_peaks: peaks,
         });
+        super::automix::calibrate_a3_clips_in_place(tools, project, None);
+        project.revision = project.revision.saturating_add(1);
         project.touch();
     } else {
         apply_direct_op(
@@ -7360,9 +7403,12 @@ mod tests {
         assert_eq!(batch["library_hits"], 1);
         assert_eq!(batch["archived_to_library"], 0);
         let b_clips: Vec<_> = ep_b.audio_clips.iter().filter(|c| c.track_id == "a3").collect();
-        assert_eq!(b_clips.len(), 1);
-        assert_eq!(b_clips[0].provider.as_deref(), Some("local_library"));
-        assert_eq!(b_clips[0].stem_origin.as_deref(), Some("dramatic_bgm:suspense"));
+        assert!(!b_clips.is_empty());
+        assert!(b_clips.iter().all(|c| {
+            c.provider.as_deref() == Some("local_library")
+                && c.stem_origin.as_deref() == Some("dramatic_bgm:suspense")
+        }));
+        assert!(b_clips.last().unwrap().end_ms() >= 19_000);
     }
 
     #[test]
@@ -7619,6 +7665,7 @@ mod tests {
             is_managed_ai: true,
             user_removed: false,
             probed: true,
+            probe_version: crate::editor_core::sound_library::CURRENT_PROBE_VERSION,
             probe_size_bytes: 1024,
             probe_mtime_ms: 1,
             duration_ms: 18_000,
@@ -7829,6 +7876,7 @@ mod tests {
             is_managed_ai,
             user_removed: false,
             probed: false,
+            probe_version: 0,
             probe_size_bytes: 0,
             probe_mtime_ms: 0,
             duration_ms: 0,
@@ -7852,8 +7900,12 @@ mod tests {
                 schema_version: 1,
                 updated_at: now_iso(),
                 entries: vec![
-                    // Give short WAV a higher score (is_managed_ai = true) so it's probed first!
-                    mk_unprobed(0, &short_wav, "短悬疑", true),
+                    // Give short WAV matching target instrument tag so it ranks first and gets lazy-probed & rejected!
+                    {
+                        let mut short_e = mk_unprobed(0, &short_wav, "短悬疑", false);
+                        short_e.instruments = vec!["古琴".into()];
+                        short_e
+                    },
                     mk_unprobed(1, &valid_wav, "长悬疑", false),
                 ],
                 diagnostics: Default::default(),

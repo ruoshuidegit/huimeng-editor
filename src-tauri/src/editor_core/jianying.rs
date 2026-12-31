@@ -272,7 +272,7 @@ pub fn export_with_styles(
     } else {
         None
     };
-    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_state(project, "a1");
+    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
     let continuous_audio = if a1_muted {
         false
     } else {
@@ -684,7 +684,7 @@ pub fn export_with_styles(
         }));
     }
     let ducking = if project.audio_mix.music_duck
-        && !super::model::effective_audio_track_state(project, "a3").0
+        && !super::model::effective_audio_track_export_state(project, "a3").0
         && project.audio_clips.iter().any(|c| c.track_id == "a3" && !c.muted)
     {
         super::dialogue::Ducking::for_export(project, &super::ffmpeg::resolve_ffmpeg_tools()?)?
@@ -695,17 +695,12 @@ pub fn export_with_styles(
     if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
         super::automix::enforce_bgm_seamless_non_overlap(&mut ordered_audio, &project.audio_mix);
     }
+    ordered_audio = project.split_audio_clips_across_time_jumps(ordered_audio);
     ordered_audio.sort_by_key(|c| (c.track_id.clone(), c.start_ms, c.clip_id.clone()));
     for (idx, aclip) in ordered_audio.iter().enumerate() {
-        let Some((aligned_start_ms, aligned_end_ms)) =
-            project.shift_interval_for_time_jumps(aclip.start_ms, aclip.end_ms())
-        else {
-            continue;
-        };
-        let aligned_dur_ms = aligned_end_ms.saturating_sub(aligned_start_ms);
-        let mut shifted_aclip = aclip.clone();
-        shifted_aclip.start_ms = aligned_start_ms;
-        shifted_aclip.duration_ms = aligned_dur_ms;
+        let aligned_start_ms = aclip.start_ms;
+        let aligned_dur_ms = aclip.duration_ms;
+        let shifted_aclip = aclip.clone();
         let start_us = aligned_start_ms.saturating_mul(1000);
         let duration_us = aligned_dur_ms.saturating_mul(1000).min(cursor_us.saturating_sub(start_us));
         if duration_us == 0 { continue; }
@@ -760,7 +755,7 @@ pub fn export_with_styles(
             "speed": aclip.speed,
             "type": "speed"
         }));
-        let (track_muted, track_vol, _) = super::model::effective_audio_track_state(project, &aclip.track_id);
+        let (track_muted, track_vol, _) = super::model::effective_audio_track_export_state(project, &aclip.track_id);
         let vol = if aclip.muted || track_muted {
             0.0
         } else {
@@ -1306,7 +1301,8 @@ mod tests {
         assert_eq!(vseg["clip"]["flip"]["horizontal"], true);
         assert_eq!(vseg["clip"]["flip"]["vertical"], false);
         assert_eq!(vseg["clip"]["rotation"], 90.0);
-        assert_eq!(vseg["volume"], 0.0);
+        // 导出仅遵守轨道 Mute，忽略预览监听 Solo，避免误导导出静音原声与配音。
+        assert_eq!(vseg["volume"], 1.0);
 
         let dub_id = stable_uuid(&proj.project_id, "jy:track:dub");
         let bgm_id = stable_uuid(&proj.project_id, "jy:track:bgm");
@@ -1322,7 +1318,7 @@ mod tests {
             .unwrap()["segments"][0]["volume"]
             .as_f64()
             .unwrap();
-        assert_eq!(dub_vol, 0.0);
+        assert!(dub_vol > 0.0);
         assert!(bgm_vol > 0.0);
 
         proj.audio_tracks[0].solo = false;
