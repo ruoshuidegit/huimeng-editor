@@ -40,25 +40,24 @@ pub(crate) fn resolve_scoring_mix_defaults(
     has_vocal_a3: bool,
     explicit_duck_db: Option<f64>,
 ) -> ScoringMixPatch {
-    let bgm_volume = if mix.bgm_volume < 0.36 || mix.bgm_volume > 0.42 {
-        0.40
-    } else {
+    let bgm_volume = if (0.36..=1.35).contains(&mix.bgm_volume) {
         mix.bgm_volume
+    } else {
+        0.46
     };
     let music_attack_ms = mix.music_attack_ms.unwrap_or(500).clamp(250, 800);
-    let music_release_ms = if mix.music_release_ms == 720 {
-        1_400
+    let music_release_ms = if mix.music_release_ms == 720 || mix.music_release_ms == 900 {
+        1_200
     } else {
         mix.music_release_ms.clamp(200, 2000)
     };
-    let music_bridge_gap_ms = mix.music_bridge_gap_ms.unwrap_or(3_800).clamp(1_500, 8_000);
+    let music_bridge_gap_ms = mix.music_bridge_gap_ms.unwrap_or(4_500).clamp(1_500, 8_000);
     let music_duck_db = if let Some(explicit) = explicit_duck_db {
         explicit.clamp(2.0, 18.0)
     } else if mix.music_duck && mix.music_duck_db >= 9.0 {
         if has_vocal_a3 { 6.5 } else { 4.8 }
-    } else if mix.music_duck && !has_vocal_a3 && (mix.music_duck_db - 6.5).abs() < 0.05 {
-        // 仅当旧版本在纯器乐项目上误写了 6.5 dB 时保持原值或交由用户决定，避免频繁跳变
-        mix.music_duck_db
+    } else if !has_vocal_a3 && mix.music_duck_db >= 6.4 {
+        4.8
     } else {
         mix.music_duck_db.clamp(2.0, 18.0)
     };
@@ -69,6 +68,88 @@ pub(crate) fn resolve_scoring_mix_defaults(
         music_bridge_gap_ms,
         music_duck_db,
     }
+}
+
+fn is_auto_arranged_a3_clip(c: &AudioClip) -> bool {
+    c.track_id == "a3"
+        && (c.provider.as_deref() == Some("local_story_match")
+            || c.stem_origin.as_deref().is_some_and(|s| {
+                s.starts_with("dramatic_bgm:")
+                    || s.starts_with("diegetic_music:")
+                    || s.starts_with("vocal_song_")
+            }))
+}
+
+/// 当 `audio_mix.music_duck` 从 `false` 切换为 `true` 时，消除先跑 `score arrange` 烘焙的对白闪避关键帧
+/// 与后续动态闪避叠加导致的双重衰减（`BGM_INAUDIBLE_IN_MP4`）及抽吸起伏（`BGM_PUMPING_BURSTS`）。
+pub(crate) fn on_music_duck_enabled(
+    project: &mut ProjectFile,
+    explicit_bgm_vol: bool,
+    explicit_duck_db: bool,
+) {
+    let has_vocal_a3 = project.audio_clips.iter().any(|c| {
+        c.track_id == "a3"
+            && !c.muted
+            && c.stem_origin
+                .as_deref()
+                .is_some_and(|s| s.starts_with("vocal_song_"))
+    });
+    if !explicit_duck_db && !has_vocal_a3 && project.audio_mix.music_duck_db >= 6.4 {
+        project.audio_mix.music_duck_db = 4.8;
+    }
+    project.audio_mix.music_release_ms = project.audio_mix.music_release_ms.max(1_200);
+    project.audio_mix.music_bridge_gap_ms = Some(
+        project
+            .audio_mix
+            .music_bridge_gap_ms
+            .unwrap_or(4_500)
+            .max(4_500),
+    );
+    let has_baked_candidates = project
+        .audio_clips
+        .iter()
+        .any(|c| is_auto_arranged_a3_clip(c) && !c.muted && !c.locked && !c.gain_points.is_empty());
+    if !has_baked_candidates {
+        sync_audio_tracks_from_mix(project);
+        return;
+    }
+    let has_media_on_disk = project.audio_clips.iter().any(|c| {
+        is_auto_arranged_a3_clip(c) && !c.muted && !c.locked && Path::new(&c.path).is_file()
+    });
+    if has_media_on_disk {
+        if let Ok(tools) = super::ffmpeg::resolve_ffmpeg_tools() {
+            let saved_bgm_vol = project.audio_mix.bgm_volume;
+            let duck_db = project.audio_mix.music_duck_db;
+            calibrate_a3_clips_in_place(&tools, project, Some(duck_db));
+            if explicit_bgm_vol {
+                project.audio_mix.bgm_volume = saved_bgm_vol;
+                sync_audio_tracks_from_mix(project);
+            }
+            return;
+        }
+    }
+    for clip in project
+        .audio_clips
+        .iter_mut()
+        .filter(|c| is_auto_arranged_a3_clip(c) && !c.muted && !c.locked)
+    {
+        if clip.gain_points.len() >= 2 {
+            let min_lvl = clip
+                .gain_points
+                .iter()
+                .map(|p| p.level)
+                .fold(f64::INFINITY, f64::min);
+            let max_lvl = clip
+                .gain_points
+                .iter()
+                .map(|p| p.level)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if min_lvl <= 0.65 && max_lvl >= 0.80 {
+                clip.gain_points.clear();
+            }
+        }
+    }
+    sync_audio_tracks_from_mix(project);
 }
 
 pub(crate) fn apply_scoring_mix_patch(project: &mut ProjectFile, patch: &ScoringMixPatch) {
@@ -1027,15 +1108,15 @@ pub fn run_project_automix(
                     .is_some_and(|s| s.starts_with("diegetic_music"));
                 // 放宽低音量原声的下限，杜绝原始对白在 -26..-32 LUFS 时 BGM 撞底反超人声
                 let target_bed_db = if is_diegetic {
-                    (dlg_db - 6.5).clamp(-38.0, -20.5)
+                    (dlg_db - 5.5).clamp(-33.0, -19.0)
                 } else {
-                    (dlg_db - 10.5).clamp(-42.0, -24.0)
+                    (dlg_db - 8.0).clamp(-35.5, -21.0)
                 };
                 let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * target_a3_bus_vol).log10();
                 let delta_db = target_bed_db - cur_bed_db;
                 if delta_db.abs() > 0.6 {
                     let adj_db = delta_db.clamp(-12.0, 8.0);
-                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.15);
+                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.35);
                     Some((v * 1000.0).round() / 1000.0)
                 } else {
                     None
@@ -1266,15 +1347,15 @@ pub(crate) fn calibrate_a3_clips_in_place(
                 .as_deref()
                 .is_some_and(|s| s.starts_with("diegetic_music"));
             let target_bed_db = if is_diegetic {
-                (dlg_db - 6.5).clamp(-38.0, -20.5)
+                (dlg_db - 5.5).clamp(-33.0, -19.0)
             } else {
-                (dlg_db - 10.5).clamp(-42.0, -24.0)
+                (dlg_db - 8.0).clamp(-35.5, -21.0)
             };
             let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * target_a3_bus_vol).log10();
             let delta_db = target_bed_db - cur_bed_db;
             if delta_db.abs() > 0.6 {
                 let adj_db = delta_db.clamp(-12.0, 8.0);
-                clip.volume = ((clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.15) * 1000.0).round() / 1000.0;
+                clip.volume = ((clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.35) * 1000.0).round() / 1000.0;
             }
         }
         let is_vocal_song = clip
@@ -1984,5 +2065,122 @@ mod tests {
         assert!((500..=800).contains(&clips[0].fade_out_ms));
         let floor = 10f64.powf(-7.0 / 20.0);
         assert!(clips[0].gain_points[0].level >= floor - 1e-4);
+    }
+
+    #[test]
+    fn scoring_mix_defaults_preserve_valid_bgm_and_smooth_instrumental_duck() {
+        let mix = AudioMixSettings {
+            bgm_volume: 0.85,
+            music_duck: true,
+            music_duck_db: 6.5,
+            music_release_ms: 900,
+            music_bridge_gap_ms: None,
+            ..Default::default()
+        };
+        let inst = resolve_scoring_mix_defaults(&mix, false, None);
+        assert!((inst.bgm_volume - 0.85).abs() < 1e-6);
+        assert!((inst.music_duck_db - 4.8).abs() < 1e-6);
+        assert_eq!(inst.music_release_ms, 1_200);
+        assert_eq!(inst.music_bridge_gap_ms, 4_500);
+
+        let vocal = resolve_scoring_mix_defaults(
+            &AudioMixSettings {
+                music_duck_db: 10.0,
+                ..mix.clone()
+            },
+            true,
+            None,
+        );
+        assert!((vocal.music_duck_db - 6.5).abs() < 1e-6);
+
+        let oob = resolve_scoring_mix_defaults(
+            &AudioMixSettings {
+                bgm_volume: 0.20,
+                ..mix
+            },
+            false,
+            None,
+        );
+        assert!((oob.bgm_volume - 0.46).abs() < 1e-6);
+    }
+
+    #[test]
+    fn on_music_duck_enabled_strips_baked_speech_dips_and_preserves_locked_clips() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset};
+        let mut proj = init_project_from_media(
+            Some("防双重闪避".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "/tmp/nonexistent_vid_for_duck_test.mp4".into(),
+                duration_ms: 10_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 1024,
+                sha256_prefix: "bbbb".into(),
+                preview: None,
+            },
+        );
+        proj.audio_mix.music_duck = true;
+        proj.audio_mix.music_duck_db = 6.5;
+        proj.audio_mix.music_release_ms = 900;
+        let baked_pts = vec![
+            GainPoint { time_ms: 0, level: 0.98 },
+            GainPoint { time_ms: 2000, level: 0.38 },
+            GainPoint { time_ms: 5000, level: 0.95 },
+        ];
+        proj.audio_clips = vec![
+            AudioClip {
+                clip_id: "auto_unlocked".into(),
+                track_id: "a3".into(),
+                label: "BGM".into(),
+                path: "/tmp/nonexistent_bgm_1.mp3".into(),
+                start_ms: 0,
+                duration_ms: 5000,
+                source_in_ms: 0,
+                source_duration_ms: 5000,
+                speed: 1.0,
+                volume: 0.3,
+                muted: false,
+                locked: false,
+                fade_in_ms: 200,
+                fade_out_ms: 200,
+                gain_points: baked_pts.clone(),
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: Some("local_story_match".into()),
+                stem_origin: Some("dramatic_bgm:standoff".into()),
+                waveform_peaks: Vec::new(),
+            },
+            AudioClip {
+                clip_id: "auto_locked".into(),
+                track_id: "a3".into(),
+                label: "LOCKED".into(),
+                path: "/tmp/nonexistent_bgm_2.mp3".into(),
+                start_ms: 5000,
+                duration_ms: 5000,
+                source_in_ms: 0,
+                source_duration_ms: 5000,
+                speed: 1.0,
+                volume: 0.3,
+                muted: false,
+                locked: true,
+                fade_in_ms: 200,
+                fade_out_ms: 200,
+                gain_points: baked_pts,
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: Some("local_story_match".into()),
+                stem_origin: Some("dramatic_bgm:epic".into()),
+                waveform_peaks: Vec::new(),
+            },
+        ];
+        on_music_duck_enabled(&mut proj, false, false);
+        assert!((proj.audio_mix.music_duck_db - 4.8).abs() < 1e-6);
+        assert_eq!(proj.audio_mix.music_release_ms, 1_200);
+        assert_eq!(proj.audio_mix.music_bridge_gap_ms, Some(4_500));
+        assert!(proj.audio_clips[0].gain_points.is_empty());
+        assert_eq!(proj.audio_clips[1].gain_points.len(), 3);
     }
 }

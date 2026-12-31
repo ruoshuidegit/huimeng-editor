@@ -189,9 +189,6 @@ export default function ProjectHub({
     setCloudAuth(next);
     setDubRefreshSeq((n) => n + 1);
     onCloudAuthChange?.(next);
-    if (next.logged_in) {
-      void invoke("editor_entitlement_refresh").catch(() => {});
-    }
   }
 
   useEffect(() => {
@@ -217,9 +214,6 @@ export default function ProjectHub({
       setCloudAuth(event.payload);
       setDubRefreshSeq((n) => n + 1);
       onCloudAuthChangeRef.current?.(event.payload);
-      if (event.payload?.logged_in) {
-        void invoke("editor_entitlement_refresh").catch(() => {});
-      }
     });
     return () => {
       active = false;

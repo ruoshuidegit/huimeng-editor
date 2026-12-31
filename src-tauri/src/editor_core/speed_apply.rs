@@ -27,10 +27,13 @@ fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), Edit
                     .auto_subtitles
                     .iter()
                     .any(|s| touches(s.start_ms, s.end_ms))
-                || project
-                    .audio_clips
-                    .iter()
-                    .any(|c| c.track_id == "a2" && touches(c.start_ms, c.end_ms()))
+                || project.audio_clips.iter().any(|c| {
+                    c.track_id == "a2"
+                        && !c.muted
+                        && c.volume > 0.001
+                        && c.stem_origin.as_deref() != Some("separated")
+                        && touches(c.start_ms, c.end_ms())
+                })
             {
                 return Err(EditorError::speech_protected(
                     "待裁片段涉及对白、字幕或配音，请重新核对",
@@ -548,9 +551,57 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         .any(|t| t.track_id == "a2" && t.locked);
     let mut kept_audio = Vec::with_capacity(audio.len());
     for mut clip in audio.drain(..) {
-        if clip.track_id == "a2" {
+        if clip.track_id == "a2"
+            && !clip.muted
+            && clip.volume > 0.001
+            && clip.stem_origin.as_deref() != Some("separated")
+        {
             clock.dub(&mut clip, a2_locked)?;
             kept_audio.push(clip);
+        } else if clip.track_id == "a2" {
+            if a2_locked || clip.locked {
+                kept_audio.push(clip);
+            } else {
+                let old_s = clip.start_ms;
+                let new_s = clock.at(old_s);
+                let new_e = clock.at(clip.end_ms());
+                if new_e > new_s {
+                    let mut dur = new_e - new_s;
+                    if clip.source_duration_ms > 0 {
+                        let max_avail = ((clip.source_duration_ms.saturating_sub(clip.source_in_ms)) as f64
+                            / clip.speed.max(0.1))
+                        .round() as u64;
+                        if max_avail > 0 {
+                            dur = dur.min(max_avail);
+                        }
+                    }
+                    let local = |ms: u64| {
+                        clock
+                            .at(old_s.saturating_add(ms))
+                            .saturating_sub(new_s)
+                            .min(dur)
+                    };
+                    clip.fade_in_ms = local(clip.fade_in_ms).min(dur / 2);
+                    clip.fade_out_ms =
+                        dur.saturating_sub(local(clip.duration_ms.saturating_sub(clip.fade_out_ms)))
+                            .min(dur.saturating_sub(clip.fade_in_ms));
+                    for pt in &mut clip.gain_points {
+                        pt.time_ms = local(pt.time_ms);
+                    }
+                    clip.gain_points.sort_by_key(|pt| pt.time_ms);
+                    clip.gain_points.dedup_by(|a, b| {
+                        if a.time_ms == b.time_ms {
+                            b.level = a.level;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    clip.start_ms = new_s;
+                    clip.duration_ms = dur;
+                    kept_audio.push(clip);
+                }
+            }
         } else if matches!(clip.track_id.as_str(), "a4" | "a5" | "a6") {
             let tid_locked = project
                 .audio_tracks
@@ -1371,5 +1422,61 @@ mod tests {
         assert_eq!(res2[1].visual_effect, None);
         assert_eq!(res2[1].transition.as_deref(), Some("fadewhite"));
         assert_eq!(res2[1].transition_duration_ms, Some(200));
+    }
+
+    #[test]
+    fn aggressive_allows_separated_and_muted_a2_while_guarding_real_dub() {
+        let mut p = init_project_from_media_list(None, vec![asset("one"), asset("two")]).unwrap();
+        p.tracks[0].clips[0].start_ms = 0;
+        p.tracks[0].clips[0].duration_ms = 4000;
+        p.tracks[0].clips[1].start_ms = 4000;
+        p.tracks[0].clips[1].duration_ms = 4000;
+
+        let mut sep = audio("a2");
+        sep.clip_id = "sep_a2".into();
+        sep.start_ms = 0;
+        sep.duration_ms = 8000;
+        sep.source_in_ms = 0;
+        sep.source_duration_ms = 8000;
+        sep.stem_origin = Some("separated".into());
+
+        let mut muted_dub = audio("a2");
+        muted_dub.clip_id = "muted_dub".into();
+        muted_dub.start_ms = 500;
+        muted_dub.duration_ms = 1000;
+        muted_dub.muted = true;
+
+        p.audio_clips = vec![sep, muted_dub];
+        let agg_plan = SmartPlan {
+            trim_aggressiveness: "aggressive".into(),
+            before_ms: 8000,
+            duration_ms: 4000,
+            removals: vec![Removal {
+                start_ms: 0,
+                end_ms: 4000,
+                reason: "激进删镜".into(),
+            }],
+            decisions: vec![clip("clip_2", 4000, 8000)],
+            ..Default::default()
+        };
+        apply(&mut p, &agg_plan).unwrap();
+        assert_eq!(p.total_duration_ms(), 4000);
+        let kept_sep = p.audio_clips.iter().find(|c| c.clip_id == "sep_a2").unwrap();
+        assert_eq!((kept_sep.start_ms, kept_sep.duration_ms), (0, 4000));
+
+        // 真实未静音配音仍报 SPEECH_PROTECTED
+        let mut p_real = init_project_from_media_list(None, vec![asset("one"), asset("two")]).unwrap();
+        p_real.tracks[0].clips[0].start_ms = 0;
+        p_real.tracks[0].clips[0].duration_ms = 4000;
+        p_real.tracks[0].clips[1].start_ms = 4000;
+        p_real.tracks[0].clips[1].duration_ms = 4000;
+        let mut real_dub = audio("a2");
+        real_dub.start_ms = 500;
+        real_dub.duration_ms = 1000;
+        p_real.audio_clips = vec![real_dub];
+        assert_eq!(
+            apply(&mut p_real, &agg_plan).unwrap_err().code,
+            "SPEECH_PROTECTED"
+        );
     }
 }

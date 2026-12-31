@@ -18,6 +18,107 @@ pub struct Motion {
     pub peak_ms: Option<u64>,
     pub end_ms: Option<u64>,
     pub strength: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_end_ms: Option<u64>,
+    #[serde(default)]
+    pub mean_strength: f64,
+    /// 每 100ms 一格的归一化运动强度曲线 [0.0..=1.0]，仅用于本地剪辑决策，不发送云端。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile: Vec<f32>,
+}
+
+impl Motion {
+    /// 返回 `[start_ms, end_ms)` 内的 `(max_motion, mean_motion)`；`profile` 为空时返回 `None`。
+    pub fn range_stats(&self, start_ms: u64, end_ms: u64) -> Option<(f32, f32)> {
+        if self.profile.is_empty() || end_ms <= start_ms {
+            return None;
+        }
+        let lo = (start_ms / 100) as usize;
+        let hi = end_ms.div_ceil(100) as usize;
+        let lo = lo.min(self.profile.len());
+        let hi = hi.min(self.profile.len());
+        if lo >= hi {
+            return None;
+        }
+        let slice = &self.profile[lo..hi];
+        let mut max_v = 0.0_f32;
+        let mut sum_v = 0.0_f32;
+        for &v in slice {
+            if v > max_v {
+                max_v = v;
+            }
+            sum_v += v;
+        }
+        Some((max_v, sum_v / slice.len() as f32))
+    }
+
+    /// 扫描运动曲线首尾静态边缘，返回 `(active_head_ms, active_tail_ms)`；全静返回 `Some((duration_ms, 0))`。
+    pub fn dead_edges(&self, duration_ms: u64, static_th: f32) -> Option<(u64, u64)> {
+        if self.profile.is_empty() {
+            return None;
+        }
+        let Some(first) = self.profile.iter().position(|&v| v >= static_th) else {
+            return Some((duration_ms, 0));
+        };
+        let last = self.profile.iter().rposition(|&v| v >= static_th).unwrap_or(first);
+        let active_head_ms = (first as u64 * 100).min(duration_ms);
+        let active_tail_ms = (((last + 1) as u64) * 100).min(duration_ms);
+        Some((active_head_ms, active_tail_ms))
+    }
+
+    /// 在 `profile` 上滑窗选出视觉能量最高且切口尽量避开动作峰值的 `target_ms` 核心窗口。
+    pub fn find_best_visual_core(&self, duration_ms: u64, target_ms: u64) -> Option<(u64, u64)> {
+        if self.profile.len() < 4 || duration_ms <= target_ms || target_ms < 100 {
+            return None;
+        }
+        let n_bins = self.profile.len();
+        let win_bins = ((target_ms + 99) / 100).max(1) as usize;
+        if win_bins >= n_bins {
+            return None;
+        }
+        let max_start_ms = duration_ms.saturating_sub(target_ms);
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_s = 0_u64;
+        let mut s_ms = 0_u64;
+        loop {
+            let s_clamped = s_ms.min(max_start_ms);
+            let e_clamped = (s_clamped + target_ms).min(duration_ms);
+            let lo = ((s_clamped / 100) as usize).min(n_bins - 1);
+            let hi = ((e_clamped.div_ceil(100)) as usize).min(n_bins).max(lo + 1);
+            let mut energy_sum = 0.0_f32;
+            let mut peak_val = 0.0_f32;
+            for &v in &self.profile[lo..hi] {
+                energy_sum += v;
+                if v > peak_val {
+                    peak_val = v;
+                }
+            }
+            let left_edge_motion = if lo > 0 {
+                self.profile[lo].max(self.profile[lo - 1])
+            } else {
+                0.0
+            };
+            let right_edge_motion = if hi < n_bins {
+                self.profile[hi - 1].max(self.profile[hi])
+            } else {
+                0.0
+            };
+            let edge_penalty = left_edge_motion * 1.4 + right_edge_motion * 1.6;
+            let tail_trim_bias = -0.08 * (s_clamped as f32 / duration_ms.max(1) as f32);
+            let score = energy_sum + peak_val * 2.5 - edge_penalty + tail_trim_bias;
+            if score > best_score {
+                best_score = score;
+                best_s = s_clamped;
+            }
+            if s_clamped >= max_start_ms {
+                break;
+            }
+            s_ms = s_ms.saturating_add(100);
+        }
+        Some((best_s, (best_s + target_ms).min(duration_ms)))
+    }
 }
 
 fn read_error(err: std::io::Error) -> EditorError {
@@ -241,8 +342,29 @@ fn anchors(scores: &[f64], rate: u64, duration_ms: u64) -> Motion {
     sorted.sort_by(f64::total_cmp);
     let floor = sorted[(n - 1) * 3 / 10];
     let value = levels[peak];
+    let n_bins = ((duration_ms + 99) / 100).max(1) as usize;
+    let mut profile = vec![0.0_f32; n_bins];
+    for (i, &lv) in levels.iter().enumerate() {
+        let t_ms = (i as u64 * 1000 + rate / 2) / rate;
+        let bin = ((t_ms / 100) as usize).min(n_bins - 1);
+        let norm = (lv / 48.0).clamp(0.0, 1.0) as f32;
+        if norm > profile[bin] {
+            profile[bin] = norm;
+        }
+    }
+    let mean_strength = ((levels.iter().sum::<f64>() / n as f64) / 48.0).clamp(0.0, 1.0);
+    let active_th = 2.0_f64.max(floor * 1.25 + 0.8);
+    let first_act = levels.iter().position(|&v| v >= active_th);
+    let last_act = levels.iter().rposition(|&v| v >= active_th);
+    let mut active_start_ms = first_act.map(|i| (i as u64 * 1000 + rate / 2) / rate);
+    let mut active_end_ms =
+        last_act.map(|i| (((i + 1) as u64 * 1000 + rate / 2) / rate).min(duration_ms));
     let mut result = Motion {
         strength: (value / 48.0).min(1.0),
+        mean_strength,
+        active_start_ms,
+        active_end_ms,
+        profile,
         ..Motion::default()
     };
     if value < 2.5_f64.max(floor * 1.35 + 1.0) {
@@ -256,9 +378,16 @@ fn anchors(scores: &[f64], rate: u64, duration_ms: u64) -> Motion {
     while right + 1 < n && levels[right + 1] >= threshold {
         right += 1;
     }
-    result.onset_ms = Some((left as u64 * 1000 + rate / 2) / rate);
-    result.peak_ms = Some((peak as u64 * 1000 + 500 + rate / 2) / rate);
-    result.end_ms = Some((((right + 1) as u64 * 1000 + rate / 2) / rate).min(duration_ms));
+    let onset = (left as u64 * 1000 + rate / 2) / rate;
+    let peak_at = (peak as u64 * 1000 + 500 + rate / 2) / rate;
+    let end = (((right + 1) as u64 * 1000 + rate / 2) / rate).min(duration_ms);
+    active_start_ms = Some(active_start_ms.map_or(onset, |a| a.min(onset)));
+    active_end_ms = Some(active_end_ms.map_or(end, |a| a.max(end)));
+    result.onset_ms = Some(onset);
+    result.peak_ms = Some(peak_at);
+    result.end_ms = Some(end);
+    result.active_start_ms = active_start_ms;
+    result.active_end_ms = active_end_ms;
     result
 }
 
@@ -771,9 +900,45 @@ mod tests {
         assert!((1280..=1630).contains(&m.end_ms.unwrap()), "{m:?}");
         assert!(m.strength > 0.35);
         assert!(motion(&tools, &source, 0, 1000).unwrap().peak_ms.is_none());
+        let idle = motion(&tools, &source, 0, 1000).unwrap();
+        assert_eq!(idle.mean_strength, 0.0);
+        assert!(idle.active_start_ms.is_none() && idle.active_end_ms.is_none());
+        assert!(m.mean_strength > 0.0);
+        assert!(!m.profile.is_empty());
+        assert!(m.active_start_ms.unwrap() <= m.onset_ms.unwrap());
+        assert!(m.active_end_ms.unwrap() >= m.end_ms.unwrap());
         assert!(anchors(&[0.0, 0.0, 90.0, 0.0, 0.0], 24, 250)
             .peak_ms
             .is_none());
+    }
+
+    #[test]
+    fn motion_profile_range_stats_dead_edges_and_visual_core() {
+        // 5000ms (50 bins of 100ms): 0..3200ms static, 3200..4400ms strong action, 4400..5000ms static
+        let mut profile = vec![0.01_f32; 50];
+        for b in 32..44 {
+            profile[b] = 0.45;
+        }
+        let m = Motion {
+            strength: 0.45,
+            mean_strength: 0.12,
+            profile,
+            ..Motion::default()
+        };
+        let (max_q, mean_q) = m.range_stats(500, 2000).unwrap();
+        let (max_a, mean_a) = m.range_stats(3200, 4400).unwrap();
+        assert!(max_q < 0.02 && mean_q < 0.02);
+        assert!(max_a > 0.4 && mean_a > 0.4);
+        assert_eq!(m.dead_edges(5000, 0.05), Some((3200, 4400)));
+        // Visual core of 1500ms must lock onto the late action [3000..4500] instead of blind 28% cut [1400..2900]
+        let (cs, ce) = m.find_best_visual_core(5000, 1500).unwrap();
+        assert!(cs <= 3200 && ce >= 4400, "core [{cs}, {ce}] should cover late action 3200..4400");
+
+        let flat = Motion {
+            profile: vec![0.0_f32; 20],
+            ..Motion::default()
+        };
+        assert_eq!(flat.dead_edges(2000, 0.05), Some((2000, 0)));
     }
 
     #[test]

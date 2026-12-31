@@ -196,6 +196,7 @@ pub struct SpeedShot {
     pub suggested_preset: String,
     pub emotion: String,
     pub action_ms: Option<u64>,
+    pub trimmed_by_polish: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -432,6 +433,22 @@ impl SpeedShot {
                 if hint == "impact" && self.anchor().is_none() {
                     return "off";
                 }
+                if strategy.is_aggressive()
+                    && matches!(hint, "emotion" | "decelerate")
+                    && !self.reaction()
+                    && !contains(
+                        text,
+                        &["反转", "悬念", "集尾", "钩子", "揭晓", "真相大白", "揭开真相"],
+                    )
+                {
+                    return "off";
+                }
+                if strategy.is_aggressive()
+                    && self.trimmed_by_polish
+                    && matches!(hint, "transit" | "natural" | "accelerate")
+                {
+                    return "off";
+                }
                 return hint;
             }
         }
@@ -506,6 +523,12 @@ impl SpeedShot {
             };
         }
         if TRANSIT.is_match(text) {
+            if strategy.is_aggressive()
+                && self.trimmed_by_polish
+                && matches!(mode, "smart" | "natural" | "brisk")
+            {
+                return "off";
+            }
             return if mode == "cinematic" || genre == "suspense" {
                 "natural"
             } else {
@@ -514,6 +537,8 @@ impl SpeedShot {
         }
         if self.motion.strength < 0.05 && self.anchor().is_none() {
             return if strategy.is_aggressive()
+                && !self.trimmed_by_polish
+                && is_dragging_text(&self.text)
                 && matches!(mode, "smart" | "brisk" | "natural" | "action")
             {
                 "transit"
@@ -526,10 +551,22 @@ impl SpeedShot {
             return "decelerate";
         }
         if mode == "brisk" || genre == "comedy" {
+            if strategy.is_aggressive()
+                && self.trimmed_by_polish
+                && matches!(mode, "smart" | "natural" | "brisk")
+            {
+                return "off";
+            }
             return "transit";
         }
         if mode == "cinematic" && self.anchor().is_some() {
             return "emotion";
+        }
+        if strategy.is_aggressive()
+            && self.trimmed_by_polish
+            && matches!(mode, "smart" | "natural" | "brisk")
+        {
+            return "off";
         }
         "natural"
     }
@@ -955,10 +992,12 @@ mod tests {
                 peak_ms: Some(1500),
                 end_ms: Some(1800),
                 strength: 0.6,
+                ..Motion::default()
             },
             suggested_preset: "auto".into(),
             emotion: String::new(),
             action_ms: None,
+            trimmed_by_polish: false,
         }
     }
 
@@ -1231,6 +1270,7 @@ mod tests {
             peak_ms: None,
             end_ms: None,
             strength: 0.02,
+            ..Motion::default()
         };
         assert_eq!(one(&low, &mode("smart")).preset, "off");
         for m in ["smart", "brisk", "action"] {
@@ -1240,6 +1280,37 @@ mod tests {
             };
             assert_eq!(one(&low, &s).preset, "transit");
         }
+        // 已激进修剪的镜头不再叠加冗余 transit/natural 加速
+        let mut trimmed_low = low.clone();
+        trimmed_low.trimmed_by_polish = true;
+        assert_eq!(one(&trimmed_low, &agg).preset, "off");
+        assert_eq!(
+            one(
+                &trimmed_low,
+                &SpeedStrategy {
+                    trim_aggressiveness: "aggressive".into(),
+                    ..mode("brisk")
+                }
+            )
+            .preset,
+            "off"
+        );
+        // 普通静态镜（非拖沓过场）在激进模式下不盲目 1.35x 快放
+        let mut plain_static = shot("plain_static", "室内谈话后静坐");
+        plain_static.motion = Motion {
+            strength: 0.02,
+            ..Motion::default()
+        };
+        assert_eq!(one(&plain_static, &agg).preset, "off");
+        // 激进+智能模式下，非反应/非钩子镜头即使 AI 建议 emotion/decelerate 也不拖慢节奏
+        let mut ordinary = shot("ordinary", "推门看一眼");
+        ordinary.suggested_preset = "emotion".into();
+        assert_eq!(one(&ordinary, &agg).preset, "off");
+        ordinary.suggested_preset = "decelerate".into();
+        assert_eq!(one(&ordinary, &agg).preset, "off");
+        let mut hook = shot("hook", "集尾悬念反转");
+        hook.suggested_preset = "decelerate".into();
+        assert_eq!(one(&hook, &agg).preset, "decelerate");
         let nat = SpeedStrategy {
             trim_aggressiveness: "aggressive".into(),
             ..mode("natural")

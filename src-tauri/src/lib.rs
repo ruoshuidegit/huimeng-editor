@@ -22,6 +22,34 @@ use proxy::ProxySettings;
 #[derive(Default)]
 struct ProxySettingsLock(Mutex<()>);
 
+#[derive(Default)]
+struct LastSyncedAuthState(Mutex<Option<editor_core::cloud::CloudAuthStatus>>);
+
+impl LastSyncedAuthState {
+    fn record(&self, status: &editor_core::cloud::CloudAuthStatus) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(status.clone());
+        }
+    }
+
+    fn take_if_changed(&self, status: &editor_core::cloud::CloudAuthStatus) -> bool {
+        let Ok(mut guard) = self.0.lock() else {
+            return false;
+        };
+        match guard.as_ref() {
+            None => {
+                *guard = Some(status.clone());
+                false
+            }
+            Some(prev) if prev == status => false,
+            Some(_) => {
+                *guard = Some(status.clone());
+                true
+            }
+        }
+    }
+}
+
 pub(crate) fn app_locale(app: &tauri::AppHandle) -> DesktopLocale {
     *app.state::<DesktopLocale>()
 }
@@ -160,6 +188,9 @@ pub fn notify_editor_auth_changed(
     app: &tauri::AppHandle,
     status: &editor_core::cloud::CloudAuthStatus,
 ) {
+    if let Some(last_auth) = app.try_state::<LastSyncedAuthState>() {
+        last_auth.record(status);
+    }
     if let Some(bridge) = app.try_state::<editor_bridge::EditorBridgeState>() {
         let (_, prev_uid, prev_origin) = bridge.server.bridge_meta_snapshot();
         let new_uid = if status.logged_in {
@@ -193,13 +224,22 @@ pub fn notify_editor_auth_changed(
         let app_lease = app.clone();
         let lease_proxy = resolve_proxy_settings(app).proxy_url().ok().flatten();
         tauri::async_runtime::spawn(async move {
-            if editor_core::cloud::cloud_refresh_entitlement_lease(lease_proxy)
-                .await
-                .is_ok()
+            if let Ok(snapshot) = editor_core::cloud::cloud_refresh_entitlement_lease(lease_proxy).await
             {
                 editor_bridge::sync_bridge_after_lease_refresh(&app_lease);
+                let _ = app_lease.emit_to(LOCAL_EDITOR_WINDOW, "entitlement-updated", &snapshot);
             }
         });
+    }
+}
+
+fn sync_editor_auth_if_changed(app: &tauri::AppHandle) {
+    let status = editor_core::cloud::current_cloud_auth_status_local();
+    let changed = app
+        .try_state::<LastSyncedAuthState>()
+        .is_none_or(|state| state.take_if_changed(&status));
+    if changed {
+        notify_editor_auth_changed(app, &status);
     }
 }
 
@@ -236,7 +276,7 @@ pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
         window.show()?;
         window.unminimize()?;
         window.set_focus()?;
-        notify_editor_auth_changed(app, &editor_core::cloud::current_cloud_auth_status_local());
+        sync_editor_auth_if_changed(app);
         return Ok(());
     }
     let builder = WebviewWindowBuilder::new(
@@ -266,10 +306,7 @@ pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
     let focus_app = app.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::Focused(true) = event {
-            notify_editor_auth_changed(
-                &focus_app,
-                &editor_core::cloud::current_cloud_auth_status_local(),
-            );
+            sync_editor_auth_if_changed(&focus_app);
         }
     });
     let _ = window.show();
@@ -280,8 +317,49 @@ pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_settings_url, legacy_proxy_settings_path};
+    use super::{is_local_settings_url, legacy_proxy_settings_path, LastSyncedAuthState};
+    use crate::editor_core::cloud::{CloudAuthStatus, CloudUser};
     use std::path::Path;
+
+    fn sample_auth(logged_in: bool, base_url: &str, uid: Option<i64>) -> CloudAuthStatus {
+        CloudAuthStatus {
+            logged_in,
+            base_url: base_url.to_string(),
+            user: uid.map(|id| CloudUser {
+                id,
+                username: format!("user_{id}"),
+                email: format!("user_{id}@example.com"),
+                full_name: None,
+                avatar_url: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn last_synced_auth_state_only_triggers_on_actual_change() {
+        let state = LastSyncedAuthState::default();
+        let out = sample_auth(false, "https://tapxflow.com", None);
+        let u1 = sample_auth(true, "https://tapxflow.com", Some(1));
+        let u2 = sample_auth(true, "https://tapxflow.com", Some(2));
+        let u2_local = sample_auth(true, "http://localhost:5011", Some(2));
+
+        // 首次记录只建立基线，不触发重复通知。
+        assert!(!state.take_if_changed(&out));
+        assert!(!state.take_if_changed(&out));
+
+        // 登录状态、用户或站点变更时触发，并更新基线。
+        assert!(state.take_if_changed(&u1));
+        assert!(!state.take_if_changed(&u1));
+        assert!(state.take_if_changed(&u2));
+        assert!(!state.take_if_changed(&u2));
+        assert!(state.take_if_changed(&u2_local));
+        assert!(!state.take_if_changed(&u2_local));
+
+        // 显式 record 后重复同步相同状态不再触发。
+        state.record(&out);
+        assert!(!state.take_if_changed(&out));
+        assert!(state.take_if_changed(&u1));
+    }
 
     #[test]
     fn settings_navigation_only_allows_local_app_origins() {
@@ -333,6 +411,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(locale)
         .manage(ProxySettingsLock::default())
+        .manage(LastSyncedAuthState::default())
         .manage(deep_link::DeepLinkState::default())
         .manage(editor_bridge::CloudPullCancelState::default())
         .manage(updater::UpdaterState::default())
@@ -553,6 +632,8 @@ pub fn run() {
                     eprintln!("[editor] 初始化本地自动剪辑服务失败：{err}");
                 }
             }
+            app.state::<LastSyncedAuthState>()
+                .record(&editor_core::cloud::current_cloud_auth_status_local());
             tauri::async_runtime::spawn_blocking(|| {
                 let gc = editor_core::storage::gc_stale_temp_dirs();
                 if gc.removed_entries > 0 || gc.freed_bytes > 0 {

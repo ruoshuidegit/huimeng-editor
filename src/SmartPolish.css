@@ -163,6 +163,27 @@
 .hm-speed-filter small { margin: 0; }
 .hm-speed-row { border-top: 1px solid var(--hm-line); padding-block: 7px; }
 .hm-speed-row-head { margin-bottom: 3px; }
+.hm-removal-summary { color: var(--hm-muted); margin-bottom: 4px; }
+.hm-removal-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.hm-removal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--hm-tint);
+  background: var(--hm-accent-soft);
+  border: 1px solid var(--hm-accent-border);
+  white-space: nowrap;
+}
+.hm-speed-review .hm-removal-dur { margin-top: 0; white-space: nowrap; }
+.hm-speed-review .hm-removal-reason {
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .hm-speed-review .hm-link-btn { padding: 0; font-size: 11px; }
 .hm-speed-reason { padding: 4px 0; }
 @media (max-width: 680px) {

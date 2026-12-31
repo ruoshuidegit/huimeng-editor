@@ -2167,6 +2167,10 @@ pub async fn cloud_refresh_entitlement_lease(
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
 
+    static LEASE_REFRESH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    let _guard = LEASE_REFRESH_LOCK.lock().await;
+
     flush_pending_integrity_telemetry_async(proxy_url.clone()).await;
     if hm_security_core::taint::should_degrade_silently() {
         return Ok(super::entitlement::current_entitlement_snapshot());
@@ -7243,7 +7247,7 @@ mod tests {
         let tools = resolve_ffmpeg_tools().expect("ffmpeg required for sync test");
         let tmp = TempDir::new().unwrap();
         let sample_mp4 = tmp.path().join("new_shot.mp4");
-        let status = std::process::Command::new(&tools.ffmpeg_bin)
+        let status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
             .args([
                 "-y",
                 "-f", "lavfi", "-i", "color=c=black:s=320x180:d=1:r=24",

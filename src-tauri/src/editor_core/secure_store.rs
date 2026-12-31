@@ -21,12 +21,43 @@ const WIN_MAGIC: &[u8] = b"HMV1W";
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::path::Path;
     use std::ptr;
+    use std::sync::OnceLock;
+
+    type Hkey = *mut core::ffi::c_void;
+    const HKEY_LOCAL_MACHINE: Hkey = -2147483646i32 as isize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_WOW64_64KEY: u32 = 0x0000_0100;
+    const ERROR_SUCCESS: i32 = 0;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const MAX_REG_VALUE_BYTES: u32 = 4096;
 
     #[repr(C)]
     struct DataBlob {
         cb_data: u32,
         pb_data: *mut u8,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *const u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
     }
 
     #[link(name = "crypt32")]
@@ -134,6 +165,105 @@ mod platform {
             let _ = LocalFree(out_blob.pb_data.cast());
         }
         Some(plain)
+    }
+
+    struct RegKeyGuard(Hkey);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn utf16_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_machine_guid_win32() -> Option<String> {
+        let subkey = utf16_nul(r"SOFTWARE\Microsoft\Cryptography");
+        let value_name = utf16_nul("MachineGuid");
+        let mut hkey: Hkey = ptr::null_mut();
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if open_rc != ERROR_SUCCESS || hkey.is_null() {
+            return None;
+        }
+        let key_guard = RegKeyGuard(hkey);
+
+        let mut value_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let size_rc = unsafe {
+            RegQueryValueExW(
+                key_guard.0,
+                value_name.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut cb_data,
+            )
+        };
+        if size_rc != ERROR_SUCCESS
+            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+            || !(2..=MAX_REG_VALUE_BYTES).contains(&cb_data)
+        {
+            return None;
+        }
+
+        let mut buf = vec![0u8; cb_data as usize];
+        let read_rc = unsafe {
+            RegQueryValueExW(
+                key_guard.0,
+                value_name.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr(),
+                &mut cb_data,
+            )
+        };
+        if read_rc != ERROR_SUCCESS || !matches!(value_type, REG_SZ | REG_EXPAND_SZ) {
+            return None;
+        }
+        let used = (cb_data as usize).min(buf.len());
+        super::decode_win32_reg_sz_utf16(&buf[..used])
+    }
+
+    pub fn read_machine_anchor() -> String {
+        static ANCHOR: OnceLock<String> = OnceLock::new();
+        ANCHOR
+            .get_or_init(|| {
+                let comp = std::env::var("COMPUTERNAME").unwrap_or_default();
+                let user = std::env::var("USERNAME").unwrap_or_default();
+                if let Some(guid) = read_machine_guid_win32() {
+                    return format!("win:{guid}:{user}");
+                }
+                if let Ok(res) = crate::editor_core::ffmpeg::make_command(Path::new("reg"))
+                    .args([
+                        "query",
+                        r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                        "/v",
+                        "MachineGuid",
+                    ])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&res.stdout);
+                    if let Some(guid) = super::parse_reg_query_machine_guid(&text) {
+                        return format!("win:{guid}:{user}");
+                    }
+                }
+                format!("win-fallback:{comp}:{user}")
+            })
+            .clone()
     }
 }
 
@@ -303,37 +433,38 @@ mod platform {
     }
 }
 
-pub(crate) fn read_machine_anchor_pub() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        let comp = std::env::var("COMPUTERNAME").unwrap_or_default();
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let out = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .output();
-        if let Ok(res) = out {
-            let text = String::from_utf8_lossy(&res.stdout);
-            for line in text.lines() {
-                if line.contains("MachineGuid") {
-                    if let Some(val) = line.split_whitespace().last() {
-                        if !val.trim().is_empty() {
-                            return format!("win:{}:{user}", val.trim());
-                        }
-                    }
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn decode_win32_reg_sz_utf16(bytes: &[u8]) -> Option<String> {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if code == 0 {
+            break;
+        }
+        units.push(code);
+    }
+    let decoded = String::from_utf16_lossy(&units);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_reg_query_machine_guid(output: &str) -> Option<&str> {
+    for line in output.lines() {
+        if line.contains("MachineGuid") {
+            if let Some(val) = line.split_whitespace().last() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && trimmed != "MachineGuid" && trimmed != "REG_SZ" {
+                    return Some(trimmed);
                 }
             }
         }
-        format!("win-fallback:{comp}:{user}")
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        platform::read_machine_anchor()
-    }
+    None
+}
+
+pub(crate) fn read_machine_anchor_pub() -> String {
+    platform::read_machine_anchor()
 }
 
 pub fn secure_delete_file(path: &Path) {
@@ -509,5 +640,37 @@ mod tests {
         assert!(!legacy.exists());
         let enc_bytes = fs::read(&enc).unwrap();
         assert!(!String::from_utf8_lossy(&enc_bytes).contains("legacy-ark-key"));
+    }
+
+    #[test]
+    fn decodes_win32_utf16_reg_sz_values() {
+        let to_utf16_le = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        };
+        let mut uuid_nul = to_utf16_le("12345678-1234-1234-1234-1234567890ab\0ignored");
+        uuid_nul.push(0xAA); // odd trailing byte must be ignored
+        assert_eq!(
+            decode_win32_reg_sz_utf16(&uuid_nul).as_deref(),
+            Some("12345678-1234-1234-1234-1234567890ab")
+        );
+
+        let padded = to_utf16_le("  abcd-ef01  \0\0");
+        assert_eq!(decode_win32_reg_sz_utf16(&padded).as_deref(), Some("abcd-ef01"));
+
+        assert_eq!(decode_win32_reg_sz_utf16(&[]), None);
+        assert_eq!(decode_win32_reg_sz_utf16(&[0, 0]), None);
+        assert_eq!(decode_win32_reg_sz_utf16(&to_utf16_le("   \0")), None);
+    }
+
+    #[test]
+    fn parses_reg_query_machine_guid_output() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    12345678-aaaa-bbbb-cccc-000011112222\r\n";
+        assert_eq!(
+            parse_reg_query_machine_guid(sample),
+            Some("12345678-aaaa-bbbb-cccc-000011112222")
+        );
+        assert_eq!(parse_reg_query_machine_guid("    MachineGuid    REG_SZ    \r\n"), None);
+        assert_eq!(parse_reg_query_machine_guid("    OtherKey    REG_SZ    value\r\n"), None);
+        assert_eq!(parse_reg_query_machine_guid(""), None);
     }
 }

@@ -37,7 +37,7 @@ const guards = {
 };
 const trimModes = {
   conservative: ["保守删减（默认）", "仅删除已审核的黑场与静音废片，完整保留全部镜头与原停顿。"],
-  aggressive: ["激进删减（快节奏）", "自动删减无对白低运动拖沓镜头，并收紧对白镜首尾静音留白；仍保护对白、配音、字幕与关键情绪节拍。"],
+  aggressive: ["激进删减（爽剧快节奏）", "压实对白首尾气口与镜内长冷场，对无声过场/空镜晚进早出裁短，并删减确属无效重复的拖沓镜；双核实人声、动作与关键音效防误切。"],
 };
 type TrimAggressiveness = keyof typeof trimModes;
 type Mode = keyof typeof modes;
@@ -418,6 +418,14 @@ function DecisionRow({ item, number, seek }: {
   </div>;
 }
 
+function removalBadge(reason: string) {
+  if (reason.includes("激进删镜")) return "整删";
+  if (reason.includes("冷场")) return "压冷场";
+  if (reason.includes("镜首") || reason.includes("裁头")) return "裁头";
+  if (reason.includes("镜尾") || reason.includes("裁尾")) return "裁尾";
+  return "废片";
+}
+
 export function SmartDraftDetail({
   plan,
   seek,
@@ -435,12 +443,22 @@ export function SmartDraftDetail({
         : "云端视频分析 · 本机音频分析"
       : "分析来源待核对";
   const adjusted = plan.decisions.filter(changed).length;
+  const totalRemovedMs = plan.removals.reduce(
+    (sum, cut) => sum + Math.max(0, cut.end_ms - cut.start_ms),
+    0,
+  );
+  const removedPct = plan.before_ms > 0 ? Math.round((totalRemovedMs / plan.before_ms) * 100) : 0;
   return (
     <div className="hm-speed-review">
       <strong>
         原片 {seconds(plan.before_ms)} → 预计 {seconds(plan.duration_ms)}
         {plan.trim_aggressiveness === "aggressive" && " · 激进删减"}
       </strong>
+      {plan.removals.length > 0 && (
+        <small className="hm-removal-summary">
+          拟裁 {plan.removals.length} 处 · -{(totalRemovedMs / 1000).toFixed(2)}s (-{removedPct}%)
+        </small>
+      )}
       <details className="hm-speed-story">
         <summary>{modes[plan.mode as Mode]?.[0] || "智能精剪"} · 剧情与分析依据</summary>
         <small>{input}</small>
@@ -474,14 +492,25 @@ export function SmartDraftDetail({
         ))}
         <small>显示成片时间，点击可在剪前画面核对。</small>
       </section>}
-      {plan.removals.map((cut, i) => (
-        <div className="hm-speed-row" key={i}>
-          <button type="button" className="hm-link-btn" onClick={() => seek(cut.start_ms)}>
-            拟裁 {formatClock(cut.start_ms)} – {formatClock(cut.end_ms)}
-          </button>
-          <details className="hm-speed-story"><summary>裁剪原因</summary><p>{cut.reason}</p></details>
-        </div>
-      ))}
+      {plan.removals.map((cut, i) => {
+        const cutDur = Math.max(0, cut.end_ms - cut.start_ms);
+        return (
+          <div className="hm-speed-row hm-removal-row" key={i}>
+            <div className="hm-speed-row-head">
+              <span className="hm-removal-main">
+                <span className="hm-removal-badge">{removalBadge(cut.reason)}</span>
+                <button type="button" className="hm-link-btn" onClick={() => seek(cut.start_ms)}>
+                  {formatClock(cut.start_ms)} – {formatClock(cut.end_ms)}
+                </button>
+              </span>
+              <small className="hm-removal-dur">-{(cutDur / 1000).toFixed(2)}s</small>
+            </div>
+            <small className="hm-removal-reason" title={cut.reason}>
+              {cut.reason || "清理无效区间"}
+            </small>
+          </div>
+        );
+      })}
       {adjusted < plan.decisions.length && <div className="hm-speed-filter">
         <small>{adjusted ? `调整 ${adjusted} 段` : "未调整速度"}</small>
         <button type="button" className="hm-link-btn" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>

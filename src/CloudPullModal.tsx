@@ -62,8 +62,14 @@ export default function CloudPullModal({
 
   useEffect(() => {
     mountedRef.current = true;
+    let active = true;
+    const unlistenPromise = listen<EntitlementSnapshot>("entitlement-updated", (evt) => {
+      if (active) setEntitlement(evt.payload);
+    });
     return () => {
+      active = false;
       mountedRef.current = false;
+      void unlistenPromise.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -455,11 +461,6 @@ export default function CloudPullModal({
       });
       setPassword("");
       onAuthChange(next);
-      void invoke<EntitlementSnapshot>("editor_entitlement_refresh")
-        .then((ent) => {
-          if (mountedRef.current) setEntitlement(ent);
-        })
-        .catch(() => {});
     } catch (err) {
       setErrorMsg(formatSecurityErrorHint(publicErr(err, "登录失败，请检查账号和密码")));
     } finally {
@@ -498,11 +499,6 @@ export default function CloudPullModal({
       });
       setEmailCode("");
       onAuthChange(next);
-      void invoke<EntitlementSnapshot>("editor_entitlement_refresh")
-        .then((ent) => {
-          if (mountedRef.current) setEntitlement(ent);
-        })
-        .catch(() => {});
     } catch (err) {
       setErrorMsg(formatSecurityErrorHint(publicErr(err, "验证码登录失败")));
     } finally {

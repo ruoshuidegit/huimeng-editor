@@ -26,6 +26,14 @@ pub struct AggressiveRemoveShot {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AggressiveTrimShot {
+    pub index: usize,
+    pub keep_start_ms: u64,
+    pub keep_end_ms: u64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Review {
     pub story: String,
@@ -33,6 +41,8 @@ pub struct Review {
     pub remove: Vec<usize>,
     #[serde(default)]
     pub aggressive_remove_shots: Vec<AggressiveRemoveShot>,
+    #[serde(default)]
+    pub aggressive_trim_shots: Vec<AggressiveTrimShot>,
     // 逐项验证；一个人物候选不可靠不能使已验证的精剪镜头全部失效。
     #[serde(default)]
     pub appearances: Vec<Value>,
@@ -58,11 +68,19 @@ fn schema(names: &[String], aggressive: bool) -> Value {
     });
     if aggressive {
         required.push("aggressive_remove_shots");
+        required.push("aggressive_trim_shots");
         schema["properties"]["aggressive_remove_shots"] = json!({
             "type":"array","items":{
                 "type":"object","additionalProperties":false,
                 "required":["index","reason"],
                 "properties":{"index":integer,"reason":text}
+            }
+        });
+        schema["properties"]["aggressive_trim_shots"] = json!({
+            "type":"array","items":{
+                "type":"object","additionalProperties":false,
+                "required":["index","keep_start_ms","keep_end_ms","reason"],
+                "properties":{"index":integer,"keep_start_ms":integer,"keep_end_ms":integer,"reason":text}
             }
         });
     }
@@ -222,6 +240,133 @@ fn encode_proxy(
     Ok(out)
 }
 
+fn plan_aggressive_sample_points(
+    first: usize,
+    stop: usize,
+    windows: &[(u64, u64)],
+    protected: &[bool],
+    selected_indices: &[usize],
+    max_images: usize,
+    aggressive: bool,
+) -> Vec<(usize, u64)> {
+    let mut sample_points: Vec<(usize, u64)> = selected_indices
+        .iter()
+        .map(|&shot_idx| {
+            let (s_ms, e_ms) = windows[shot_idx];
+            let mid_ms = s_ms.saturating_add(e_ms.saturating_sub(s_ms) / 2);
+            (shot_idx, mid_ms)
+        })
+        .collect();
+    if aggressive && sample_points.len() < max_images {
+        let mut long_shots: Vec<(u64, usize)> = (first..stop)
+            .filter(|&n| !protected[n])
+            .map(|n| (windows[n].1.saturating_sub(windows[n].0), n))
+            .filter(|&(dur, _)| dur >= 2200)
+            .collect();
+        long_shots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (dur, shot_idx) in long_shots {
+            if sample_points.len() >= max_images {
+                break;
+            }
+            let (s_ms, _) = windows[shot_idx];
+            let head_ms = s_ms.saturating_add(dur * 20 / 100);
+            let tail_ms = s_ms.saturating_add(dur * 80 / 100);
+            if !sample_points.contains(&(shot_idx, head_ms)) {
+                sample_points.push((shot_idx, head_ms));
+            }
+            if sample_points.len() < max_images && !sample_points.contains(&(shot_idx, tail_ms)) {
+                sample_points.push((shot_idx, tail_ms));
+            }
+        }
+        sample_points.sort_by_key(|&(idx, at)| (idx, at));
+        sample_points.dedup();
+    }
+    sample_points
+}
+
+fn sanitize_aggressive_advice(
+    remove_items: Vec<AggressiveRemoveShot>,
+    trim_items: Vec<AggressiveTrimShot>,
+    first: usize,
+    stop: usize,
+    windows: &[(u64, u64)],
+    protected: &[bool],
+) -> (Vec<AggressiveRemoveShot>, Vec<AggressiveTrimShot>) {
+    let mut seen_agg = HashSet::new();
+    let mut cleaned_agg = Vec::new();
+    for item in remove_items {
+        if !(first..stop).contains(&item.index) {
+            eprintln!("[editor] 忽略越界的激进删镜建议: index={}", item.index);
+            continue;
+        }
+        if protected[item.index] {
+            eprintln!("[editor] 忽略命中受保护镜头的激进删镜建议: index={}", item.index);
+            continue;
+        }
+        if !valid_text(&item.reason, 120) {
+            eprintln!("[editor] 忽略理由非法的激进删镜建议: index={}", item.index);
+            continue;
+        }
+        if seen_agg.insert(item.index) {
+            cleaned_agg.push(AggressiveRemoveShot {
+                index: item.index,
+                reason: item.reason.trim().to_string(),
+            });
+        }
+    }
+    let max_remove = (stop - first).saturating_sub(1);
+    if cleaned_agg.len() > max_remove {
+        eprintln!(
+            "[editor] 激进删镜建议数量 {} 达到整批上限，截断保留 {} 条",
+            cleaned_agg.len(),
+            max_remove
+        );
+        cleaned_agg.truncate(max_remove);
+    }
+
+    let mut seen_trim = HashSet::new();
+    let mut cleaned_trims = Vec::new();
+    for item in trim_items {
+        if !(first..stop).contains(&item.index) {
+            eprintln!("[editor] 忽略越界的激进修剪建议: index={}", item.index);
+            continue;
+        }
+        if protected[item.index] {
+            eprintln!("[editor] 忽略命中受保护镜头的激进修剪建议: index={}", item.index);
+            continue;
+        }
+        if !valid_text(&item.reason, 120) {
+            eprintln!("[editor] 忽略理由非法的激进修剪建议: index={}", item.index);
+            continue;
+        }
+        let (a, b) = windows[item.index];
+        if item.keep_start_ms >= item.keep_end_ms
+            || item.keep_end_ms <= a
+            || item.keep_start_ms >= b
+        {
+            eprintln!(
+                "[editor] 忽略区间无效的激进修剪建议: index={} [{}, {}] vs [{}, {}]",
+                item.index, item.keep_start_ms, item.keep_end_ms, a, b
+            );
+            continue;
+        }
+        let ks = item.keep_start_ms.max(a);
+        let ke = item.keep_end_ms.min(b);
+        if ks >= ke {
+            continue;
+        }
+        if seen_trim.insert(item.index) {
+            cleaned_trims.push(AggressiveTrimShot {
+                index: item.index,
+                keep_start_ms: ks,
+                keep_end_ms: ke,
+                reason: item.reason.trim().to_string(),
+            });
+        }
+    }
+    (cleaned_agg, cleaned_trims)
+}
+
 fn valid_text(text: &str, max: usize) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= max
@@ -245,6 +390,7 @@ pub fn analyze(
         shots: Vec::new(),
         remove: Vec::new(),
         aggressive_remove_shots: Vec::new(),
+        aggressive_trim_shots: Vec::new(),
         appearances: Vec::new(),
     };
     let mut first = 0;
@@ -271,6 +417,7 @@ pub fn analyze(
                     "index": n,
                     "start_ms": s_ms,
                     "end_ms": e_ms,
+                    "duration_ms": e_ms.saturating_sub(s_ms),
                     "protected": protected[n],
                     "motion": motions[n]
                 });
@@ -437,10 +584,10 @@ pub fn analyze(
             }
 
             // 2. 按镜头中心采样代表帧（优先覆盖含未落牌人物的镜头，总图数严格 <= 16）
-            let frame_budget = 16usize
+            let max_images = 16usize
                 .saturating_sub(cast_reference_images.len())
-                .max(6)
-                .min(stop - first);
+                .max(6);
+            let frame_budget = max_images.min(stop - first);
             let mut selected_indices: Vec<usize> = if stop - first <= frame_budget {
                 (first..stop).collect()
             } else {
@@ -496,12 +643,19 @@ pub fn analyze(
                 picked
             };
             selected_indices.sort_unstable();
+            let sample_points = plan_aggressive_sample_points(
+                first,
+                stop,
+                windows,
+                protected,
+                &selected_indices,
+                max_images,
+                aggressive,
+            );
             let mut frames_b64 = Vec::new();
             let mut frame_shots = Vec::new();
-            for (k, shot_idx) in selected_indices.into_iter().enumerate() {
-                let (s_ms, e_ms) = windows[shot_idx];
-                let mid_ms = s_ms.saturating_add(e_ms.saturating_sub(s_ms) / 2);
-                let rel_s = (mid_ms.saturating_sub(start) as f64) / 1000.0;
+            for (k, (shot_idx, at_ms)) in sample_points.into_iter().enumerate() {
+                let rel_s = (at_ms.saturating_sub(start) as f64) / 1000.0;
                 let frame_file = temp.path().join(format!("rep-{k}.jpg"));
                 let ok = make_command(&tools.ffmpeg_bin)
                     .args([
@@ -522,7 +676,7 @@ pub fn analyze(
                     if let Ok(bytes) = fs::read(&frame_file) {
                         if !bytes.is_empty() && bytes.len() <= 500_000 {
                             frames_b64.push(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)));
-                            frame_shots.push(json!({"shot_index": shot_idx, "at_ms": mid_ms}));
+                            frame_shots.push(json!({"shot_index": shot_idx, "at_ms": at_ms}));
                         }
                     }
                 }
@@ -573,7 +727,7 @@ pub fn analyze(
             // 本机开放模式仅携带通用公开指令，不含云端导演增强策略。
             let intro_note = if names.is_empty() { "" } else { "可选返回 cast 中人物首次清晰露脸候选。" };
             let aggressive_note = if aggressive {
-                "激进删减模式已开启：除审查 possible_waste 外，对确属无对白、低运动、无新增信息或重复反应的拖沓镜头，可额外输出 aggressive_remove_shots: [{index, reason<=40}]（不得删除 protected 镜头，至少保留 1 镜）。"
+                "激进删减模式已开启（爽剧快节奏：晚进早出 + 压实留白）：除审查 possible_waste 外，优先对冗长无声过场/空镜/动作镜输出 aggressive_trim_shots: [{index, keep_start_ms, keep_end_ms, reason<=40}] 保留核心有效区间；仅对确属无对白、无新增叙事信息或重复反应的纯拖沓镜输出 aggressive_remove_shots: [{index, reason<=40}]；不得整删首镜建景、场景切换首镜、片尾镜、关键情绪反应或 protected 镜头，且避免连续整删。"
             } else {
                 ""
             };
@@ -608,28 +762,19 @@ pub fn analyze(
             return Err(failure("智能剪辑分析引用了未确认的废片区间，请重试"));
         }
         if aggressive {
-            let mut seen_agg = HashSet::new();
-            let mut cleaned_agg = Vec::new();
-            for item in part.aggressive_remove_shots {
-                if !(first..stop).contains(&item.index)
-                    || protected[item.index]
-                    || !valid_text(&item.reason, 120)
-                {
-                    return Err(failure("激进删减建议引用了受保护或无效的镜头，请重试"));
-                }
-                if seen_agg.insert(item.index) {
-                    cleaned_agg.push(AggressiveRemoveShot {
-                        index: item.index,
-                        reason: item.reason.trim().to_string(),
-                    });
-                }
-            }
-            if cleaned_agg.len() >= stop - first {
-                return Err(failure("激进删减不能删除全部镜头，请重试"));
-            }
+            let (cleaned_agg, cleaned_trims) = sanitize_aggressive_advice(
+                part.aggressive_remove_shots,
+                part.aggressive_trim_shots,
+                first,
+                stop,
+                windows,
+                protected,
+            );
             review.aggressive_remove_shots.extend(cleaned_agg);
+            review.aggressive_trim_shots.extend(cleaned_trims);
         } else {
             part.aggressive_remove_shots.clear();
+            part.aggressive_trim_shots.clear();
         }
         for raw in part.appearances.into_iter().take(64) {
             let Ok(mut sight) = serde_json::from_value::<super::intro_faces::Sighting>(raw) else {
@@ -699,5 +844,91 @@ mod tests {
         assert_eq!(review.shots[0].index, 0);
         assert_eq!(review.aggressive_remove_shots.len(), 1);
         assert_eq!(review.aggressive_remove_shots[0].index, 1);
+        assert!(review.aggressive_trim_shots.is_empty());
+    }
+
+    #[test]
+    fn sanitize_aggressive_advice_filters_invalid_and_clamps_trims() {
+        let windows = vec![(0, 2000), (2000, 6000), (6000, 9000)];
+        let protected = vec![true, false, false];
+        let remove_items = vec![
+            AggressiveRemoveShot {
+                index: 0,
+                reason: "误删保护镜".into(),
+            },
+            AggressiveRemoveShot {
+                index: 99,
+                reason: "越界".into(),
+            },
+            AggressiveRemoveShot {
+                index: 1,
+                reason: "拖沓空镜".into(),
+            },
+            AggressiveRemoveShot {
+                index: 2,
+                reason: "重复空镜".into(),
+            },
+        ];
+        let trim_items = vec![
+            AggressiveTrimShot {
+                index: 0,
+                keep_start_ms: 200,
+                keep_end_ms: 1500,
+                reason: "保护镜忽略".into(),
+            },
+            AggressiveTrimShot {
+                index: 1,
+                keep_start_ms: 1800,
+                keep_end_ms: 6500,
+                reason: "保留中段动作".into(),
+            },
+            AggressiveTrimShot {
+                index: 2,
+                keep_start_ms: 8000,
+                keep_end_ms: 7000,
+                reason: "无效反转".into(),
+            },
+        ];
+        let (removes, trims) =
+            sanitize_aggressive_advice(remove_items, trim_items, 0, 3, &windows, &protected);
+        assert_eq!(removes.len(), 2);
+        assert_eq!(removes[0].index, 1);
+        assert_eq!(removes[1].index, 2);
+        // 保护全删截断：2 镜窗口 -> max_remove = 1
+        let all_remove = vec![
+            AggressiveRemoveShot {
+                index: 1,
+                reason: "拖沓1".into(),
+            },
+            AggressiveRemoveShot {
+                index: 2,
+                reason: "拖沓2".into(),
+            },
+        ];
+        let (capped, _) =
+            sanitize_aggressive_advice(all_remove, vec![], 1, 3, &windows, &protected);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(trims.len(), 1);
+        assert_eq!((trims[0].keep_start_ms, trims[0].keep_end_ms), (2000, 6000));
+    }
+
+    #[test]
+    fn aggressive_sample_points_utilizes_spare_budget_for_head_and_tail_frames() {
+        let windows = vec![(0, 4000), (4000, 5200), (5200, 8200), (8200, 11200)];
+        let protected = vec![false, false, true, false];
+        let selected = vec![0, 1, 2, 3];
+        let agg_pts =
+            plan_aggressive_sample_points(0, 4, &windows, &protected, &selected, 12, true);
+        // 4 镜中点 (4 帧) + 镜 0(4000ms) 首尾 2 帧 + 镜 3(3000ms) 首尾 2 帧 = 8 帧（镜 1 < 2200ms、镜 2 protected）
+        assert_eq!(agg_pts.len(), 8, "expected 8 frames, got {agg_pts:?}");
+        assert!(agg_pts.contains(&(0, 800)) && agg_pts.contains(&(0, 2000)) && agg_pts.contains(&(0, 3200)));
+        assert!(agg_pts.contains(&(3, 8800)) && agg_pts.contains(&(3, 9700)) && agg_pts.contains(&(3, 10600)));
+        assert_eq!(agg_pts.iter().filter(|&&(idx, _)| idx == 1).count(), 1);
+        assert_eq!(agg_pts.iter().filter(|&&(idx, _)| idx == 2).count(), 1);
+
+        // 非激进模式只保留每镜中点
+        let cons_pts =
+            plan_aggressive_sample_points(0, 4, &windows, &protected, &selected, 12, false);
+        assert_eq!(cons_pts.len(), 4);
     }
 }

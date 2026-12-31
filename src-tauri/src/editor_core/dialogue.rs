@@ -308,6 +308,88 @@ pub(super) fn scan(tools: &FfmpegTools, path: &Path, start: u64, dur: u64) -> Re
     Ok(spans)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct ClipAcousticProfile {
+    pub voice_spans: Vec<(u64, u64)>, // 源片段内相对毫秒（未桥接）
+    pub energy_50ms: Vec<(u64, f64)>, // (相对毫秒, RMS dBFS)
+    pub noise_floor_db: f64,          // 活跃帧 p25 估计底噪
+}
+
+type AcousticProfileCache = Mutex<HashMap<(String, u64, u64, u64, u64), ClipAcousticProfile>>;
+
+/// 单次解码 16kHz PCM，同时产出未桥接 VAD 人声区间、50ms RMS 能量包络与底噪估计。
+pub(super) fn scan_voice_and_energy_50ms(
+    tools: &FfmpegTools,
+    path: &Path,
+    start: u64,
+    dur: u64,
+) -> Result<ClipAcousticProfile, EditorError> {
+    static CACHE: OnceLock<AcousticProfileCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let meta = path
+        .metadata()
+        .map_err(|_| EditorError::not_found("原片缺失，请重新关联后再检测声学特征"))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |v| v.as_millis() as u64);
+    let key = (
+        path.to_string_lossy().into_owned(),
+        meta.len(),
+        mtime,
+        start,
+        dur,
+    );
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(hit.clone());
+    }
+    let mut voice_spans = Vec::new();
+    let mut energy_50ms = Vec::new();
+    let mut active_db = Vec::new();
+    for off in (0..dur).step_by(300_000) {
+        let len = (dur - off).min(300_000);
+        let pcm = decode_clip_pcm_16k(tools, path, start + off, len);
+        if pcm.is_empty() && len > 100 {
+            return Err(EditorError::io_error("读取原片音频失败，无法检测声学特征"));
+        }
+        voice_spans.extend(
+            voice_regions(&pcm)?
+                .into_iter()
+                .map(|(a, b)| (a + off, b + off)),
+        );
+        for (idx, chunk) in pcm.chunks(800).enumerate() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let sum_sq: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            let rms = (sum_sq / chunk.len() as f64).sqrt() / 32768.0;
+            let db = 20.0 * rms.max(1e-6).log10();
+            energy_50ms.push((off + (idx as u64) * 50, db));
+            if db > -65.0 {
+                active_db.push(db);
+            }
+        }
+    }
+    active_db.sort_by(|a, b| a.total_cmp(b));
+    let noise_floor_db = if active_db.len() >= 4 {
+        active_db[active_db.len() / 4]
+    } else {
+        -55.0
+    };
+    let profile = ClipAcousticProfile {
+        voice_spans,
+        energy_50ms,
+        noise_floor_db,
+    };
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.len() >= 128 {
+        entries.clear();
+    }
+    entries.insert(key, profile.clone());
+    Ok(profile)
+}
+
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Ducking {
     pub raw_spans: Vec<Span>,
@@ -956,5 +1038,55 @@ mod tests {
         assert_eq!(curve.spans, vec![(1_000, 7_000), (11_500, 13_000)]);
         assert_eq!(curve.level(3_900), curve.gain);
         assert_eq!(curve.level(9_500), 1.0);
+    }
+
+    #[test]
+    fn scan_voice_and_energy_50ms_returns_unbridged_vad_and_energy_bins() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        // 0..1s silence, 1..2s 440Hz tone, 2..3.5s silence, 3.5..4.5s 440Hz tone
+        let status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='if(between(t,1,2)+between(t,3.5,4.5),0.4*sin(2*PI*440*t),0)':s=16000:d=5",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-y",
+            ])
+            .arg(&wav)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let profile = scan_voice_and_energy_50ms(&tools, &wav, 0, 5000).unwrap();
+        assert!(profile.energy_50ms.len() >= 95 && profile.energy_50ms.len() <= 105);
+        let quiet_db = profile
+            .energy_50ms
+            .iter()
+            .find(|&&(t, _)| t == 200)
+            .unwrap()
+            .1;
+        let loud_db = profile
+            .energy_50ms
+            .iter()
+            .find(|&&(t, _)| t == 1400)
+            .unwrap()
+            .1;
+        assert!(quiet_db < -50.0, "expected silence at 200ms, got {quiet_db}");
+        assert!(loud_db > -20.0, "expected tone at 1400ms, got {loud_db}");
+        assert!(profile.noise_floor_db.is_finite());
+        // Raw voice_spans are never bridged across a 1.5s gap.
+        for pair in profile.voice_spans.windows(2) {
+            assert!(pair[1].0 > pair[0].1);
+        }
     }
 }

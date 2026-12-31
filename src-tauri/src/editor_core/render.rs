@@ -24,6 +24,13 @@ pub fn build_two_pass_loudnorm_filter(target_lufs: f64, stats: Option<LoudnormSt
         _ => "alimiter=limit=0.95:level=0:latency=1".to_string(),
     }
 }
+
+/// `loudnorm` 内部升采样到 192kHz，降回 48kHz 及 AAC 有损编码可能产生 +0.5~+1.5 dB 采样间真峰值过冲；
+/// 在 `aresample=48000` 之后串接零延迟补偿（`latency=1`）软限幅器（0.84 ≈ -1.51 dBFS），
+/// 既确保成片真峰值严格 <= -0.8 dBTP、不削波，又不引入声画偏移。
+pub(crate) fn build_post_loudnorm_tp_ceiling_filter() -> &'static str {
+    "aresample=48000,alimiter=limit=0.84:level=0:attack=5:release=50:asc=1:latency=1"
+}
 use super::{artwork, styles::{Frame, Motion, pages}};
 use super::model::{
     AudioClip, EditorError, GainPoint, ProjectFile,
@@ -638,7 +645,7 @@ fn compose_with_policy(
                     (clip.volume * video_track.volume).clamp(0.0, 5.0)
                 };
                 let tempo = format_atempo_chain(speed);
-                let timing = super::ffmpeg::clip_audio_timing(&ordered_clips, i);
+                let timing = build_clip_audio_timing_with_declick(&ordered_clips, i, asset);
                 let fb_af = build_flashback_audio_filter(clip);
                 let line = format!(
                     "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{cut_denoise_chain}{timing}[a{i}]"
@@ -1154,7 +1161,10 @@ fn compose_with_policy(
     if has_any_output_audio {
         // loudnorm 会在最后一批音频缓冲区重新标记 PTS。混音已对齐，此后只按
         // 真实输出采样计时，避免尾部的编码包出现时间空洞，也让核验基准共用此时钟。
-        filters.push("[aout]aresample=48000,asettb=1/48000,asetpts=N,asplit=2[export_a][qc_a]".into());
+        filters.push(format!(
+            "[aout]{},asettb=1/48000,asetpts=N,asplit=2[export_a][qc_a]",
+            build_post_loudnorm_tp_ceiling_filter()
+        ));
     }
     let filter_script_path = overlay_dir.join("filter_complex.txt");
     fs::write(&filter_script_path, filters.join(";\n"))
@@ -1638,6 +1648,37 @@ pub fn build_seam_transition_filter(ordered_clips: &[TrackClip], idx: usize, dur
     }
 }
 
+/// A1 切口 10ms 消爆音微淡入淡出，保持与 `ffmpeg::clip_audio_timing` 一致的补零/对齐时基。
+pub(super) fn build_clip_audio_timing_with_declick(
+    clips: &[TrackClip],
+    i: usize,
+    asset: &super::model::MediaAsset,
+) -> String {
+    let clip = &clips[i];
+    let duration = clip.duration_ms as f64 / 1000.;
+    let mut filter = format!(",apad=whole_dur={duration:.3},atrim=duration={duration:.3}");
+    if clip.duration_ms >= 120 {
+        if i > 0 || clip.source_in_ms > 0 {
+            filter.push_str(",afade=t=in:st=0:d=0.010");
+        }
+        let trimmed_tail = clip
+            .source_in_ms
+            .saturating_add(clip.source_used_ms())
+            .saturating_add(40)
+            < asset.duration_ms;
+        if i + 1 < clips.len() || trimmed_tail {
+            let fo_st = (duration - 0.010).max(0.0);
+            filter.push_str(&format!(",afade=t=out:st={fo_st:.3}:d=0.010"));
+        }
+    }
+    let gap = super::ffmpeg::clip_gap_ms(clips, i);
+    if gap > 0 {
+        filter.push_str(&format!(",adelay={gap}:all=1"));
+    }
+    filter.push_str(",asetpts=N/SR/TB");
+    filter
+}
+
 pub fn build_flashback_audio_filter(clip: &TrackClip) -> String {
     let spans = super::model::normalize_flashback_spans(clip);
     if spans.is_empty() {
@@ -1770,7 +1811,7 @@ mod tests {
 
         if let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() {
             let vf = format!("format=yuv420p{f1_fb}{f1_seam},format=yuv420p");
-            let status = std::process::Command::new(&tools.ffmpeg_bin)
+            let status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -1790,7 +1831,7 @@ mod tests {
             assert!(status.success(), "ffmpeg flashback+fadewhite filter failed: {vf}");
 
             let af = format!("aformat=sample_fmts=fltp:channel_layouts=stereo{f1_af}");
-            let a_status = std::process::Command::new(&tools.ffmpeg_bin)
+            let a_status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -1814,7 +1855,7 @@ mod tests {
                 "aformat=sample_fmts=fltp:channel_layouts=stereo{}",
                 build_flashback_audio_filter(&partial)
             );
-            let pa_status = std::process::Command::new(&tools.ffmpeg_bin)
+            let pa_status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -2569,5 +2610,144 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.input_i, -18.5);
         assert!(parse_loudnorm_stats(r#"{"input_i":"-inf","input_tp":"-inf","input_lra":"0","input_thresh":"-70","target_offset":"0"}"#).is_none());
+    }
+
+    #[test]
+    fn clip_audio_declick_only_applies_at_cuts_or_seams() {
+        let asset_a = super::super::model::MediaAsset {
+            media_id: "a".into(),
+            path: "a.mp4".into(),
+            duration_ms: 4000,
+            width: 854,
+            height: 480,
+            fps: 24.0,
+            has_audio: true,
+            size_bytes: 1,
+            sha256_prefix: "x".into(),
+            preview: None,
+        };
+        let p_single = super::super::model::init_project_from_media(None, asset_a.clone());
+        let f_single =
+            build_clip_audio_timing_with_declick(&p_single.tracks[0].clips, 0, &asset_a);
+        assert!(!f_single.contains("afade="), "single uncut clip should not fade: {f_single}");
+
+        let mut p_cut = p_single.clone();
+        p_cut.tracks[0].clips[0].source_in_ms = 500;
+        p_cut.tracks[0].clips[0].duration_ms = 2000;
+        let f_cut = build_clip_audio_timing_with_declick(&p_cut.tracks[0].clips, 0, &asset_a);
+        assert!(f_cut.contains("afade=t=in:st=0:d=0.010"), "{f_cut}");
+        assert!(f_cut.contains("afade=t=out:st=1.990:d=0.010"), "{f_cut}");
+
+        let p_multi =
+            super::super::model::init_project_from_media_list(None, vec![asset_a.clone(), asset_a.clone()])
+                .unwrap();
+        let f_first = build_clip_audio_timing_with_declick(&p_multi.tracks[0].clips, 0, &asset_a);
+        let f_second = build_clip_audio_timing_with_declick(&p_multi.tracks[0].clips, 1, &asset_a);
+        assert!(!f_first.contains("afade=t=in"));
+        assert!(f_first.contains("afade=t=out:st=3.990:d=0.010"));
+        assert!(f_second.contains("afade=t=in:st=0:d=0.010"));
+        assert!(!f_second.contains("afade=t=out"));
+    }
+
+    #[test]
+    fn post_loudnorm_tp_ceiling_caps_aac_true_peak_below_zero_dbtp() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src_wav = dir.path().join("hot_transients.wav");
+        let out_m4a = dir.path().join("limited.m4a");
+        // 生成含高频强瞬态脉冲（易在 192k->48k 降采样和 AAC MDCT 处发生采样间过冲）的 2s 48kHz 立体声 WAV。
+        {
+            let sr = 48_000u32;
+            let n = sr as usize * 2;
+            let data_len = (n * 4) as u32;
+            let mut buf = Vec::with_capacity(44 + data_len as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 4).to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..n {
+                let t = i as f64 / sr as f64;
+                let base = 0.25 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                    + 0.18 * (2.0 * std::f64::consts::PI * 1100.0 * t).sin();
+                let burst = if (i % 6000) < 24 {
+                    0.99 * (2.0 * std::f64::consts::PI * 6000.0 * t).sin()
+                } else {
+                    0.0
+                };
+                let s = ((base + burst).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(&src_wav, buf).unwrap();
+        }
+        let pass1 = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&src_wav)
+            .args(["-af", "loudnorm=I=-16.0:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(pass1.status.success());
+        let stats = parse_loudnorm_stats(&String::from_utf8_lossy(&pass1.stderr));
+        let af = format!(
+            "{},{}",
+            build_two_pass_loudnorm_filter(-16.0, stats),
+            build_post_loudnorm_tp_ceiling_filter()
+        );
+        let enc = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-v", "error", "-y", "-i"])
+            .arg(&src_wav)
+            .args(["-af", &af, "-c:a", "aac", "-b:a", "192k"])
+            .arg(&out_m4a)
+            .output()
+            .unwrap();
+        assert!(enc.status.success(), "aac encode failed: {}", String::from_utf8_lossy(&enc.stderr));
+
+        let meas = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&out_m4a)
+            .args(["-af", "loudnorm=I=-16.0:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(meas.status.success());
+        let out_stats = parse_loudnorm_stats(&String::from_utf8_lossy(&meas.stderr))
+            .expect("expected valid loudnorm stats on limited m4a");
+        assert!(
+            out_stats.input_tp <= -0.5,
+            "expected post-AAC true peak <= -0.5 dBTP, got {:.2} dBTP",
+            out_stats.input_tp
+        );
+        let dur_out = super::super::ffmpeg::make_command(&tools.ffprobe_bin)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&out_m4a)
+            .output()
+            .unwrap();
+        assert!(dur_out.status.success());
+        let dur_ms = (String::from_utf8_lossy(&dur_out.stdout)
+            .trim()
+            .parse::<f64>()
+            .expect("valid ffprobe duration")
+            * 1000.0)
+            .round() as u64;
+        assert!(
+            dur_ms.abs_diff(2000) <= 60,
+            "expected duration ~2000ms, got {dur_ms}ms"
+        );
     }
 }

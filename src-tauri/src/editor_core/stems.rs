@@ -1130,7 +1130,8 @@ pub fn export_project_stems(
                 });
             let norm_filter =
                 super::render::build_two_pass_loudnorm_filter(target_lufs, pass1_stats);
-            let filter = format!("{pre_norm},{norm_filter}[mix]");
+            let tp_ceil = super::render::build_post_loudnorm_tp_ceiling_filter();
+            let filter = format!("{pre_norm},{norm_filter},{tp_ceil}[mix]");
             run_ffmpeg_audio_filter(
                 tools,
                 &stem_inputs,

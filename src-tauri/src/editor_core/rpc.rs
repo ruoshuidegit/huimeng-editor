@@ -997,6 +997,9 @@ pub fn execute_on_loaded_project(
         }
         "audio.mix" => {
             push_project_snapshot(project, "更新多轨混音参数");
+            let prev_music_duck = project.audio_mix.music_duck;
+            let explicit_bgm_vol = params["bgm_volume"].as_f64().is_some();
+            let explicit_duck_db = params["music_duck_db"].as_f64().is_some();
             if let Some(enabled) = params["music_duck"].as_bool() {
                 project.audio_mix.music_duck = enabled;
             }
@@ -1129,6 +1132,9 @@ pub fn execute_on_loaded_project(
                         ))
                     }
                 };
+            }
+            if !prev_music_duck && project.audio_mix.music_duck {
+                automix::on_music_duck_enabled(project, explicit_bgm_vol, explicit_duck_db);
             }
             if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
                 automix::enforce_bgm_seamless_non_overlap(&mut project.audio_clips, &project.audio_mix);

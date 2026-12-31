@@ -296,6 +296,36 @@ fn fit(start: u64, end: u64, at: &impl Fn(u64) -> u64) -> Option<(u64, u64)> {
     fit_with_min(start, end, MIN_MS, at)
 }
 
+/// 在同一决策镜头内向前后适度扩展短窗口（如被激进裁剪削短的尾音/露脸片段），
+/// 力求达到 `want_ms` 可读时长且严格留在 `[d_start + 45, d_end - 45]` 安全边界内。
+fn expand_in_decision(
+    s_start: u64,
+    s_end: u64,
+    d_start: u64,
+    d_end: u64,
+    want_ms: u64,
+) -> Option<(u64, u64)> {
+    let lo = d_start.saturating_add(45);
+    let hi = d_end.saturating_sub(45);
+    if hi <= lo {
+        return None;
+    }
+    let mut a = s_start.max(d_start).saturating_add(45).clamp(lo, hi);
+    let mut b = s_end.min(d_end).saturating_sub(45).clamp(lo, hi);
+    if b <= a {
+        return None;
+    }
+    if b - a < want_ms {
+        let need = want_ms - (b - a);
+        let add_left = need.min(a.saturating_sub(lo));
+        a -= add_left;
+        let rem = need.saturating_sub(add_left);
+        let add_right = rem.min(hi.saturating_sub(b));
+        b += add_right;
+    }
+    (b > a).then_some((a, b))
+}
+
 fn is_sighting_grounded(p: &ProjectFile, name: &str, start_ms: u64, end_ms: u64) -> bool {
     let target = key(name);
     if target.is_empty() {
@@ -369,8 +399,15 @@ pub(super) fn plan(
     let mut reasons = HashMap::new();
     let mut attempts = HashMap::new();
     let min_ms = effective_min_ms(p, strategy);
+    let preferred_min_ms = min_ms.max(1500);
+    let thresholds: Vec<u64> = if preferred_min_ms > min_ms {
+        vec![preferred_min_ms, min_ms]
+    } else {
+        vec![min_ms]
+    };
 
     // Pass 1：按角色聚合视觉候选，严格优先开场/首次出场窗口（最早出场 +15s 内），再择优清晰度与分镜佐证。
+    // 采用双档时长策略：先尝试可读性更好的 >=1500ms（含同镜适度前移/后延），仅无合适长窗时回退至 min_ms。
     let mut by_name: HashMap<String, Vec<Sighting>> = HashMap::new();
     for s in seen {
         if s.usable_for(p.width, p.height) && names.contains(&s.name) {
@@ -400,74 +437,95 @@ pub(super) fn plan(
             )
         });
 
-        for s in candidates {
-            if result.iter().any(|r| r.item.text == s.name) {
+        for &req_min in &thresholds {
+            if result.iter().any(|r| r.item.text == *name) {
                 break;
             }
-            let grounded = is_sighting_grounded(p, &s.name, s.start_ms, s.end_ms);
-            for d in plan
-                .decisions
-                .iter()
-                .filter(|d| d.start_ms < s.end_ms && s.start_ms < d.end_ms)
-            {
-                let Some(clip) = p
-                    .primary_video_track()
-                    .and_then(|t| t.clips.iter().find(|c| c.clip_id == d.clip_id))
-                else {
-                    continue;
-                };
-                if clip.locked || strategy.exclude_clip_ids.contains(&d.clip_id) {
-                    continue;
+            for s in &candidates {
+                if result.iter().any(|r| r.item.text == s.name) {
+                    break;
                 }
-                let a = s.start_ms.max(d.start_ms) + 45;
-                let b = s.end_ms.min(d.end_ms).saturating_sub(45);
-                if b <= a {
-                    continue;
-                }
-                reasons
-                    .entry(s.name.clone())
-                    .or_insert("清晰露脸时长不足或已有包装占位");
-                for (left, right) in available(vec![(a, b)], &busy) {
-                    let Some((start, end)) = fit_with_min(left, right, min_ms, &at) else {
-                        continue;
-                    };
-                    let (from, to) = (at(start), at(end));
-                    let Some(track) = projected
-                        .iter()
-                        .find(|c| c.start_ms <= from && c.end_ms() >= to)
+                let grounded = is_sighting_grounded(p, &s.name, s.start_ms, s.end_ms);
+                for d in plan
+                    .decisions
+                    .iter()
+                    .filter(|d| d.start_ms < s.end_ms && s.start_ms < d.end_ms)
+                {
+                    let Some(clip) = p
+                        .primary_video_track()
+                        .and_then(|t| t.clips.iter().find(|c| c.clip_id == d.clip_id))
                     else {
                         continue;
                     };
-                    let count = attempts.entry(s.name.clone()).or_insert(0);
-                    if *count >= 8 {
-                        break;
-                    }
-                    *count += 1;
-                    let obstacles = match intro_faces::inspect(tools, p, track, from, to, &s, grounded) {
-                        Ok(regions) => regions,
-                        Err(why) => {
-                            reasons.insert(s.name.clone(), why);
-                            continue;
-                        }
-                    };
-                    let Some(base) = card(p, &s.name, start, end) else {
+                    if clip.locked || strategy.exclude_clip_ids.contains(&d.clip_id) {
                         continue;
-                    };
-                    if let Some(item) = place(p, base, s.face, &obstacles) {
-                        busy.push((start, end));
-                        result.push(Intro {
-                            item,
-                            output_start_ms: from,
-                            output_end_ms: to,
-                            evidence: s.evidence.clone(),
-                            confidence: s.confidence,
-                        });
+                    }
+                    let a = s.start_ms.max(d.start_ms).saturating_add(45);
+                    let b = s.end_ms.min(d.end_ms).saturating_sub(45);
+                    if b <= a {
+                        continue;
+                    }
+                    let mut try_spans = vec![(a, b)];
+                    if b - a < preferred_min_ms {
+                        if let Some((ea, eb)) =
+                            expand_in_decision(s.start_ms, s.end_ms, d.start_ms, d.end_ms, 1800)
+                        {
+                            if (ea, eb) != (a, b) {
+                                try_spans.push((ea, eb));
+                            }
+                        }
+                    }
+                    reasons
+                        .entry(s.name.clone())
+                        .or_insert("清晰露脸时长不足或已有包装占位");
+                    for span in try_spans {
+                        if result.iter().any(|r| r.item.text == s.name) {
+                            break;
+                        }
+                        for (left, right) in available(vec![span], &busy) {
+                            let Some((start, end)) = fit_with_min(left, right, req_min, &at) else {
+                                continue;
+                            };
+                            let (from, to) = (at(start), at(end));
+                            let Some(track) = projected
+                                .iter()
+                                .find(|c| c.start_ms <= from && c.end_ms() >= to)
+                            else {
+                                continue;
+                            };
+                            let count = attempts.entry(s.name.clone()).or_insert(0);
+                            if *count >= 8 {
+                                break;
+                            }
+                            *count += 1;
+                            let obstacles =
+                                match intro_faces::inspect(tools, p, track, from, to, s, grounded) {
+                                    Ok(regions) => regions,
+                                    Err(why) => {
+                                        reasons.insert(s.name.clone(), why);
+                                        continue;
+                                    }
+                                };
+                            let Some(base) = card(p, &s.name, start, end) else {
+                                continue;
+                            };
+                            if let Some(item) = place(p, base, s.face, &obstacles) {
+                                busy.push((start, end));
+                                result.push(Intro {
+                                    item,
+                                    output_start_ms: from,
+                                    output_end_ms: to,
+                                    evidence: s.evidence.clone(),
+                                    confidence: s.confidence,
+                                });
+                                break;
+                            }
+                            reasons.insert(s.name.clone(), "没有避开人脸、字幕和画面文字的安全位置");
+                        }
+                    }
+                    if result.iter().any(|r| r.item.text == s.name) {
                         break;
                     }
-                    reasons.insert(s.name.clone(), "没有避开人脸、字幕和画面文字的安全位置");
-                }
-                if result.iter().any(|r| r.item.text == s.name) {
-                    break;
                 }
             }
         }
@@ -506,11 +564,19 @@ pub(super) fn plan(
             });
             if let Some(cue) = speaking_cue {
                 if !clip_has_char_meta || in_clip_chars || in_clip_speakers {
-                    let s_ms = cue.start_ms.max(d.start_ms).saturating_add(45);
-                    let e_ms = d.end_ms.saturating_sub(45);
+                    let mut s_ms = cue.start_ms.max(d.start_ms).saturating_add(45);
+                    let mut e_ms = d.end_ms.saturating_sub(45);
                     if e_ms > s_ms {
+                        if e_ms.saturating_sub(s_ms) < preferred_min_ms {
+                            if let Some((ea, eb)) =
+                                expand_in_decision(cue.start_ms, cue.end_ms, d.start_ms, d.end_ms, 1800)
+                            {
+                                s_ms = ea;
+                                e_ms = eb;
+                            }
+                        }
                         grounded_slots.push((0, s_ms, e_ms, 78, "首句对白与分镜人物绑定落位"));
-                        if e_ms.saturating_sub(s_ms) >= min_ms {
+                        if e_ms.saturating_sub(s_ms) >= preferred_min_ms {
                             continue;
                         }
                     }
@@ -545,37 +611,42 @@ pub(super) fn plan(
             grounded_slots.sort_by_key(|&(prio, s_ms, _, _, _)| (s_ms > cutoff, prio, s_ms));
         }
 
-        for (_, a, b, conf, ev) in grounded_slots {
+        for &req_min in &thresholds {
             if result.iter().any(|r| r.item.text == *name) {
                 break;
             }
-            for (left, right) in available(vec![(a, b)], &busy) {
-                let Some((start, end)) = fit_with_min(left, right, min_ms, &at) else {
-                    continue;
-                };
-                let (from, to) = (at(start), at(end));
-                let Some(track) = projected
-                    .iter()
-                    .find(|c| c.start_ms <= from && c.end_ms() >= to)
-                else {
-                    continue;
-                };
-                let (obstacles, detected_face) =
-                    intro_faces::collect_obstacles(tools, p, track, from, to);
-                let face_hint = detected_face.unwrap_or([350, 200, 650, 600]);
-                let Some(base) = card(p, name, start, end) else {
-                    continue;
-                };
-                if let Some(item) = place(p, base, face_hint, &obstacles) {
-                    busy.push((start, end));
-                    result.push(Intro {
-                        item,
-                        output_start_ms: from,
-                        output_end_ms: to,
-                        evidence: ev.to_string(),
-                        confidence: conf,
-                    });
+            for &(_, a, b, conf, ev) in &grounded_slots {
+                if result.iter().any(|r| r.item.text == *name) {
                     break;
+                }
+                for (left, right) in available(vec![(a, b)], &busy) {
+                    let Some((start, end)) = fit_with_min(left, right, req_min, &at) else {
+                        continue;
+                    };
+                    let (from, to) = (at(start), at(end));
+                    let Some(track) = projected
+                        .iter()
+                        .find(|c| c.start_ms <= from && c.end_ms() >= to)
+                    else {
+                        continue;
+                    };
+                    let (obstacles, detected_face) =
+                        intro_faces::collect_obstacles(tools, p, track, from, to);
+                    let face_hint = detected_face.unwrap_or([350, 200, 650, 600]);
+                    let Some(base) = card(p, name, start, end) else {
+                        continue;
+                    };
+                    if let Some(item) = place(p, base, face_hint, &obstacles) {
+                        busy.push((start, end));
+                        result.push(Intro {
+                            item,
+                            output_start_ms: from,
+                            output_end_ms: to,
+                            evidence: ev.to_string(),
+                            confidence: conf,
+                        });
+                        break;
+                    }
                 }
             }
         }
@@ -1636,5 +1707,132 @@ mod tests {
             &tools,
         );
         assert!(deduped.is_empty(), "pre-edit overlay at 5200ms projected to 200ms must dedupe");
+    }
+
+    #[test]
+    fn expand_in_decision_and_two_tier_preferred_min_duration_avoid_short_intro_slivers() {
+        use crate::editor_core::model::{CloudClipRef, Track, TrackClip};
+        use crate::editor_core::smart_polish::{SmartDecision, SmartPlan};
+
+        assert_eq!(expand_in_decision(1800, 2600, 0, 2600, 1800), Some((755, 2555)));
+        assert_eq!(expand_in_decision(0, 300, 0, 700, 1800), Some((45, 655)));
+        assert_eq!(expand_in_decision(100, 150, 100, 150, 1800), None);
+
+        let mut p = sample();
+        p.width = 854;
+        p.height = 480;
+        p.aspect_ratio = "16:9".into();
+        p.tracks = vec![Track {
+            track_id: "v1".into(),
+            kind: "video".into(),
+            name: "V1".into(),
+            muted: false,
+            locked: false,
+            volume: 1.0,
+            clips: vec![TrackClip {
+                clip_id: "c1".into(),
+                media_id: "v".into(),
+                label: "分裂镜".into(),
+                start_ms: 0,
+                duration_ms: 3000,
+                source_in_ms: 0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                locked: false,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                flip_horizontal: false,
+                rotation: 0,
+                cloud_ref: Some(CloudClipRef {
+                    episode_id: 7376,
+                    episode_number: 1,
+                    draft_id: "d1".into(),
+                    take_id: "t1".into(),
+                    scene_position: 0,
+                    position: 0,
+                    characters: vec!["阿林".into()],
+                    speakers: vec!["阿林".into()],
+                    ..Default::default()
+                }),
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
+            }],
+        }];
+        let smart_split = SmartPlan {
+            before_ms: 3000,
+            duration_ms: 2590,
+            decisions: vec![
+                SmartDecision {
+                    clip_id: "c1".into(),
+                    start_ms: 0,
+                    end_ms: 550,
+                    duration_ms: 550,
+                    ..Default::default()
+                },
+                SmartDecision {
+                    clip_id: "c1".into(),
+                    start_ms: 960,
+                    end_ms: 3000,
+                    duration_ms: 2040,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let strategy = SpeedStrategy {
+            auto_intros: true,
+            ..Default::default()
+        };
+        let tools = FfmpegTools {
+            ffmpeg_bin: Default::default(),
+            ffprobe_bin: Default::default(),
+            encoder: String::new(),
+        };
+        let clock = |t: u64| {
+            if t <= 550 {
+                t
+            } else if t < 960 {
+                550
+            } else {
+                550 + (t - 960)
+            }
+        };
+        let projected = vec![TrackClip {
+            start_ms: 0,
+            duration_ms: 2590,
+            ..p.tracks[0].clips[0].clone()
+        }];
+        let (intros, notes) = plan(&p, &smart_split, &strategy, &projected, clock, vec![], &tools);
+        assert!(notes.is_empty(), "unexpected notes: {notes:?}");
+        assert_eq!(intros.len(), 1);
+        assert!(
+            intros[0].output_end_ms - intros[0].output_start_ms >= 1500,
+            "should prefer long fragment >=1500ms over 460ms sliver: {:?}",
+            intros[0]
+        );
+        assert!(intros[0].item.start_ms >= 960);
+
+        // 若全片仅剩 700ms 短镜，仍回退至 16:9 的 400ms min_ms 兜底落卡。
+        let smart_short = SmartPlan {
+            before_ms: 700,
+            duration_ms: 700,
+            decisions: vec![SmartDecision {
+                clip_id: "c1".into(),
+                start_ms: 0,
+                end_ms: 700,
+                duration_ms: 700,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut p_short = p.clone();
+        p_short.tracks[0].clips[0].duration_ms = 700;
+        let proj_short = vec![p_short.tracks[0].clips[0].clone()];
+        let (intros_s, _) = plan(&p_short, &smart_short, &strategy, &proj_short, |t| t, vec![], &tools);
+        assert_eq!(intros_s.len(), 1);
+        assert!(intros_s[0].output_end_ms - intros_s[0].output_start_ms >= 400);
     }
 }

@@ -77,7 +77,7 @@ impl Window {
         (strategy.is_aggressive() || (strategy.mode != "off" && strategy.intensity > 0))
             && !self.protected
             && !self.dubbed
-            && !(strategy.protect_dialogue && self.dialogue)
+            && (strategy.is_aggressive() || !(strategy.protect_dialogue && self.dialogue))
             && self.end - self.start >= 500
             && self.source_at(self.end) - self.source_at(self.start) >= 500
     }
@@ -185,15 +185,725 @@ fn windows(
                 end: right,
                 protected,
                 dialogue,
-                dubbed: project
-                    .audio_clips
-                    .iter()
-                    .any(|a| a.track_id == "a2" && overlaps(a.start_ms, a.end_ms(), left, right)),
+                dubbed: project.audio_clips.iter().any(|a| {
+                    a.track_id == "a2"
+                        && !a.muted
+                        && a.volume > 0.001
+                        && a.stem_origin.as_deref() != Some("separated")
+                        && overlaps(a.start_ms, a.end_ms(), left, right)
+                }),
             });
             left = right;
         }
     }
     Ok(result)
+}
+
+#[derive(Clone, Debug, Default)]
+struct TimelineAcousticBin {
+    at_ms: u64,
+    db: f64,
+    floor_db: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AggressiveContext {
+    energy_bins: Vec<TimelineAcousticBin>,
+    audio_anchors: Vec<(u64, u64)>,
+    appearance_shots: HashSet<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AggressiveAcoustics {
+    dialogue_vad: Vec<(u64, u64)>,
+    hard_speech_vad: Vec<(u64, u64)>,
+    ctx: AggressiveContext,
+    loose_subtitle_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SceneMoodPace {
+    Fast,
+    Normal,
+    Calm,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowPacing {
+    mood: SceneMoodPace,
+    preserve_scene_pause: bool,
+    scene_exit_breath: bool,
+    head_pad_ms: u64,
+    tail_pad_ms: u64,
+    min_dialogue_trim_ms: u64,
+    core_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutTier {
+    Waste,
+    DialogueTighten,
+    NonDialogueTrim,
+    WholeShotDelete,
+}
+
+#[derive(Clone, Debug)]
+struct CutCandidate {
+    win_idx: usize,
+    start_ms: u64,
+    end_ms: u64,
+    tier: CutTier,
+    reason: String,
+    ai_suggested: bool,
+}
+
+fn bin_is_active(bin: &TimelineAcousticBin) -> bool {
+    bin.db > -36.0 && bin.db > bin.floor_db + 8.0
+}
+
+fn bin_is_vocal_tail(bin: &TimelineAcousticBin) -> bool {
+    bin.db > -38.0 && bin.db > bin.floor_db + 7.0
+}
+
+fn snap_cut_to_quiet_boundary(
+    mut cut_start: u64,
+    mut cut_end: u64,
+    snap_left: bool,
+    snap_right: bool,
+    near_speech: bool,
+    energy_bins: &[TimelineAcousticBin],
+) -> Option<(u64, u64)> {
+    if energy_bins.is_empty() {
+        return (cut_end > cut_start).then_some((cut_start, cut_end));
+    }
+    let has_active_near = |t: u64| {
+        let lo = t.saturating_sub(50);
+        let hi = t.saturating_add(50);
+        energy_bins.iter().any(|b| {
+            b.at_ms < hi
+                && b.at_ms.saturating_add(50) > lo
+                && if near_speech {
+                    bin_is_vocal_tail(b)
+                } else {
+                    bin_is_active(b)
+                }
+        })
+    };
+    if snap_right {
+        for _ in 0..5 {
+            if cut_end <= cut_start || !has_active_near(cut_end) {
+                break;
+            }
+            cut_end = cut_end.saturating_sub(50);
+        }
+    }
+    if snap_left {
+        for _ in 0..5 {
+            if cut_end <= cut_start || !has_active_near(cut_start) {
+                break;
+            }
+            cut_start = cut_start.saturating_add(50);
+        }
+    }
+    if cut_end <= cut_start {
+        return None;
+    }
+    let mut total_bins = 0usize;
+    let mut active_bins = 0usize;
+    for b in energy_bins {
+        let bs = b.at_ms;
+        let be = bs.saturating_add(50);
+        if bs < cut_end && be > cut_start {
+            total_bins += 1;
+            if bin_is_active(b) {
+                active_bins += 1;
+            }
+        }
+    }
+    if total_bins > 0 && active_bins * 100 > total_bins * 60 {
+        return None;
+    }
+    Some((cut_start, cut_end))
+}
+
+fn overlap_ratio_with_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> f64 {
+    let dur = end.saturating_sub(start);
+    if dur == 0 || spans.is_empty() {
+        return 0.0;
+    }
+    let ov: u64 = spans
+        .iter()
+        .filter(|&&(a, b)| overlaps(start, end, a, b))
+        .map(|&(a, b)| b.min(end).saturating_sub(a.max(start)))
+        .sum();
+    ov as f64 / dur as f64
+}
+
+fn count_loose_subtitles(subtitles: &[super::model::SubtitleCue], energy_bins: &[TimelineAcousticBin]) -> usize {
+    if subtitles.is_empty() || energy_bins.is_empty() {
+        return 0;
+    }
+    let mut loose = 0usize;
+    for sub in subtitles {
+        if sub.end_ms.saturating_sub(sub.start_ms) < 2500 {
+            continue;
+        }
+        let mut head_quiet = 0_u64;
+        let mut tail_quiet = 0_u64;
+        let mut sub_bins: Vec<&TimelineAcousticBin> = energy_bins
+            .iter()
+            .filter(|b| b.at_ms >= sub.start_ms && b.at_ms < sub.end_ms)
+            .collect();
+        if sub_bins.len() < 20 {
+            continue;
+        }
+        for b in &sub_bins {
+            if b.db <= -42.0 || b.db <= b.floor_db + 5.0 {
+                head_quiet += 50;
+            } else {
+                break;
+            }
+        }
+        for b in sub_bins.iter().rev() {
+            if b.db <= -42.0 || b.db <= b.floor_db + 5.0 {
+                tail_quiet += 50;
+            } else {
+                break;
+            }
+        }
+        sub_bins.clear();
+        if head_quiet >= 900 || tail_quiet >= 900 {
+            loose += 1;
+        }
+    }
+    loose
+}
+
+fn filter_clip_vad_for_dialogue(
+    clip_start: u64,
+    clip_end: u64,
+    clip_has_dialogue_marker: bool,
+    has_script_dialogue_markers: bool,
+    raw_spans: &[(u64, u64)],
+    clip_bins: &[TimelineAcousticBin],
+    orig_music_spans: &[(u64, u64)],
+    noise_floor_db: f64,
+) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    if clip_has_dialogue_marker {
+        return (raw_spans.to_vec(), raw_spans.to_vec());
+    }
+    let non_music: Vec<(u64, u64)> = raw_spans
+        .iter()
+        .copied()
+        .filter(|&(s, e)| overlap_ratio_with_spans(s, e, orig_music_spans) < 0.60)
+        .collect();
+    if !has_script_dialogue_markers {
+        return (non_music.clone(), non_music);
+    }
+    let clip_dur = clip_end.saturating_sub(clip_start).max(1);
+    let covered: u64 = merge_intervals(non_music.clone())
+        .into_iter()
+        .map(|(a, b)| b.saturating_sub(a))
+        .sum();
+    if (covered as f64) / (clip_dur as f64) > 0.78 {
+        return (Vec::new(), Vec::new());
+    }
+    let reliable: Vec<(u64, u64)> = non_music
+        .into_iter()
+        .filter(|&(s, e)| {
+            let peak_db = clip_bins
+                .iter()
+                .filter(|b| b.at_ms < e && b.at_ms.saturating_add(50) > s)
+                .map(|b| b.db)
+                .fold(f64::NEG_INFINITY, f64::max);
+            peak_db > -26.0 && peak_db >= noise_floor_db + 10.0
+        })
+        .collect();
+    (reliable.clone(), reliable)
+}
+
+fn collect_aggressive_acoustics(
+    project: &ProjectFile,
+    tools: &FfmpegTools,
+) -> AggressiveAcoustics {
+    let mut dialogue_vad = Vec::new();
+    let mut hard_speech_vad = Vec::new();
+    let mut energy_bins = Vec::new();
+    let orig_music_spans: &[(u64, u64)] = project
+        .last_analysis
+        .as_ref()
+        .and_then(|a| a.audio_classification.as_ref())
+        .map(|c| c.original_music_spans.as_slice())
+        .unwrap_or(&[]);
+    let has_script_dialogue_markers = !project.subtitles.is_empty()
+        || project.primary_video_track().is_some_and(|t| {
+            t.clips
+                .iter()
+                .any(|c| c.cloud_ref.as_ref().is_some_and(|r| !r.speakers.is_empty()))
+        });
+    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+    if !a1_muted && a1_vol > 0.001 {
+        if let Some(track) = project
+            .primary_video_track()
+            .filter(|t| !t.muted && t.volume > 0.001)
+        {
+            for clip in track.clips.iter().filter(|c| !c.muted && c.volume > 0.001) {
+                let Some(asset) = project.find_media(&clip.media_id).filter(|a| a.has_audio) else {
+                    continue;
+                };
+                let path = Path::new(&asset.path);
+                if !path.is_file() {
+                    continue;
+                }
+                let src_used = clip
+                    .source_used_ms()
+                    .min(asset.duration_ms.saturating_sub(clip.source_in_ms));
+                if src_used < 100 {
+                    continue;
+                }
+                let Ok(profile) = super::dialogue::scan_voice_and_energy_50ms(
+                    tools,
+                    path,
+                    clip.source_in_ms,
+                    src_used,
+                ) else {
+                    continue;
+                };
+                let rate = clip.speed.max(0.1);
+                let mut clip_bins = Vec::with_capacity(profile.energy_50ms.len());
+                for (off_ms, db) in profile.energy_50ms {
+                    let at_ms = clip.start_ms + (off_ms as f64 / rate).round() as u64;
+                    if at_ms < clip.end_ms() {
+                        clip_bins.push(TimelineAcousticBin {
+                            at_ms,
+                            db,
+                            floor_db: profile.noise_floor_db,
+                        });
+                    }
+                }
+                let mapped_vad: Vec<(u64, u64)> = profile
+                    .voice_spans
+                    .into_iter()
+                    .filter_map(|(a, b)| {
+                        let s = clip.start_ms + (a as f64 / rate).round() as u64;
+                        let e = (clip.start_ms + (b as f64 / rate).round() as u64).min(clip.end_ms());
+                        (e > s).then_some((s, e))
+                    })
+                    .collect();
+                let clip_has_dialogue_marker = project
+                    .subtitles
+                    .iter()
+                    .any(|s| overlaps(s.start_ms, s.end_ms, clip.start_ms, clip.end_ms()))
+                    || clip
+                        .cloud_ref
+                        .as_ref()
+                        .is_some_and(|r| !r.speakers.is_empty());
+                let (d_vad, h_vad) = filter_clip_vad_for_dialogue(
+                    clip.start_ms,
+                    clip.end_ms(),
+                    clip_has_dialogue_marker,
+                    has_script_dialogue_markers,
+                    &mapped_vad,
+                    &clip_bins,
+                    orig_music_spans,
+                    profile.noise_floor_db,
+                );
+                dialogue_vad.extend(d_vad);
+                hard_speech_vad.extend(h_vad);
+                energy_bins.extend(clip_bins);
+            }
+        }
+    }
+    let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
+    if !a2_muted && a2_vol > 0.001 {
+        for c in project.audio_clips.iter().filter(|c| {
+            c.track_id == "a2"
+                && !c.muted
+                && c.volume > 0.001
+                && c.duration_ms > 0
+                && c.stem_origin.as_deref() == Some("separated")
+        }) {
+            let path = Path::new(&c.path);
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(profile) = super::dialogue::scan_voice_and_energy_50ms(
+                tools,
+                path,
+                c.source_in_ms,
+                c.effective_source_duration_ms(),
+            ) else {
+                continue;
+            };
+            let rate = c.speed.max(0.1);
+            let mut clip_bins = Vec::with_capacity(profile.energy_50ms.len());
+            for (off_ms, db) in profile.energy_50ms {
+                let at_ms = c.start_ms + (off_ms as f64 / rate).round() as u64;
+                if at_ms < c.end_ms() {
+                    clip_bins.push(TimelineAcousticBin {
+                        at_ms,
+                        db,
+                        floor_db: profile.noise_floor_db,
+                    });
+                }
+            }
+            let mapped_vad: Vec<(u64, u64)> = profile
+                .voice_spans
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    let s = c.start_ms + (a as f64 / rate).round() as u64;
+                    let e = (c.start_ms + (b as f64 / rate).round() as u64).min(c.end_ms());
+                    (e > s).then_some((s, e))
+                })
+                .collect();
+            let clip_has_dialogue_marker = project
+                .subtitles
+                .iter()
+                .any(|s| overlaps(s.start_ms, s.end_ms, c.start_ms, c.end_ms()));
+            let (d_vad, h_vad) = filter_clip_vad_for_dialogue(
+                c.start_ms,
+                c.end_ms(),
+                clip_has_dialogue_marker,
+                has_script_dialogue_markers,
+                &mapped_vad,
+                &clip_bins,
+                orig_music_spans,
+                profile.noise_floor_db,
+            );
+            dialogue_vad.extend(d_vad);
+            hard_speech_vad.extend(h_vad);
+        }
+    }
+    energy_bins.sort_by_key(|b| b.at_ms);
+    let loose_subtitle_count = count_loose_subtitles(&project.subtitles, &energy_bins);
+
+    let mut anchors: Vec<(u64, u64)> = super::dialogue::detect_system_broadcast_spans(project);
+    if let Some(cls) = project
+        .last_analysis
+        .as_ref()
+        .and_then(|a| a.audio_classification.as_ref())
+    {
+        anchors.extend(cls.action_sfx_spans.iter().copied());
+        anchors.extend(cls.system_broadcast_spans.iter().copied());
+    }
+    for clip in &project.audio_clips {
+        if matches!(clip.track_id.as_str(), "a5" | "a6")
+            && !clip.muted
+            && clip.volume > 0.001
+            && clip.duration_ms > 0
+        {
+            anchors.push((clip.start_ms, clip.end_ms()));
+        }
+    }
+    let audio_anchors = merge_intervals(anchors);
+    AggressiveAcoustics {
+        dialogue_vad,
+        hard_speech_vad,
+        ctx: AggressiveContext {
+            energy_bins,
+            audio_anchors,
+            appearance_shots: HashSet::new(),
+        },
+        loose_subtitle_count,
+    }
+}
+
+fn scene_loc_for(clips: &[Window], idx: usize) -> Option<&str> {
+    clips
+        .get(idx)?
+        .clip
+        .cloud_ref
+        .as_ref()?
+        .scene_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_scene_opener(project: &ProjectFile, clips: &[Window], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = &clips[idx - 1];
+    let curr = &clips[idx];
+    if let (Some(pr), Some(cr)) = (prev.clip.cloud_ref.as_ref(), curr.clip.cloud_ref.as_ref()) {
+        if pr.scene_position != cr.scene_position {
+            return true;
+        }
+    }
+    if let Some(loc) = scene_loc_for(clips, idx) {
+        if scene_loc_for(clips, idx - 1) != Some(loc) {
+            return true;
+        }
+    }
+    if project
+        .time_jumps
+        .iter()
+        .any(|tj| tj.after_clip_id == prev.clip.clip_id)
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_window_pacing(project: &ProjectFile, clips: &[Window], idx: usize) -> WindowPacing {
+    let w = &clips[idx];
+    let mid = w.start.saturating_add(w.end.saturating_sub(w.start) / 2);
+    let mut mood = SceneMoodPace::Normal;
+    let mut preserve_scene_pause = false;
+    if let Some(ctx) = super::script_context::current(project) {
+        let anchors = ctx.anchors(project);
+        let total = project.total_duration_ms();
+        let hit = anchors
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, &(at, _))| at <= mid);
+        if let Some((si, &(scene_s, scene))) = hit {
+            let scene_e = anchors.get(si + 1).map_or(total, |v| v.0).max(scene_s);
+            if let Some(dir) = scene.direction.as_ref() {
+                let in_silence_window = dir.silence_window.as_ref().is_some_and(|sw| {
+                    match sw.mode.as_str() {
+                        "whole" => true,
+                        "head" => {
+                            let d = sw.duration_ms.unwrap_or(2000);
+                            overlaps(w.start, w.end, scene_s, scene_s.saturating_add(d))
+                        }
+                        "tail" => {
+                            let d = sw.duration_ms.unwrap_or(2000);
+                            overlaps(w.start, w.end, scene_e.saturating_sub(d), scene_e)
+                        }
+                        "range" => {
+                            let off = sw.offset_ms.unwrap_or(0);
+                            let d = sw.duration_ms.unwrap_or(2000);
+                            let s = scene_s.saturating_add(off);
+                            overlaps(w.start, w.end, s, s.saturating_add(d))
+                        }
+                        _ => false,
+                    }
+                });
+                if in_silence_window || (dir.preserve_pause && dir.pace == "calm") {
+                    preserve_scene_pause = true;
+                    mood = SceneMoodPace::Calm;
+                } else if dir.pace == "fast"
+                    || dir.conflict_level.is_some_and(|v| v >= 70)
+                    || dir.action_level.is_some_and(|v| v >= 70)
+                {
+                    mood = SceneMoodPace::Fast;
+                } else if dir.pace == "calm"
+                    || (dir.suspense_level.is_some_and(|v| v >= 75)
+                        && dir.conflict_level.unwrap_or(0) < 70
+                        && dir.action_level.unwrap_or(0) < 60)
+                {
+                    mood = SceneMoodPace::Calm;
+                }
+            }
+        }
+    }
+    let (head_pad_ms, mut tail_pad_ms, min_dialogue_trim_ms, core_scale): (u64, u64, u64, f64) =
+        match mood {
+            SceneMoodPace::Fast => (80, 110, 200, 0.85),
+            SceneMoodPace::Normal => (110, 150, 240, 1.0),
+            SceneMoodPace::Calm => (160, 230, 320, 1.35),
+        };
+    let scene_exit_breath = idx + 1 < clips.len() && is_scene_opener(project, clips, idx + 1);
+    if scene_exit_breath {
+        tail_pad_ms = tail_pad_ms.saturating_add(140);
+    } else if idx + 1 < clips.len() && w.dialogue && clips[idx + 1].dialogue {
+        let last_spk = project
+            .subtitles
+            .iter()
+            .filter(|s| overlaps(s.start_ms, s.end_ms, w.start, w.end))
+            .max_by_key(|s| s.end_ms)
+            .and_then(|s| s.speaker.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_spk = project
+            .subtitles
+            .iter()
+            .filter(|s| overlaps(s.start_ms, s.end_ms, clips[idx + 1].start, clips[idx + 1].end))
+            .min_by_key(|s| s.start_ms)
+            .and_then(|s| s.speaker.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(a), Some(b)) = (last_spk, next_spk) {
+            if a == b || mood == SceneMoodPace::Fast {
+                tail_pad_ms = tail_pad_ms.min(100);
+            }
+        }
+    }
+    WindowPacing {
+        mood,
+        preserve_scene_pause,
+        scene_exit_breath,
+        head_pad_ms,
+        tail_pad_ms,
+        min_dialogue_trim_ms,
+        core_scale,
+    }
+}
+
+fn protected_effect_spans(w: &Window) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if w.start == w.clip.start_ms && w.clip.transition.is_some() {
+        let td = w.clip.transition_duration_ms.unwrap_or(300).clamp(100, 1200);
+        out.push((w.start, w.start.saturating_add(td).min(w.end)));
+    }
+    if w.clip.visual_effect.as_deref() == Some("flashback") {
+        for sp in super::model::normalize_flashback_spans(&w.clip) {
+            if sp.flash_in_ms > 0 {
+                let s = w.clip.start_ms.saturating_add(sp.start_ms);
+                let e = s.saturating_add(sp.flash_in_ms);
+                if overlaps(s, e, w.start, w.end) {
+                    out.push((s.max(w.start), e.min(w.end)));
+                }
+            }
+            if sp.flash_out_ms > 0 {
+                let e = w.clip.start_ms.saturating_add(sp.end_ms);
+                let s = e.saturating_sub(sp.flash_out_ms);
+                if overlaps(s, e, w.start, w.end) {
+                    out.push((s.max(w.start), e.min(w.end)));
+                }
+            }
+        }
+    }
+    merge_intervals(out)
+}
+
+fn framing_target_ms(w: &Window) -> Option<(u64, u64)> {
+    let framings = &w.clip.cloud_ref.as_ref()?.shot_framings;
+    if framings.len() != 1 {
+        return None;
+    }
+    let f = framings[0].as_str();
+    if ["大特写", "特写", "细节"].iter().any(|k| f.contains(k)) {
+        Some((1050, 850))
+    } else if ["大远景", "远景", "全景", "航拍"].iter().any(|k| f.contains(k)) {
+        Some((1750, 1350))
+    } else if ["中近景", "近景", "中景"].iter().any(|k| f.contains(k)) {
+        Some((1400, 1100))
+    } else {
+        None
+    }
+}
+
+fn motion_on_timeline(w: &Window, m: &Motion) -> Motion {
+    let speed = w.clip.speed.max(0.25);
+    let abs = |t: u64| (w.start + (t as f64 / speed).round() as u64).clamp(w.start, w.end);
+    let profile = if m.profile.is_empty() {
+        Vec::new()
+    } else if (speed - 1.0).abs() < 1e-4 {
+        m.profile.clone()
+    } else {
+        let dur_ms = w.end.saturating_sub(w.start);
+        let n_bins = dur_ms.div_ceil(100).max(1) as usize;
+        let mut out = vec![0.0_f32; n_bins];
+        for (i, &val) in m.profile.iter().enumerate() {
+            let tl_ms = ((i as u64 * 100) as f64 / speed).round() as u64;
+            let bin = ((tl_ms / 100) as usize).min(n_bins - 1);
+            if val > out[bin] {
+                out[bin] = val;
+            }
+        }
+        out
+    };
+    Motion {
+        onset_ms: m.onset_ms.map(abs),
+        peak_ms: m.peak_ms.map(abs),
+        end_ms: m.end_ms.map(abs),
+        strength: m.strength,
+        active_start_ms: m.active_start_ms.map(abs),
+        active_end_ms: m.active_end_ms.map(abs),
+        mean_strength: m.mean_strength,
+        profile,
+    }
+}
+
+fn enforce_window_anti_flash(
+    w: &Window,
+    is_last_clip: bool,
+    dialogue_hit: bool,
+    has_protected_edge: impl Fn(u64, u64) -> bool,
+    mut cuts: Vec<CutCandidate>,
+) -> Vec<CutCandidate> {
+    if cuts.is_empty() {
+        return cuts;
+    }
+    // 1. 吸附距首尾 < 240ms 的极短残边，避免产生闪帧头尾。
+    for c in &mut cuts {
+        if c.tier == CutTier::Waste {
+            continue;
+        }
+        if c.start_ms > w.start
+            && c.start_ms - w.start < 240
+            && !has_protected_edge(w.start, c.start_ms)
+        {
+            c.start_ms = w.start;
+        }
+        if !is_last_clip
+            && c.end_ms < w.end
+            && w.end - c.end_ms < 240
+            && !has_protected_edge(c.end_ms, w.end)
+        {
+            c.end_ms = w.end;
+        }
+    }
+    cuts.retain(|c| c.end_ms > c.start_ms);
+
+    let min_frag = if dialogue_hit { 550 } else { 750 };
+    if w.end.saturating_sub(w.start) < min_frag {
+        return cuts;
+    }
+
+    // 2. 迭代校验每段保留片段是否 >= min_frag；若过短则撤销相邻非 Waste 裁剪（保留 Waste 与 WholeShotDelete）。
+    let is_whole_delete = cuts
+        .iter()
+        .any(|c| c.tier == CutTier::WholeShotDelete && c.start_ms <= w.start && c.end_ms >= w.end);
+    if is_whole_delete {
+        return cuts;
+    }
+    for _ in 0..8 {
+        let merged = merge_intervals(cuts.iter().map(|c| (c.start_ms, c.end_ms)).collect());
+        let mut short_seg: Option<(u64, u64)> = None;
+        let mut pos = w.start;
+        for (a, b) in merged {
+            if a > pos && a - pos < min_frag {
+                short_seg = Some((pos, a));
+                break;
+            }
+            pos = pos.max(b);
+        }
+        if short_seg.is_none() && w.end > pos && w.end - pos < min_frag {
+            short_seg = Some((pos, w.end));
+        }
+        let Some((ks, ke)) = short_seg else {
+            break;
+        };
+        // 找到与过短保留段紧邻的非 Waste 候选并移除最次要的一个。
+        let drop_idx = cuts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.tier != CutTier::Waste && (c.end_ms == ks || c.start_ms == ke)
+            })
+            .max_by_key(|(_, c)| {
+                let tier_rank = match c.tier {
+                    CutTier::Waste => 0,
+                    CutTier::DialogueTighten => 1,
+                    CutTier::NonDialogueTrim => 2,
+                    CutTier::WholeShotDelete => 3,
+                };
+                (tier_rank, c.end_ms.saturating_sub(c.start_ms))
+            })
+            .map(|(i, _)| i);
+        match drop_idx {
+            Some(i) => {
+                cuts.remove(i);
+            }
+            None => break,
+        }
+    }
+    cuts
 }
 
 fn safe_removals(
@@ -203,6 +913,7 @@ fn safe_removals(
     review: &Review,
     voices: &[(u64, u64)],
     motions: &[Option<Motion>],
+    agg_ctx: &AggressiveContext,
 ) -> (Vec<Removal>, Vec<String>) {
     if !strategy.is_aggressive() {
         let mut valid = Vec::new();
@@ -269,12 +980,27 @@ fn safe_removals(
         return (removals, vec![]);
     }
 
-    let mut candidates: Vec<(u64, u64, String)> = Vec::new();
-    let has_non_bgm = |a: u64, b: u64| {
+    let audio_track_locked = |track_id: &str| {
         project
-            .audio_clips
+            .audio_tracks
             .iter()
-            .any(|c| c.track_id != "a3" && overlaps(a, b, c.start_ms, c.end_ms()))
+            .any(|t| t.track_id == track_id && t.locked)
+    };
+    let has_dub = |a: u64, b: u64| {
+        project.audio_clips.iter().any(|c| {
+            c.track_id == "a2"
+                && !c.muted
+                && c.volume > 0.001
+                && c.stem_origin.as_deref() != Some("separated")
+                && overlaps(a, b, c.start_ms, c.end_ms())
+        })
+    };
+    let has_locked_audio = |a: u64, b: u64| {
+        project.audio_clips.iter().any(|c| {
+            c.track_id != "a3"
+                && (c.locked || audio_track_locked(&c.track_id))
+                && overlaps(a, b, c.start_ms, c.end_ms())
+        })
     };
     let has_overlay = |a: u64, b: u64| {
         strategy.protect_manual
@@ -290,8 +1016,27 @@ fn safe_removals(
             .any(|s| overlaps(a, b, s.start_ms, s.end_ms))
     };
     let has_voice = |a: u64, b: u64| voices.iter().any(|&(va, vb)| overlaps(a, b, va, vb));
+    let has_speech = |a: u64, b: u64| has_voice(a, b) || has_subtitle(a, b);
+    let has_audio_anchor = |a: u64, b: u64| {
+        agg_ctx
+            .audio_anchors
+            .iter()
+            .any(|&(aa, ab)| overlaps(a, b, aa, ab))
+    };
+    let ai_remove_map: HashMap<usize, &str> = review
+        .aggressive_remove_shots
+        .iter()
+        .map(|item| (item.index, item.reason.trim()))
+        .collect();
+    let ai_trim_map: HashMap<usize, &codex_cut::AggressiveTrimShot> = review
+        .aggressive_trim_shots
+        .iter()
+        .map(|item| (item.index, item))
+        .collect();
 
-    // 1. 已审核废片
+    let mut candidates: Vec<CutCandidate> = Vec::new();
+
+    // Tier 1: 已审核废片
     for &i in &review.remove {
         let Some(item) = project.findings.get(i) else {
             continue;
@@ -301,7 +1046,9 @@ fn safe_removals(
             || item.in_speech
             || b <= a
             || overlaps_speech(project, a, b)
-            || has_non_bgm(a, b)
+            || has_speech(a, b)
+            || has_dub(a, b)
+            || has_locked_audio(a, b)
         {
             continue;
         }
@@ -314,154 +1061,726 @@ fn safe_removals(
         }) {
             continue;
         }
-        for w in clips.iter().filter(|w| overlaps(a, b, w.start, w.end)) {
-            candidates.push((a.max(w.start), b.min(w.end), item.message.clone()));
+        for (win_idx, w) in clips.iter().enumerate() {
+            if overlaps(a, b, w.start, w.end) {
+                candidates.push(CutCandidate {
+                    win_idx,
+                    start_ms: a.max(w.start),
+                    end_ms: b.min(w.end),
+                    tier: CutTier::Waste,
+                    reason: item.message.clone(),
+                    ai_suggested: false,
+                });
+            }
         }
     }
 
-    // 2. AI 激进删镜建议
-    for agg in &review.aggressive_remove_shots {
-        let (Some(w), Some(o)) = (clips.get(agg.index), review.shots.get(agg.index)) else {
+    // Tier 2: 极克制整镜删减（AI 建议 + 本地 3A 共享护栏 + 反连续整删）
+    let mut whole_delete_picks: HashMap<usize, (bool, f64, u64, String)> = HashMap::new();
+    for (idx, w) in clips.iter().enumerate() {
+        let Some(o) = review.shots.get(idx) else {
             continue;
         };
-        if w.protected
+        let pacing = resolve_window_pacing(project, clips, idx);
+        let is_first_clip = idx == 0;
+        let is_last_clip = idx + 1 == clips.len();
+        if (clips.len() > 1 && (is_first_clip || is_last_clip))
+            || is_scene_opener(project, clips, idx)
+            || pacing.preserve_scene_pause
+            || w.clip.transition.is_some()
+            || w.protected
             || w.dubbed
             || o.preserve_pause
-            || has_non_bgm(w.start, w.end)
+            || has_dub(w.start, w.end)
+            || has_locked_audio(w.start, w.end)
             || has_overlay(w.start, w.end)
-            || (w.start as i64..w.end as i64).contains(&o.action_ms)
+            || has_audio_anchor(w.start, w.end)
+            || agg_ctx.appearance_shots.contains(&idx)
         {
             continue;
         }
-        if strategy.protect_dialogue && (w.dialogue || has_voice(w.start, w.end) || has_subtitle(w.start, w.end)) {
+        let dialogue_hit = w.dialogue || has_speech(w.start, w.end);
+        let action_in_window = (w.start as i64..w.end as i64).contains(&o.action_ms);
+        if (strategy.protect_dialogue && dialogue_hit)
+            || action_in_window
+            || !is_aggressive_removable_text(&o.action, &o.emotion)
+        {
             continue;
         }
-        candidates.push((
-            w.start,
-            w.end,
-            format!("激进删镜：{}", agg.reason.trim()),
-        ));
+        let dur = w.end.saturating_sub(w.start);
+        let motion = motions.get(idx).and_then(|m| m.as_ref());
+        let mean_str = motion.map_or(0.0, |m| m.mean_strength);
+
+        if let Some(&reason) = ai_remove_map.get(&idx) {
+            if motion.is_none_or(|m| m.strength < 0.40) {
+                whole_delete_picks.insert(
+                    idx,
+                    (true, mean_str, dur, format!("激进删镜：{reason}")),
+                );
+                continue;
+            }
+        }
+        if let Some(m) = motion {
+            let static_dead = m.strength < 0.06 && m.mean_strength < 0.03 && dur >= 1500;
+            let dragging_filler = is_dragging_text(&o.action)
+                && m.strength < 0.14
+                && m.mean_strength < 0.06
+                && dur >= 2200;
+            if static_dead || dragging_filler {
+                whole_delete_picks.insert(
+                    idx,
+                    (
+                        false,
+                        m.mean_strength,
+                        dur,
+                        "激进删镜：低运动无对白拖沓镜头".into(),
+                    ),
+                );
+            }
+        }
+    }
+    // 反连续整删护栏：相邻两镜同时命中时，仅保留更拖沓者，另一镜降级走 Tier 4 晚进早出。
+    let mut picked_indices: Vec<usize> = whole_delete_picks.keys().copied().collect();
+    picked_indices.sort_unstable();
+    let mut final_whole_deletes: HashSet<usize> = HashSet::new();
+    let mut i = 0;
+    while i < picked_indices.len() {
+        let mut run_end = i;
+        while run_end + 1 < picked_indices.len()
+            && picked_indices[run_end + 1] == picked_indices[run_end] + 1
+        {
+            run_end += 1;
+        }
+        if run_end == i {
+            final_whole_deletes.insert(picked_indices[i]);
+        } else {
+            // 在连续选中段内按隔位贪心保留得分最高（AI 优先 > 低平均运动 > 更长时长）的镜头。
+            let mut run: Vec<usize> = picked_indices[i..=run_end].to_vec();
+            run.sort_by(|a, b| {
+                let pa = &whole_delete_picks[a];
+                let pb = &whole_delete_picks[b];
+                pb.0.cmp(&pa.0)
+                    .then_with(|| pa.1.total_cmp(&pb.1))
+                    .then_with(|| pb.2.cmp(&pa.2))
+                    .then_with(|| a.cmp(b))
+            });
+            for cand_idx in run {
+                let adj = (cand_idx > 0 && final_whole_deletes.contains(&(cand_idx - 1)))
+                    || final_whole_deletes.contains(&(cand_idx + 1));
+                if !adj {
+                    final_whole_deletes.insert(cand_idx);
+                }
+            }
+        }
+        i = run_end + 1;
+    }
+    for idx in &final_whole_deletes {
+        let w = &clips[*idx];
+        let (ai_suggested, _, _, ref reason) = whole_delete_picks[idx];
+        candidates.push(CutCandidate {
+            win_idx: *idx,
+            start_ms: w.start,
+            end_ms: w.end,
+            tier: CutTier::WholeShotDelete,
+            reason: reason.clone(),
+            ai_suggested,
+        });
     }
 
-    // 3. 本地拖沓镜头识别（3A 整镜删除 + 3B 对白首尾深裁）
+    // Tier 3 (对白镜首尾气口 + 严格防跳切镜内冷场) & Tier 4 (非对白长镜头景别感知 + 视觉曲线选核)
+    let mut consecutive_short_non_dialogue = 0usize;
     for (idx, w) in clips.iter().enumerate() {
+        if final_whole_deletes.contains(&idx) {
+            continue;
+        }
         let Some(o) = review.shots.get(idx) else {
             continue;
         };
         if w.protected
             || w.dubbed
             || o.preserve_pause
-            || has_non_bgm(w.start, w.end)
-            || has_overlay(w.start, w.end)
+            || has_dub(w.start, w.end)
+            || has_locked_audio(w.start, w.end)
         {
             continue;
         }
+        let pacing = resolve_window_pacing(project, clips, idx);
+        let effect_spans = protected_effect_spans(w);
         let dur = w.end.saturating_sub(w.start);
-        let motion = motions.get(idx).and_then(|m| m.as_ref());
-        let action_in_window = (w.start as i64..w.end as i64).contains(&o.action_ms);
-        let dialogue_hit = w.dialogue || has_voice(w.start, w.end) || has_subtitle(w.start, w.end);
-
         let is_last_clip = idx + 1 == clips.len();
-
-        // 3A. 低运动无对白拖沓镜头整镜删除（保护最后一镜以防误删集尾标题卡）
-        if !(clips.len() > 1 && is_last_clip)
-            && !(strategy.protect_dialogue && dialogue_hit)
-            && !action_in_window
-            && is_aggressive_removable_text(&o.action, &o.emotion)
-        {
-            if let Some(m) = motion {
-                let static_drag = m.strength < 0.05
-                    && m.peak_ms.is_none()
-                    && (dur >= 1500 || is_dragging_text(&o.action));
-                let slow_drag = m.strength < 0.12
-                    && m.peak_ms.is_none()
-                    && dur >= 2500
-                    && is_dragging_text(&o.action);
-                if static_drag || slow_drag {
-                    candidates.push((
-                        w.start,
-                        w.end,
-                        "激进删镜：低运动无对白拖沓镜头".into(),
-                    ));
-                    continue;
-                }
-            }
-        }
-
-        // 3B. 对白窗口首尾空白深裁
-        let mut speech_spans: Vec<(u64, u64)> = voices
-            .iter()
-            .copied()
-            .chain(project.subtitles.iter().map(|s| (s.start_ms, s.end_ms)))
-            .filter(|&(a, b)| overlaps(a, b, w.start, w.end))
-            .map(|(a, b)| (a.max(w.start), b.min(w.end)))
-            .collect();
-        if !speech_spans.is_empty() && dur >= 1000 {
-            let mut keep_start = speech_spans
+        let action_in_window = (w.start as i64..w.end as i64).contains(&o.action_ms);
+        let tl_motion = motions
+            .get(idx)
+            .and_then(|m| m.as_ref())
+            .map(|m| motion_on_timeline(w, m));
+        let mut speech_spans = merge_intervals(
+            voices
                 .iter()
-                .map(|&(a, _)| a)
-                .min()
-                .unwrap()
-                .saturating_sub(150)
+                .copied()
+                .chain(project.subtitles.iter().map(|s| (s.start_ms, s.end_ms)))
+                .filter(|&(a, b)| overlaps(a, b, w.start, w.end))
+                .map(|(a, b)| (a.max(w.start), b.min(w.end)))
+                .collect(),
+        );
+        let dialogue_hit = !speech_spans.is_empty();
+
+        if dialogue_hit {
+            consecutive_short_non_dialogue = 0;
+            // Tier 3: 对白窗口首尾气口 + 严格防跳切镜内冷场压实
+            let mut keep_start = speech_spans[0]
+                .0
+                .saturating_sub(pacing.head_pad_ms)
                 .max(w.start);
             let mut keep_end = speech_spans
-                .iter()
-                .map(|&(_, b)| b)
-                .max()
+                .last()
                 .unwrap()
-                .saturating_add(200)
+                .1
+                .saturating_add(pacing.tail_pad_ms)
                 .min(w.end);
-            speech_spans.clear();
             if action_in_window {
                 let act = o.action_ms as u64;
-                keep_start = keep_start.min(act.saturating_sub(100).max(w.start));
-                keep_end = keep_end.max(act.saturating_add(100).min(w.end));
+                keep_start = keep_start.min(act.saturating_sub(120).max(w.start));
+                keep_end = keep_end.max(act.saturating_add(120).min(w.end));
             }
-            if let Some(m) = motion.filter(|m| m.strength >= 0.25) {
-                let abs = |t: u64| {
-                    (w.start + (t as f64 / w.clip.speed).round() as u64).clamp(w.start, w.end)
-                };
-                if let Some(t) = m.onset_ms.or(m.peak_ms) {
-                    keep_start = keep_start.min(abs(t));
-                }
-                if let Some(t) = m.end_ms.or(m.peak_ms) {
-                    keep_end = keep_end.max(abs(t));
+            if let Some(m) = tl_motion.as_ref() {
+                // 仅保护显著高于本镜基线运动的突发性强动作峰值（拔剑/拍案/推门等），
+                // 避免常规推拉镜、走位或起立导致整镜首尾留白完全无法压实。
+                let is_burst = m.strength >= 0.35
+                    && (m.mean_strength <= 0.01 || m.strength >= m.mean_strength * 2.2);
+                if is_burst {
+                    if let Some(pk) = m.peak_ms {
+                        keep_start = keep_start.min(pk.saturating_sub(250).max(w.start));
+                        keep_end = keep_end.max(pk.saturating_add(250).min(w.end));
+                    } else if let (Some(a_s), Some(a_e)) = (
+                        m.active_start_ms.or(m.onset_ms),
+                        m.active_end_ms.or(m.end_ms),
+                    ) {
+                        if a_e.saturating_sub(a_s) <= dur * 60 / 100 {
+                            keep_start = keep_start.min(a_s.saturating_sub(150).max(w.start));
+                            keep_end = keep_end.max(a_e.saturating_add(150).min(w.end));
+                        }
+                    }
                 }
             }
-            if keep_start.saturating_sub(w.start) >= 400
-                && !has_voice(w.start, keep_start)
-                && !has_subtitle(w.start, keep_start)
-            {
-                candidates.push((w.start, keep_start, "激进精剪：裁除镜首无声拖沓".into()));
+            for &(aa, ab) in agg_ctx.audio_anchors.iter().chain(effect_spans.iter()) {
+                if overlaps(aa, ab, w.start, w.end) {
+                    keep_start = keep_start.min(aa.max(w.start).saturating_sub(120).max(w.start));
+                    keep_end = keep_end.max(ab.min(w.end).saturating_add(120).min(w.end));
+                }
+            }
+            if strategy.protect_manual {
+                for ov in &project.overlays {
+                    if overlaps(ov.start_ms, ov.end_ms, w.start, w.end) {
+                        keep_start = keep_start.min(ov.start_ms.max(w.start));
+                        keep_end = keep_end.max(ov.end_ms.min(w.end));
+                    }
+                }
+            }
+            let is_head_bleed_only = speech_spans.len() == 1
+                && speech_spans[0].0 == w.start
+                && speech_spans[0].1.saturating_sub(w.start) <= 350
+                && dur >= 1500;
+            let min_survive = if is_head_bleed_only {
+                ((1100.0 * pacing.core_scale).round() as u64)
+                    .clamp(900, 1400)
+                    .min(dur)
+            } else {
+                550_u64.min(dur)
+            };
+            if keep_end.saturating_sub(keep_start) < min_survive {
+                let need = min_survive - keep_end.saturating_sub(keep_start);
+                let add_r = need.min(w.end.saturating_sub(keep_end));
+                keep_end = keep_end.saturating_add(add_r);
+                let rem = min_survive.saturating_sub(keep_end.saturating_sub(keep_start));
+                keep_start = keep_start.saturating_sub(rem).max(w.start);
+            }
+            let min_trim = pacing.min_dialogue_trim_ms;
+            if keep_start.saturating_sub(w.start) >= min_trim && !has_speech(w.start, keep_start) {
+                if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
+                    w.start,
+                    keep_start,
+                    false,
+                    true,
+                    true,
+                    &agg_ctx.energy_bins,
+                ) {
+                    if ce.saturating_sub(cs) >= min_trim.saturating_sub(20).max(180)
+                        && !has_speech(cs, ce)
+                    {
+                        candidates.push(CutCandidate {
+                            win_idx: idx,
+                            start_ms: cs,
+                            end_ms: ce,
+                            tier: CutTier::DialogueTighten,
+                            reason: "激进精剪：压实镜首无声留白".into(),
+                            ai_suggested: false,
+                        });
+                    }
+                }
             }
             if !is_last_clip
-                && w.end.saturating_sub(keep_end) >= 400
-                && !has_voice(keep_end, w.end)
-                && !has_subtitle(keep_end, w.end)
+                && w.end.saturating_sub(keep_end) >= min_trim
+                && !has_speech(keep_end, w.end)
             {
-                candidates.push((keep_end, w.end, "激进精剪：裁除镜尾无声拖沓".into()));
+                if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
+                    keep_end,
+                    w.end,
+                    true,
+                    false,
+                    true,
+                    &agg_ctx.energy_bins,
+                ) {
+                    if ce.saturating_sub(cs) >= min_trim.saturating_sub(20).max(180)
+                        && !has_speech(cs, ce)
+                    {
+                        candidates.push(CutCandidate {
+                            win_idx: idx,
+                            start_ms: cs,
+                            end_ms: ce,
+                            tier: CutTier::DialogueTighten,
+                            reason: if pacing.scene_exit_breath {
+                                "激进精剪：压实换场前镜尾留白".into()
+                            } else {
+                                "激进精剪：压实镜尾无声留白".into()
+                            },
+                            ai_suggested: false,
+                        });
+                    }
+                }
             }
+            // 严格防跳切镜内句间长冷场裁剪：非 Calm 且非剧本留白 + 静止冷场
+            if dur >= 2400
+                && speech_spans.len() >= 2
+                && pacing.mood != SceneMoodPace::Calm
+                && !pacing.preserve_scene_pause
+            {
+                for pair in speech_spans.windows(2) {
+                    let prev_end = pair[0].1;
+                    let next_start = pair[1].0;
+                    let is_head_bleed_gap =
+                        pair[0].0 == w.start && prev_end.saturating_sub(w.start) <= 350;
+                    let min_gap = if is_head_bleed_gap {
+                        1100
+                    } else if pacing.mood == SceneMoodPace::Fast {
+                        1400
+                    } else {
+                        1550
+                    };
+                    if next_start.saturating_sub(prev_end) < min_gap {
+                        continue;
+                    }
+                    let raw_s = prev_end
+                        .saturating_add(if is_head_bleed_gap { 200 } else { 250 })
+                        .max(w.start.saturating_add(550));
+                    let raw_e =
+                        next_start.saturating_sub(if is_head_bleed_gap { 180 } else { 200 });
+                    let min_raw = if is_head_bleed_gap { 380 } else { 550 };
+                    if raw_e.saturating_sub(raw_s) < min_raw {
+                        continue;
+                    }
+                    let gap_is_static = match tl_motion.as_ref().and_then(|m| {
+                        m.range_stats(
+                            raw_s.saturating_sub(w.start),
+                            raw_e.saturating_sub(w.start),
+                        )
+                    }) {
+                        Some((max_m, mean_m)) => max_m < 0.11 && mean_m < 0.075,
+                        None => tl_motion
+                            .as_ref()
+                            .is_none_or(|m| m.mean_strength < 0.06 && m.strength < 0.12),
+                    };
+                    if !gap_is_static {
+                        continue;
+                    }
+                    let hits_action = action_in_window && {
+                        let act = o.action_ms as u64;
+                        overlaps(raw_s, raw_e, act.saturating_sub(150), act.saturating_add(150))
+                    };
+                    let hits_peak = tl_motion.as_ref().is_some_and(|m| {
+                        m.strength >= 0.28
+                            && m.peak_ms.is_some_and(|p| {
+                                overlaps(raw_s, raw_e, p.saturating_sub(150), p.saturating_add(150))
+                            })
+                    });
+                    let hits_effect = effect_spans
+                        .iter()
+                        .any(|&(ea, eb)| overlaps(raw_s, raw_e, ea, eb));
+                    if hits_action
+                        || hits_peak
+                        || hits_effect
+                        || has_audio_anchor(raw_s, raw_e)
+                        || has_overlay(raw_s, raw_e)
+                        || has_speech(raw_s, raw_e)
+                    {
+                        continue;
+                    }
+                    if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
+                        raw_s,
+                        raw_e,
+                        true,
+                        true,
+                        true,
+                        &agg_ctx.energy_bins,
+                    ) {
+                        let min_snapped = if is_head_bleed_gap { 350 } else { 500 };
+                        if ce.saturating_sub(cs) >= min_snapped && !has_speech(cs, ce) {
+                            candidates.push(CutCandidate {
+                                win_idx: idx,
+                                start_ms: cs,
+                                end_ms: ce,
+                                tier: CutTier::DialogueTighten,
+                                reason: "激进精剪：压缩静止句间冷场".into(),
+                                ai_suggested: false,
+                            });
+                        }
+                    }
+                }
+            }
+            speech_spans.clear();
+        } else if dur >= 1600 && !has_overlay(w.start, w.end) && !pacing.preserve_scene_pause {
+            // Tier 4: 非对白长镜头（景别感知时长 + 100ms 运动曲线滑窗选核 + 防机械碎切）
+            let removable_text = is_aggressive_removable_text(&o.action, &o.emotion);
+            let scene_open = is_scene_opener(project, clips, idx);
+            let framing_pair = framing_target_ms(w);
+            let (raw_target, raw_min) = if let Some((ft, fm)) = framing_pair {
+                if !removable_text {
+                    (ft.max(2000), fm.max(1600))
+                } else if is_dragging_text(&o.action) && !scene_open {
+                    (ft.min(1250), fm.min(950))
+                } else if scene_open {
+                    (ft.max(1550), fm.max(1200))
+                } else {
+                    (ft, fm)
+                }
+            } else if is_dragging_text(&o.action) && removable_text && !scene_open {
+                (1100_u64, 900_u64)
+            } else if scene_open {
+                (1550_u64, 1200_u64)
+            } else if !removable_text {
+                (2000_u64, 1800_u64)
+            } else {
+                (1500_u64, 1200_u64)
+            };
+            let target_core_ms = ((raw_target as f64 * pacing.core_scale).round() as u64).clamp(850, 2800);
+            let mut min_keep = ((raw_min as f64 * pacing.core_scale).round() as u64)
+                .clamp(850, 2400)
+                .min(dur);
+            if consecutive_short_non_dialogue >= 3 {
+                min_keep = min_keep.max(1500).min(dur);
+            }
+
+            let mut core: Option<(u64, u64)> = None;
+            let mut ai_suggested = false;
+            let mut extend = |s: u64, e: u64| {
+                let cs = s.clamp(w.start, w.end);
+                let ce = e.clamp(w.start, w.end);
+                if ce > cs {
+                    core = Some(match core {
+                        Some((ps, pe)) => (ps.min(cs), pe.max(ce)),
+                        None => (cs, ce),
+                    });
+                }
+            };
+            if let Some(trim) = ai_trim_map.get(&idx) {
+                extend(trim.keep_start_ms, trim.keep_end_ms);
+                ai_suggested = true;
+            }
+            if action_in_window {
+                let act = o.action_ms as u64;
+                extend(act.saturating_sub(350), act.saturating_add(450));
+            }
+            if let Some(m) = tl_motion.as_ref().filter(|m| m.strength >= 0.14) {
+                let act_th = (m.mean_strength as f32 * 0.65).max(0.08);
+                let max_localized = target_core_ms.max(dur * 70 / 100);
+                if let Some((act_h, act_t)) = m.dead_edges(dur, act_th) {
+                    if act_t > act_h && act_t.saturating_sub(act_h) <= max_localized {
+                        extend(
+                            w.start.saturating_add(act_h).saturating_sub(150),
+                            w.start.saturating_add(act_t).saturating_add(180),
+                        );
+                    }
+                } else if let (Some(a_s), Some(a_e)) = (
+                    m.active_start_ms.or(m.onset_ms),
+                    m.active_end_ms.or(m.end_ms),
+                ) {
+                    if a_e > a_s && a_e.saturating_sub(a_s) <= max_localized {
+                        extend(a_s.saturating_sub(180), a_e.saturating_add(220));
+                    }
+                } else if let Some(pk) = m.peak_ms {
+                    extend(pk.saturating_sub(400), pk.saturating_add(400));
+                }
+            }
+            for &(aa, ab) in agg_ctx.audio_anchors.iter().chain(effect_spans.iter()) {
+                if overlaps(aa, ab, w.start, w.end) {
+                    extend(aa.max(w.start).saturating_sub(150), ab.min(w.end).saturating_add(150));
+                }
+            }
+            if strategy.protect_manual {
+                for ov in &project.overlays {
+                    if overlaps(ov.start_ms, ov.end_ms, w.start, w.end) {
+                        extend(ov.start_ms, ov.end_ms);
+                    }
+                }
+            }
+            if agg_ctx.appearance_shots.contains(&idx) {
+                let target_len = 1800_u64.min(dur);
+                let mid = w.start + dur / 2;
+                let s = mid.saturating_sub(target_len / 2).max(w.start);
+                extend(s, (s + target_len).min(w.end));
+            }
+
+            let mut used_visual_core = false;
+            if core.is_none() {
+                let min_dur_for_trim = if !removable_text {
+                    target_core_ms.saturating_add(800)
+                } else {
+                    target_core_ms.saturating_add(400)
+                };
+                if dur >= min_dur_for_trim {
+                    if let Some((vs, ve)) = tl_motion
+                        .as_ref()
+                        .and_then(|m| m.find_best_visual_core(dur, target_core_ms))
+                    {
+                        core = Some((w.start.saturating_add(vs), w.start.saturating_add(ve)));
+                        used_visual_core = true;
+                    } else {
+                        let slack = dur - target_core_ms;
+                        let head_skip = (slack * 20 / 100).min(400);
+                        let cs = w.start + head_skip;
+                        let ce = (cs + target_core_ms).min(w.end);
+                        core = Some((cs, ce));
+                    }
+                }
+            }
+
+            let mut kept_dur = dur;
+            if let Some((mut core_s, mut core_e)) = core {
+                if core_e.saturating_sub(core_s) < min_keep {
+                    let need = min_keep - core_e.saturating_sub(core_s);
+                    let add_left = (need / 2).min(core_s.saturating_sub(w.start));
+                    core_s -= add_left;
+                    let add_right = (need - add_left).min(w.end.saturating_sub(core_e));
+                    core_e += add_right;
+                    let rem = min_keep.saturating_sub(core_e.saturating_sub(core_s));
+                    core_s = core_s.saturating_sub(rem).max(w.start);
+                }
+                let head_reason = if ai_suggested {
+                    format!(
+                        "激进精剪：无声镜晚进裁头（{}）",
+                        ai_trim_map[&idx].reason.trim()
+                    )
+                } else if used_visual_core {
+                    "激进精剪：按运动曲线裁头保留核心动作".into()
+                } else {
+                    "激进精剪：无声镜晚进裁头".into()
+                };
+                let tail_reason = if ai_suggested {
+                    format!(
+                        "激进精剪：无声镜早出裁尾（{}）",
+                        ai_trim_map[&idx].reason.trim()
+                    )
+                } else if used_visual_core {
+                    "激进精剪：按运动曲线裁尾保留核心动作".into()
+                } else {
+                    "激进精剪：无声镜早出裁尾".into()
+                };
+                let mut trimmed_ms = 0_u64;
+                if core_s.saturating_sub(w.start) >= 300 && !has_speech(w.start, core_s) {
+                    if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
+                        w.start,
+                        core_s,
+                        false,
+                        true,
+                        false,
+                        &agg_ctx.energy_bins,
+                    ) {
+                        if ce.saturating_sub(cs) >= 250 && !has_speech(cs, ce) {
+                            trimmed_ms = trimmed_ms.saturating_add(ce.saturating_sub(cs));
+                            candidates.push(CutCandidate {
+                                win_idx: idx,
+                                start_ms: cs,
+                                end_ms: ce,
+                                tier: CutTier::NonDialogueTrim,
+                                reason: head_reason,
+                                ai_suggested,
+                            });
+                        }
+                    }
+                }
+                if !is_last_clip
+                    && w.end.saturating_sub(core_e) >= 300
+                    && !has_speech(core_e, w.end)
+                {
+                    if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
+                        core_e,
+                        w.end,
+                        true,
+                        false,
+                        false,
+                        &agg_ctx.energy_bins,
+                    ) {
+                        if ce.saturating_sub(cs) >= 250 && !has_speech(cs, ce) {
+                            trimmed_ms = trimmed_ms.saturating_add(ce.saturating_sub(cs));
+                            candidates.push(CutCandidate {
+                                win_idx: idx,
+                                start_ms: cs,
+                                end_ms: ce,
+                                tier: CutTier::NonDialogueTrim,
+                                reason: tail_reason,
+                                ai_suggested,
+                            });
+                        }
+                    }
+                }
+                kept_dur = dur.saturating_sub(trimmed_ms);
+            }
+            if kept_dur <= 1150 {
+                consecutive_short_non_dialogue += 1;
+            } else {
+                consecutive_short_non_dialogue = 0;
+            }
+        } else {
+            consecutive_short_non_dialogue = 0;
+        }
+    }
+
+    // 逐镜防闪帧校验与边缘残片吸附（严禁把声学退让保护下来的活跃声音边又吸回镜首/镜尾）
+    let mut by_window: HashMap<usize, Vec<CutCandidate>> = HashMap::new();
+    for c in candidates {
+        by_window.entry(c.win_idx).or_default().push(c);
+    }
+    let mut sanitized: Vec<CutCandidate> = Vec::new();
+    for (win_idx, list) in by_window {
+        let w = &clips[win_idx];
+        let is_last_clip = win_idx + 1 == clips.len();
+        let dialogue_hit = w.dialogue || has_speech(w.start, w.end);
+        let eff_spans = protected_effect_spans(w);
+        let guarded = enforce_window_anti_flash(
+            w,
+            is_last_clip,
+            dialogue_hit,
+            |a, b| {
+                has_speech(a, b)
+                    || has_audio_anchor(a, b)
+                    || has_overlay(a, b)
+                    || eff_spans.iter().any(|&(es, ee)| overlaps(a, b, es, ee))
+                    || agg_ctx.energy_bins.iter().any(|bin| {
+                        bin.at_ms < b
+                            && bin.at_ms.saturating_add(50) > a
+                            && if dialogue_hit {
+                                bin_is_vocal_tail(bin)
+                            } else {
+                                bin_is_active(bin)
+                            }
+                    })
+            },
+            list,
+        );
+        sanitized.extend(guarded);
+    }
+
+    // 45% 总删减预算上限（Waste 不占预算，优先保住 DialogueTighten > NonDialogueTrim > WholeShotDelete）
+    let mut warnings = Vec::new();
+    let total_ms: u64 = clips.iter().map(|w| w.end.saturating_sub(w.start)).sum();
+    if total_ms >= 6000 {
+        let budget_ms = total_ms * 45 / 100;
+        let calc_non_waste = |items: &[CutCandidate]| -> u64 {
+            let spans = merge_intervals(
+                items
+                    .iter()
+                    .filter(|c| c.tier != CutTier::Waste)
+                    .map(|c| (c.start_ms, c.end_ms))
+                    .collect(),
+            );
+            spans.into_iter().map(|(a, b)| b.saturating_sub(a)).sum()
+        };
+        if calc_non_waste(&sanitized) > budget_ms {
+            let mut order: Vec<usize> = sanitized
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.tier == CutTier::WholeShotDelete)
+                .map(|(i, _)| i)
+                .collect();
+            order.sort_by(|&a, &b| {
+                let ca = &sanitized[a];
+                let cb = &sanitized[b];
+                ca.ai_suggested
+                    .cmp(&cb.ai_suggested)
+                    .then_with(|| cb.end_ms.saturating_sub(cb.start_ms).cmp(&ca.end_ms.saturating_sub(ca.start_ms)))
+            });
+            let mut dropped = HashSet::new();
+            for i in order {
+                if calc_non_waste(
+                    &sanitized
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !dropped.contains(idx))
+                        .map(|(_, c)| c.clone())
+                        .collect::<Vec<_>>(),
+                ) <= budget_ms
+                {
+                    break;
+                }
+                dropped.insert(i);
+            }
+            if !dropped.is_empty() {
+                sanitized = sanitized
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !dropped.contains(idx))
+                    .map(|(_, c)| c)
+                    .collect();
+            }
+            if calc_non_waste(&sanitized) > budget_ms {
+                let mut trim_order: Vec<usize> = sanitized
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.tier == CutTier::NonDialogueTrim)
+                    .map(|(i, _)| i)
+                    .collect();
+                trim_order.sort_by_key(|&i| sanitized[i].end_ms.saturating_sub(sanitized[i].start_ms));
+                let mut dropped_t = HashSet::new();
+                for i in trim_order {
+                    if calc_non_waste(
+                        &sanitized
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !dropped_t.contains(idx))
+                            .map(|(_, c)| c.clone())
+                            .collect::<Vec<_>>(),
+                    ) <= budget_ms
+                    {
+                        break;
+                    }
+                    dropped_t.insert(i);
+                }
+                if !dropped_t.is_empty() {
+                    sanitized = sanitized
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !dropped_t.contains(idx))
+                        .map(|(_, c)| c)
+                        .collect();
+                }
+            }
+            warnings.push(
+                "激进删减已触发 45% 叙事完整度保护上限，优先保留对白压实与首尾修剪".into(),
+            );
         }
     }
 
     let mut clamped = Vec::new();
-    for (a, b, reason) in candidates {
-        for w in clips.iter().filter(|w| overlaps(a, b, w.start, w.end)) {
-            let ca = a.max(w.start);
-            let cb = b.min(w.end);
+    for c in &sanitized {
+        for w in clips.iter().filter(|w| overlaps(c.start_ms, c.end_ms, w.start, w.end)) {
+            let ca = c.start_ms.max(w.start);
+            let cb = c.end_ms.min(w.end);
             if cb > ca {
-                clamped.push((ca, cb, reason.clone()));
+                clamped.push((ca, cb, c.reason.clone()));
             }
         }
     }
     let mut merged = merge_intervals(clamped.iter().map(|&(a, b, _)| (a, b)).collect());
-    merged.retain(|&(a, b)| {
-        clips.iter().any(|w| overlaps(a, b, w.start, w.end))
-            && !clips
-                .iter()
-                .any(|w| (w.start < a && a < w.start + 100) || (b < w.end && b + 100 > w.end))
-    });
-    let mut warnings = Vec::new();
+    merged.retain(|&(a, b)| clips.iter().any(|w| overlaps(a, b, w.start, w.end)));
     if !clips.is_empty()
         && clips
             .iter()
@@ -620,10 +1939,18 @@ fn build_plan(
     review: Review,
     voices: &[(u64, u64)],
     raw_motions: &[Option<Motion>],
+    agg_ctx: &AggressiveContext,
     dir: &Path,
 ) -> Result<SmartPlan, EditorError> {
-    let (cuts, cut_warnings) =
-        safe_removals(project, strategy, windows, &review, voices, raw_motions);
+    let (cuts, cut_warnings) = safe_removals(
+        project,
+        strategy,
+        windows,
+        &review,
+        voices,
+        raw_motions,
+        agg_ctx,
+    );
     let parts = kept_windows(windows, &cuts);
     if parts.is_empty() {
         return Err(EditorError::invalid_input(
@@ -667,6 +1994,14 @@ fn build_plan(
             .sum::<u64>();
         let gap = (w.start - previous).saturating_sub(removed);
         let manual = w.clip.speed != 1.;
+        let trimmed_by_polish = cuts.iter().any(|c| {
+            overlaps(
+                c.start_ms,
+                c.end_ms,
+                windows[*index].start,
+                windows[*index].end,
+            )
+        });
         let shot = SpeedShot {
             clip_id: format!("shot-{n}"),
             duration_ms: w.end - w.start,
@@ -680,13 +2015,34 @@ fn build_plan(
                 .ok()
                 .filter(|&t| t >= w.start && t < w.end)
                 .map(|t| t - w.start),
+            trimmed_by_polish,
             motion: if manual {
-                let rel = |t: u64| (t as f64 / w.clip.speed).round() as u64;
+                let speed = w.clip.speed.max(0.25);
+                let rel = |t: u64| (t as f64 / speed).round() as u64;
+                let profile = if motion.profile.is_empty() {
+                    Vec::new()
+                } else {
+                    let dur_ms = w.end.saturating_sub(w.start);
+                    let n_bins = dur_ms.div_ceil(100).max(1) as usize;
+                    let mut out = vec![0.0_f32; n_bins];
+                    for (i, &val) in motion.profile.iter().enumerate() {
+                        let tl_ms = ((i as u64 * 100) as f64 / speed).round() as u64;
+                        let bin = ((tl_ms / 100) as usize).min(n_bins - 1);
+                        if val > out[bin] {
+                            out[bin] = val;
+                        }
+                    }
+                    out
+                };
                 Motion {
                     onset_ms: motion.onset_ms.map(rel),
                     peak_ms: motion.peak_ms.map(rel),
                     end_ms: motion.end_ms.map(rel),
                     strength: motion.strength,
+                    active_start_ms: motion.active_start_ms.map(rel),
+                    active_end_ms: motion.active_end_ms.map(rel),
+                    mean_strength: motion.mean_strength,
+                    profile,
                 }
             } else {
                 motion
@@ -792,9 +2148,16 @@ fn build_plan(
             .iter()
             .map(|c| c.end_ms.saturating_sub(c.start_ms))
             .sum();
+        let whole_deleted = windows
+            .iter()
+            .filter(|w| {
+                cuts.iter()
+                    .any(|c| c.start_ms <= w.start && c.end_ms >= w.end)
+            })
+            .count();
+        let tightened = cuts.len().saturating_sub(whole_deleted);
         warnings.push(format!(
-            "激进删减模式：拟裁 {} 处，共 {:.2}s",
-            cuts.len(),
+            "激进删减模式：整删 {whole_deleted} 镜、压实/修剪 {tightened} 处，共 {:.2}s",
             removed_ms as f64 / 1000.0
         ));
     }
@@ -933,9 +2296,35 @@ pub fn generate(
         next.subtitles = auto_subtitles.clone();
     }
     let voices = Ducking::analyze(&next, &tools)?;
-    let mut spans = voices.spans;
-    spans.extend(next.subtitles.iter().map(|s| (s.start_ms, s.end_ms)));
-    let merged_voices = merge_intervals(spans);
+    let (merged_voices, hard_spans, mut agg_ctx, loose_subtitle_count) = if strategy.is_aggressive() {
+        let acc = collect_aggressive_acoustics(&next, &tools);
+        let mut d_spans = voices.system_spans.clone();
+        d_spans.extend(next.subtitles.iter().map(|s| (s.start_ms, s.end_ms)));
+        for c in next.audio_clips.iter().filter(|c| {
+            c.track_id == "a2"
+                && !c.muted
+                && c.volume > 0.001
+                && c.duration_ms > 0
+                && c.stem_origin.as_deref() != Some("separated")
+        }) {
+            d_spans.push((c.start_ms, c.end_ms()));
+        }
+        d_spans.extend(acc.dialogue_vad);
+        let mut h_spans = d_spans.clone();
+        h_spans.extend(acc.hard_speech_vad);
+        (
+            merge_intervals(d_spans),
+            merge_intervals(h_spans),
+            acc.ctx,
+            acc.loose_subtitle_count,
+        )
+    } else {
+        let mut d_spans = voices.raw_spans;
+        d_spans.extend(voices.system_spans.iter().copied());
+        d_spans.extend(next.subtitles.iter().map(|s| (s.start_ms, s.end_ms)));
+        let merged = merge_intervals(d_spans);
+        (merged.clone(), merged, AggressiveContext::default(), 0)
+    };
     let shots = windows(&next, strategy, &merged_voices)?;
     if shots.is_empty() || shots.len() > MAX_TRACK_CLIPS {
         return Err(EditorError::invalid_input(
@@ -957,7 +2346,9 @@ pub fn generate(
         };
         let abs = |t: u64| w.start + (t as f64 / w.clip.speed).round() as u64;
         motions.push(motion.as_ref().map(|m| json!({
-            "onset_ms":m.onset_ms.map(abs), "peak_ms":m.peak_ms.map(abs), "end_ms":m.end_ms.map(abs), "strength":m.strength
+            "onset_ms":m.onset_ms.map(abs), "peak_ms":m.peak_ms.map(abs), "end_ms":m.end_ms.map(abs),
+            "active_start_ms":m.active_start_ms.map(abs), "active_end_ms":m.active_end_ms.map(abs),
+            "strength":m.strength, "mean_strength":m.mean_strength
         })));
         raw_motions.push(motion);
     }
@@ -981,10 +2372,17 @@ pub fn generate(
         &strategy.trim_aggressiveness,
     )?;
     verify_media(&next)?;
-    let sightings = std::mem::take(&mut review.appearances)
+    let sightings: Vec<super::intro_faces::Sighting> = std::mem::take(&mut review.appearances)
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect();
+    if strategy.is_aggressive() {
+        for s in &sightings {
+            if s.confidence >= 70 {
+                agg_ctx.appearance_shots.insert(s.index);
+            }
+        }
+    }
     let mut plan = build_plan(
         &mut next,
         &tools,
@@ -992,10 +2390,16 @@ pub fn generate(
         &shots,
         &mut samples,
         review,
-        &merged_voices,
+        &hard_spans,
         &raw_motions,
+        &agg_ctx,
         work_dir,
     )?;
+    if loose_subtitle_count > 0 {
+        plan.warnings.push(format!(
+            "检测到 {loose_subtitle_count} 条现有字幕首尾包含较长静音留白，为保护字幕同步未越界裁切；可先校准字幕时间轴后再激进精剪"
+        ));
+    }
     // 同步 build_plan 生成的变速派生素材引用，确保规划人物/场景卡时可定位 rendered_media_id。
     analysis_ctx.source_media.clone_from(&next.source_media);
     let (cards, scene_cards, notes) =
@@ -1341,6 +2745,7 @@ mod tests {
             appearances: vec![],
             remove: vec![0],
             aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
             shots: vec![Opinion {
                 index: 0,
                 action: "开门".into(),
@@ -1384,12 +2789,13 @@ mod tests {
         let mut cfg = SpeedStrategy::default();
         let w = windows(&p, &cfg, &[]).unwrap();
         let mut r = review();
-        assert_eq!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.len(), 1);
+        let empty = AggressiveContext::default();
+        assert_eq!(safe_removals(&p, &cfg, &w, &r, &[], &[], &empty).0.len(), 1);
         r.shots[0].preserve_pause = true;
-        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.is_empty());
+        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[], &empty).0.is_empty());
         r.shots[0].preserve_pause = false;
         r.shots[0].action_ms = 300;
-        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.is_empty());
+        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[], &empty).0.is_empty());
         assert!(safe_removals(
             &p,
             &cfg,
@@ -1397,6 +2803,7 @@ mod tests {
             &review(),
             &[(0, 440)],
             &[],
+            &empty,
         )
         .0
         .is_empty());
@@ -1408,6 +2815,7 @@ mod tests {
             &review(),
             &[],
             &[],
+            &empty,
         )
         .0
         .is_empty());
@@ -1437,6 +2845,7 @@ mod tests {
             review(),
             &[],
             &[],
+            &AggressiveContext::default(),
             dir.path(),
         )
         .unwrap();
@@ -1541,6 +2950,7 @@ mod tests {
             trim_aggressiveness: "aggressive".into(),
             ..Default::default()
         };
+        let empty = AggressiveContext::default();
         let voices = vec![(5000, 5600)];
         let w = windows(&p, &agg, &voices).unwrap();
         assert_eq!(w.len(), 6);
@@ -1561,6 +2971,7 @@ mod tests {
                 index: 1,
                 reason: "AI判定拖沓".into(),
             }],
+            aggressive_trim_shots: vec![],
             shots: vec![
                 op(0, "走廊空镜", false, -1),
                 op(1, "多余空镜", false, -1),
@@ -1575,25 +2986,53 @@ mod tests {
             peak_ms: None,
             end_ms: None,
             strength: 0.01,
+            active_start_ms: None,
+            active_end_ms: None,
+            mean_strength: 0.005,
+            profile: Vec::new(),
         });
-        let motions = vec![
-            static_motion.clone(),
-            static_motion.clone(),
-            static_motion.clone(),
-            static_motion.clone(),
-            static_motion.clone(),
-            static_motion.clone(),
-        ];
+        let motions = vec![static_motion.clone(); 6];
 
         // 保守模式零删除
         let cons = SpeedStrategy::default();
-        assert!(safe_removals(&p, &cons, &w, &rev, &voices, &motions).0.is_empty());
+        assert!(safe_removals(&p, &cons, &w, &rev, &voices, &motions, &empty)
+            .0
+            .is_empty());
 
-        // 激进模式：删 0(本地3A)、删 1(AI)、深裁 2 首尾 [4000,4850] 与 [5800,7000]；保护 3(pause)/4(action_ms)/5(overlay)
-        let (cuts, warnings) = safe_removals(&p, &agg, &w, &rev, &voices, &motions);
-        assert!(warnings.is_empty());
-        let spans: Vec<(u64, u64)> = cuts.iter().map(|c| (c.start_ms, c.end_ms)).collect();
-        assert_eq!(spans, vec![(0, 4850), (5800, 7000)]);
+        // 激进模式（爽剧快节奏）：
+        // - 镜 0 是首镜建景：不整删，但晚进早出裁短（保留 0..1450）
+        // - 镜 1 是 AI 建议整删：整删 [2000, 4000]
+        // - 镜 2 是对白镜：首尾压实 [4000, 4900] 与 [5740, 7000]
+        // - 镜 3(preserve_pause)、镜 5(overlay) 均受保护不被删；镜 4 保护 action_ms=9500 并早出裁尾 [10200, 11000]
+        let (cuts, _) = safe_removals(&p, &agg, &w, &rev, &voices, &motions, &empty);
+        assert!(
+            !cuts.iter().any(|c| c.start_ms == 0 && c.end_ms >= 2000),
+            "first shot should never be whole-deleted: {cuts:?}"
+        );
+        assert!(
+            cuts.iter().any(|c| c.start_ms <= 2000 && c.end_ms >= 4000),
+            "AI shot 1 should be deleted: {cuts:?}"
+        );
+        assert!(
+            cuts.iter().any(|c| c.end_ms == 4890),
+            "dialogue head should tighten to 4890 (Normal head_pad=110ms): {cuts:?}"
+        );
+        assert!(
+            cuts.iter().any(|c| c.start_ms == 5750 && c.end_ms == 7000),
+            "dialogue tail should tighten from 5750 to 7000 (Normal tail_pad=150ms): {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 7000, 9000)),
+            "protected pause shot 3 should be untouched: {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 9150, 9950)),
+            "shot 4 action beat around 9500ms should be protected: {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 11000, 13000)),
+            "protected overlay shot 5 should be untouched: {cuts:?}"
+        );
 
         // 验证保守 SmartPlan 序列化省略 trim_aggressiveness，激进版保留
         let tools = FfmpegTools {
@@ -1610,6 +3049,7 @@ mod tests {
             rev.clone(),
             &voices,
             &motions,
+            &empty,
             dir.path(),
         )
         .unwrap();
@@ -1628,32 +3068,34 @@ mod tests {
         let lw = windows(&land, &eff, &[]).unwrap();
         assert!(lw[0].needs_motion(&eff));
 
-        // 全部镜头都为低运动空镜时，至少保留 1 个主画面镜头（且最后一镜受片尾保护不被 3A 删除）
+        // 全部镜头都为低运动空镜时，首镜建景与尾镜均受叙事护栏保护不被整删，但首镜可晚进早出裁短
         let all_drag = Review {
             story: "全空镜".into(),
             appearances: vec![],
             remove: vec![],
             aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
             shots: vec![op(0, "空镜", false, -1), op(1, "空镜", false, -1)],
         };
-        let (guarded_cuts, guarded_warnings) = safe_removals(
+        let (guarded_cuts, _) = safe_removals(
             &land,
             &eff,
             &lw,
             &all_drag,
             &[],
             &[static_motion.clone(), static_motion.clone()],
+            &empty,
         );
-        assert_eq!(
-            guarded_cuts
-                .iter()
-                .map(|c| (c.start_ms, c.end_ms))
-                .collect::<Vec<_>>(),
-            vec![(0, 2000)]
+        assert!(
+            !guarded_cuts.iter().any(|c| c.start_ms == 0 && c.end_ms >= 2000),
+            "opening shot protected from whole delete: {guarded_cuts:?}"
         );
-        assert!(guarded_warnings.is_empty());
+        assert!(
+            !guarded_cuts.iter().any(|c| c.start_ms <= 2000 && c.end_ms >= 4000),
+            "ending shot protected from whole delete: {guarded_cuts:?}"
+        );
 
-        // AI 建议删除全部镜头时仍兜底保留至少 1 镜；弹窗/系统关键词不可被激进删除；最后一镜不做镜尾深裁
+        // AI 建议删除全部镜头时仍兜底保护首尾镜
         let all_ai_drag = Review {
             story: "AI全删".into(),
             appearances: vec![],
@@ -1668,26 +3110,22 @@ mod tests {
                     reason: "空镜".into(),
                 },
             ],
+            aggressive_trim_shots: vec![],
             shots: vec![op(0, "空镜", false, -1), op(1, "空镜", false, -1)],
         };
-        let (ai_cuts, ai_warnings) = safe_removals(
+        let (ai_cuts, _) = safe_removals(
             &land,
             &eff,
             &lw,
             &all_ai_drag,
             &[],
             &[static_motion.clone(), static_motion.clone()],
+            &empty,
         );
-        assert_eq!(
-            ai_cuts
-                .iter()
-                .map(|c| (c.start_ms, c.end_ms))
-                .collect::<Vec<_>>(),
-            vec![(2000, 4000)]
+        assert!(
+            !ai_cuts.iter().any(|c| c.start_ms <= 2000 && c.end_ms >= 4000),
+            "must never delete ending shot: {ai_cuts:?}"
         );
-        assert!(ai_warnings
-            .iter()
-            .any(|msg| msg.contains("保留至少 1 个主画面镜头")));
 
         let mut ending = multi_clip_project(dir.path(), &[2000, 3000]);
         ending.subtitles.push(SubtitleCue {
@@ -1705,6 +3143,7 @@ mod tests {
             appearances: vec![],
             remove: vec![],
             aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
             shots: vec![
                 op(0, "系统奖励弹窗结算", false, -1),
                 op(1, "人物收尾对白", false, -1),
@@ -1717,7 +3156,976 @@ mod tests {
             &end_rev,
             &[(2100, 2800)],
             &[static_motion.clone(), static_motion],
+            &empty,
         );
         assert!(end_cuts.is_empty());
+    }
+
+    #[test]
+    fn aggressive_fixes_ambient_lockout_dialogue_motion_and_in_shot_dead_air() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = multi_clip_project(dir.path(), &[3000, 4500, 5000, 2000]);
+        // 添加 a4 环境底声、a5 音效锚点、separated a2 干声：均不得一票否决整条时间线
+        p.audio_clips.push(AudioClip {
+            clip_id: "amb".into(),
+            track_id: "a4".into(),
+            label: "风雪".into(),
+            path: "amb.wav".into(),
+            start_ms: 0,
+            duration_ms: 14500,
+            source_in_ms: 0,
+            source_duration_ms: 14500,
+            speed: 1.0,
+            volume: 0.4,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: Some("library".into()),
+            waveform_peaks: vec![],
+        });
+        p.audio_clips.push(AudioClip {
+            clip_id: "sep".into(),
+            track_id: "a2".into(),
+            label: "分离人声".into(),
+            path: "sep.wav".into(),
+            start_ms: 0,
+            duration_ms: 14500,
+            source_in_ms: 0,
+            source_duration_ms: 14500,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: Some("local_mrx_onnx".into()),
+            stem_origin: Some("separated".into()),
+            waveform_peaks: vec![],
+        });
+        // 镜 2 (7500..12500) 内两句台词相隔 2.5s (8000..8800 与 11300..12100)
+        p.subtitles.push(SubtitleCue {
+            cue_id: "d1".into(),
+            start_ms: 8000,
+            end_ms: 8800,
+            text: "站住".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        p.subtitles.push(SubtitleCue {
+            cue_id: "d2".into(),
+            start_ms: 11300,
+            end_ms: 12100,
+            text: "别动".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let voices = vec![(8000, 8800), (11300, 12100)];
+        let w = windows(&p, &agg, &voices).unwrap();
+        // separated a2 不标记 dubbed，对白镜在 aggressive 下仍测 motion
+        assert!(!w[2].dubbed);
+        assert!(w[2].dialogue);
+        assert!(w[2].needs_motion(&agg));
+
+        let op = |index, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let rev = Review {
+            story: "晚进早出与冷场".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                op(0, "开场远景"),
+                op(1, "走路过场"),
+                op(2, "双句对白"),
+                op(3, "收尾"),
+            ],
+        };
+        // 镜 1 (3000..7500) 有中段显著动作峰 (source 1800..2600 -> timeline 4800..5600)
+        let motions = vec![
+            Some(Motion {
+                strength: 0.02,
+                mean_strength: 0.01,
+                ..Motion::default()
+            }),
+            Some(Motion {
+                onset_ms: Some(1800),
+                peak_ms: Some(2200),
+                end_ms: Some(2600),
+                active_start_ms: Some(1700),
+                active_end_ms: Some(2700),
+                strength: 0.35,
+                mean_strength: 0.12,
+                profile: Vec::new(),
+            }),
+            Some(Motion {
+                strength: 0.05,
+                mean_strength: 0.02,
+                ..Motion::default()
+            }),
+            Some(Motion {
+                strength: 0.02,
+                mean_strength: 0.01,
+                ..Motion::default()
+            }),
+        ];
+        // 镜 1 5500ms 处存在音效锚点，应被扩展保护
+        let ctx = AggressiveContext {
+            energy_bins: vec![],
+            audio_anchors: vec![(5500, 6200)],
+            appearance_shots: HashSet::new(),
+        };
+        let (cuts, _) = safe_removals(&p, &agg, &w, &rev, &voices, &motions, &ctx);
+        // 镜 1 晚进早出裁头裁尾（跨镜合并后覆盖 3000..4520），但完整保护 4600..6300 动作与音效
+        assert!(
+            cuts.iter().any(|c| c.start_ms <= 3000 && c.end_ms >= 4000 && c.end_ms <= 4620),
+            "shot 1 head should trim before action: {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 4600, 6300)),
+            "shot 1 motion + sfx anchor must be protected: {cuts:?}"
+        );
+        // 镜 2 压缩句间 2.5s 冷场 (8800..11300 -> 裁约 9020..11120)
+        assert!(
+            cuts.iter().any(|c| c.start_ms >= 8800 && c.end_ms <= 11300 && c.end_ms - c.start_ms >= 1500),
+            "in-shot dead air should be compressed: {cuts:?}"
+        );
+    }
+
+    #[test]
+    fn aggressive_guards_acoustic_valley_consecutive_deletes_scene_opener_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. 声学谷值吸附：镜 0 (0..3000) 对白字幕标为 1200..2000，但 950..1200 仍有高能量发声 -> 不吞字
+        let mut p = multi_clip_project(dir.path(), &[3000, 2000]);
+        p.subtitles.push(SubtitleCue {
+            cue_id: "s1".into(),
+            start_ms: 1200,
+            end_ms: 2000,
+            text: "快走".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let w = windows(&p, &agg, &[(1200, 2000)]).unwrap();
+        let rev = Review {
+            story: "声学防吞字".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                Opinion {
+                    index: 0,
+                    action: "对白".into(),
+                    emotion: "平淡".into(),
+                    preserve_pause: false,
+                    reason: "测试".into(),
+                    action_ms: -1,
+                    preset: "auto".into(),
+                },
+                Opinion {
+                    index: 1,
+                    action: "尾镜".into(),
+                    emotion: "平淡".into(),
+                    preserve_pause: false,
+                    reason: "测试".into(),
+                    action_ms: -1,
+                    preset: "auto".into(),
+                },
+            ],
+        };
+        let mut bins = Vec::new();
+        for t in (0..3000).step_by(50) {
+            let db = if (950..2000).contains(&t) { -18.0 } else { -55.0 };
+            bins.push(TimelineAcousticBin {
+                at_ms: t,
+                db,
+                floor_db: -55.0,
+            });
+        }
+        let ctx = AggressiveContext {
+            energy_bins: bins,
+            audio_anchors: vec![],
+            appearance_shots: HashSet::new(),
+        };
+        let (cuts, _) = safe_removals(&p, &agg, &w, &rev, &[(1200, 2000)], &[None, None], &ctx);
+        assert!(
+            cuts.iter().any(|c| c.start_ms == 0 && c.end_ms <= 950),
+            "acoustic valley snap must protect active speech starting at 950ms: {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 950, 2000)),
+            "acoustic valley snap must not overlap active speech 950..2000ms: {cuts:?}"
+        );
+
+        // 2. 反连续整删 + 新场景首镜保护 + 45% 预算上限
+        let mut p2 = multi_clip_project(dir.path(), &[2000, 2500, 2500, 2500, 2000]);
+        // 镜 1 为新场景首镜
+        p2.tracks[0].clips[1].cloud_ref = Some(CloudClipRef {
+            scene_location: Some("大殿".into()),
+            ..Default::default()
+        });
+        let w2 = windows(&p2, &agg, &[]).unwrap();
+        let op2 = |index, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let rev2 = Review {
+            story: "护栏与预算".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![
+                codex_cut::AggressiveRemoveShot {
+                    index: 1,
+                    reason: "场景首镜不可整删".into(),
+                },
+                codex_cut::AggressiveRemoveShot {
+                    index: 2,
+                    reason: "连续拖沓A".into(),
+                },
+                codex_cut::AggressiveRemoveShot {
+                    index: 3,
+                    reason: "连续拖沓B".into(),
+                },
+            ],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                op2(0, "开场空镜"),
+                op2(1, "大殿空镜"),
+                op2(2, "走廊空镜"),
+                op2(3, "走廊空镜"),
+                op2(4, "片尾"),
+            ],
+        };
+        let static_m = Some(Motion {
+            strength: 0.01,
+            mean_strength: 0.005,
+            ..Motion::default()
+        });
+        let (cuts2, warns2) = safe_removals(
+            &p2,
+            &agg,
+            &w2,
+            &rev2,
+            &[],
+            &vec![static_m; 5],
+            &AggressiveContext::default(),
+        );
+        // 镜 1 (2000..4500) 为新场景首镜，不得被整删
+        assert!(
+            !cuts2.iter().any(|c| c.start_ms <= 2000 && c.end_ms >= 4500),
+            "scene opener must not be whole-deleted: {cuts2:?}"
+        );
+        // 镜 2 (4500..7000) 与镜 3 (7000..9500) 不得同时被整删
+        let del2 = cuts2.iter().any(|c| c.start_ms <= 4500 && c.end_ms >= 7000);
+        let del3 = cuts2.iter().any(|c| c.start_ms <= 7000 && c.end_ms >= 9500);
+        assert!(!(del2 && del3), "adjacent shots must not both be whole-deleted: {cuts2:?}");
+        // 总删减比例不得突破 45% (11500 * 0.45 = 5175ms)
+        let total_removed: u64 = cuts2.iter().map(|c| c.end_ms - c.start_ms).sum();
+        assert!(
+            total_removed <= 11500 * 45 / 100,
+            "total removed {total_removed} exceeds 45% cap; warnings={warns2:?}"
+        );
+    }
+
+    #[test]
+    fn aggressive_round2_director_rules_pacing_framing_transitions_and_vad_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+
+        // 1. 景别感知（特写比远景裁得更紧）+ 视觉曲线滑窗锁定后段动作 + 换场/time_jumps/转场保护
+        let mut p = multi_clip_project(dir.path(), &[4000, 4000, 5000, 3000, 2000]);
+        p.tracks[0].clips[0].cloud_ref = Some(CloudClipRef {
+            scene_position: 0,
+            shot_framings: vec!["特写".into()],
+            ..Default::default()
+        });
+        p.tracks[0].clips[1].cloud_ref = Some(CloudClipRef {
+            scene_position: 1,
+            shot_framings: vec!["远景".into()],
+            ..Default::default()
+        });
+        p.tracks[0].clips[2].cloud_ref = Some(CloudClipRef {
+            scene_position: 1,
+            ..Default::default()
+        });
+        // 镜 3 带 fadewhite 转场，禁裁镜首且禁整删；并在镜 1 后加 time_jump 保护镜 2
+        p.tracks[0].clips[3].transition = Some("fadewhite".into());
+        p.tracks[0].clips[3].transition_duration_ms = Some(300);
+        let c1_id = p.tracks[0].clips[1].clip_id.clone();
+        p.time_jumps.push(super::super::model::TimeJumpInsert {
+            insert_id: "tj1".into(),
+            after_clip_id: c1_id,
+            mode: "short_black_card".into(),
+            black_duration_ms: 500,
+            card_duration_ms: 0,
+            time_text: "次日".into(),
+            location_text: String::new(),
+            dedupe_scene_card: true,
+        });
+        // 镜 2 有后段强动作曲线 (3200..4400 -> timeline 11200..12400)
+        let mut late_profile = vec![0.01_f32; 50];
+        for b in 32..44 {
+            late_profile[b] = 0.45;
+        }
+        let motions = vec![
+            Some(Motion { strength: 0.02, mean_strength: 0.01, ..Motion::default() }),
+            Some(Motion { strength: 0.02, mean_strength: 0.01, ..Motion::default() }),
+            Some(Motion { strength: 0.45, mean_strength: 0.12, profile: late_profile, ..Motion::default() }),
+            Some(Motion { strength: 0.01, mean_strength: 0.005, ..Motion::default() }),
+            Some(Motion { strength: 0.01, mean_strength: 0.005, ..Motion::default() }),
+        ];
+        let w = windows(&p, &agg, &[]).unwrap();
+        let rev = Review {
+            story: "景别与视觉核心".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![
+                codex_cut::AggressiveRemoveShot { index: 1, reason: "换场首镜不可整删".into() },
+                codex_cut::AggressiveRemoveShot { index: 3, reason: "带转场不可整删".into() },
+            ],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                op(0, "主角眼神"),
+                op(1, "府邸全景"),
+                op(2, "拔刀动作"),
+                op(3, "回忆闪白"),
+                op(4, "尾镜"),
+            ],
+        };
+        let (cuts, _) = safe_removals(&p, &agg, &w, &rev, &[], &motions, &AggressiveContext::default());
+        let kept_len = |s: u64, e: u64| {
+            let cut_sum: u64 = cuts
+                .iter()
+                .filter(|c| overlaps(c.start_ms, c.end_ms, s, e))
+                .map(|c| c.end_ms.min(e).saturating_sub(c.start_ms.max(s)))
+                .sum();
+            e - s - cut_sum
+        };
+        let closeup_kept = kept_len(0, 4000);
+        let wide_kept = kept_len(4000, 8000);
+        assert!(
+            closeup_kept < wide_kept,
+            "close-up ({closeup_kept}ms) should be trimmed tighter than wide establishing shot ({wide_kept}ms): {cuts:?}"
+        );
+        // 换场首镜 1 不可整删
+        assert!(wide_kept >= 1200, "scene opener shot 1 must not be whole-deleted: {cuts:?}");
+        // 镜 2 后段动作 11200..12400 必须保留
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 11200, 12400)),
+            "late action in shot 2 (11200..12400) must be preserved: {cuts:?}"
+        );
+        // 镜 3 (13000..16000) 带 fadewhite 转场：头 300ms 不得裁切且不得整删
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 13000, 13300)),
+            "transition head must be protected: {cuts:?}"
+        );
+        assert!(is_scene_opener(&p, &w, 2), "shot after time_jump must be scene opener");
+
+        // 2. 严格防跳切镜内冷场：1.3s 间隔不裁；>=1.6s 但冷场内有运动不裁；>=1.6s 且真正静态才裁
+        let mut p_gap = multi_clip_project(dir.path(), &[5000, 5000, 2000]);
+        p_gap.subtitles = vec![
+            // 镜 0 (0..5000): 间隔 1300ms (1000..2300) -> 不裁
+            SubtitleCue { cue_id: "g1".into(), start_ms: 400, end_ms: 1000, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { cue_id: "g2".into(), start_ms: 2300, end_ms: 3000, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            // 镜 1 (5000..10000): 间隔 2000ms (6000..8000) 但内部有运动 0.12 -> 不裁
+            SubtitleCue { cue_id: "g3".into(), start_ms: 5400, end_ms: 6000, text: "丙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { cue_id: "g4".into(), start_ms: 8000, end_ms: 8800, text: "丁".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+        ];
+        let mut moving_gap = vec![0.01_f32; 50];
+        moving_gap[18] = 0.12;
+        let wg = windows(&p_gap, &agg, &[(400, 1000), (2300, 3000), (5400, 6000), (8000, 8800)]).unwrap();
+        let rev_g = Review {
+            story: "防跳切".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "对白"), op(1, "对白运动"), op(2, "尾")],
+        };
+        let (cuts_g, _) = safe_removals(
+            &p_gap,
+            &agg,
+            &wg,
+            &rev_g,
+            &[(400, 1000), (2300, 3000), (5400, 6000), (8000, 8800)],
+            &[
+                Some(Motion { strength: 0.01, mean_strength: 0.01, profile: vec![0.01; 50], ..Motion::default() }),
+                Some(Motion { strength: 0.12, mean_strength: 0.02, profile: moving_gap, ..Motion::default() }),
+                None,
+            ],
+            &AggressiveContext::default(),
+        );
+        assert!(
+            !cuts_g.iter().any(|c| overlaps(c.start_ms, c.end_ms, 1000, 2300)),
+            "1.3s gap inside shot must not jump-cut: {cuts_g:?}"
+        );
+        assert!(
+            !cuts_g.iter().any(|c| overlaps(c.start_ms, c.end_ms, 6000, 8000)),
+            "moving gap inside shot must not jump-cut: {cuts_g:?}"
+        );
+
+        // 3. 防闪帧吸附绝不推翻声学谷值退让（活跃轻尾音在距镜首 150ms 处仍被保护）
+        let mut p_ac = multi_clip_project(dir.path(), &[3000, 2000]);
+        p_ac.subtitles.push(SubtitleCue {
+            cue_id: "ac1".into(),
+            start_ms: 400,
+            end_ms: 1500,
+            text: "轻声起".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        let w_ac = windows(&p_ac, &agg, &[(400, 1500)]).unwrap();
+        let mut bins_ac = Vec::new();
+        for t in (0..3000).step_by(50) {
+            let db = if (100..400).contains(&t) { -35.0 } else { -55.0 };
+            bins_ac.push(TimelineAcousticBin { at_ms: t, db, floor_db: -55.0 });
+        }
+        let rev_ac = Review {
+            story: "防推翻声学退让".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "对白"), op(1, "尾")],
+        };
+        let (cuts_ac, _) = safe_removals(
+            &p_ac,
+            &agg,
+            &w_ac,
+            &rev_ac,
+            &[(400, 1500)],
+            &[None, None],
+            &AggressiveContext { energy_bins: bins_ac, ..Default::default() },
+        );
+        assert!(
+            !cuts_ac.iter().any(|c| overlaps(c.start_ms, c.end_ms, 100, 400)),
+            "anti-flash must not overwrite vocal tail protection in 100..400ms: {cuts_ac:?}"
+        );
+
+        // 4. 场次自适应节奏（Fast vs Calm & preserve_pause）+ ScriptContext 绑定
+        let mut p_pace = multi_clip_project(dir.path(), &[3000, 3000, 2000]);
+        let mut sc = super::super::script_analysis::tests::example(&p_pace);
+        sc.scenes = vec![
+            super::super::script_context::ScriptScene {
+                title: "急促冲突".into(),
+                mood: "激烈".into(),
+                position: 0,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "争吵".into(),
+                    intent: "逼问".into(),
+                    pace: "fast".into(),
+                    edit_hint: "紧凑".into(),
+                    preserve_pause: false,
+                    music_profile: "standoff".into(),
+                    intensity: 80,
+                    music_reason: "冲突".into(),
+                    conflict_level: Some(85),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            super::super::script_context::ScriptScene {
+                title: "沉静留白".into(),
+                mood: "凝重".into(),
+                position: 3750,
+                direction: Some(super::super::script_context::SceneDirection {
+                    beat: "沉默".into(),
+                    intent: "余韵".into(),
+                    pace: "calm".into(),
+                    edit_hint: "保留".into(),
+                    preserve_pause: true,
+                    music_profile: "silence".into(),
+                    intensity: 0,
+                    music_reason: "留白".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        p_pace.script_context = Some(sc);
+        assert!(
+            super::super::script_context::current(&p_pace).is_some(),
+            "test script_context must be valid codex context"
+        );
+        p_pace.subtitles = vec![
+            SubtitleCue { cue_id: "p1".into(), start_ms: 600, end_ms: 1400, text: "说".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+        ];
+        let wp = windows(&p_pace, &agg, &[(600, 1400)]).unwrap();
+        let pf0 = resolve_window_pacing(&p_pace, &wp, 0);
+        let pf1 = resolve_window_pacing(&p_pace, &wp, 1);
+        assert_eq!(pf0.mood, SceneMoodPace::Fast);
+        assert!(pf1.preserve_scene_pause && pf1.mood == SceneMoodPace::Calm);
+        assert!(pf0.head_pad_ms < pf1.head_pad_ms);
+        let rev_p = Review {
+            story: "场次节奏".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![codex_cut::AggressiveRemoveShot { index: 1, reason: "留白不可删".into() }],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "急促"), op(1, "空镜"), op(2, "尾")],
+        };
+        let (cuts_p, _) = safe_removals(&p_pace, &agg, &wp, &rev_p, &[(600, 1400)], &[None, None, None], &AggressiveContext::default());
+        assert!(
+            !cuts_p.iter().any(|c| overlaps(c.start_ms, c.end_ms, 3000, 6000)),
+            "scene preserve_pause must block trimming & deleting shot 1: {cuts_p:?}"
+        );
+
+        // 5. 防连续机械碎切：4 个连续过场镜不会全部压到 <= 1150ms
+        let p_run = multi_clip_project(dir.path(), &[1800, 3000, 3000, 3000, 3000, 2000]);
+        let wr = windows(&p_run, &agg, &[]).unwrap();
+        let rev_r = Review {
+            story: "防机械碎切".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                op(0, "开场"),
+                op(1, "走廊过场"),
+                op(2, "走廊过场"),
+                op(3, "走廊过场"),
+                op(4, "走廊过场"),
+                op(5, "尾镜"),
+            ],
+        };
+        let (cuts_r, _) = safe_removals(
+            &p_run,
+            &agg,
+            &wr,
+            &rev_r,
+            &[],
+            &vec![Some(Motion { strength: 0.2, mean_strength: 0.1, ..Motion::default() }); 6],
+            &AggressiveContext::default(),
+        );
+        let kept_durs: Vec<u64> = (1..=4)
+            .map(|i| {
+                let (s, e) = (wr[i].start, wr[i].end);
+                let c: u64 = cuts_r
+                    .iter()
+                    .filter(|cut| overlaps(cut.start_ms, cut.end_ms, s, e))
+                    .map(|cut| cut.end_ms.min(e).saturating_sub(cut.start_ms.max(s)))
+                    .sum();
+                e - s - c
+            })
+            .collect();
+        let short_count = kept_durs.iter().filter(|&&d| d <= 1150).count();
+        assert!(
+            short_count < 4,
+            "consecutive non-dialogue shots must not all be chopped <=1150ms: {kept_durs:?}"
+        );
+
+        // 6. 非对白镜 AI 配乐 VAD 抗误判：带字幕工程中，持续高覆盖底噪或配乐重叠不污染为对白
+        let clip_bins: Vec<TimelineAcousticBin> = (0..3000)
+            .step_by(50)
+            .map(|t| TimelineAcousticBin { at_ms: t, db: -29.0, floor_db: -42.0 })
+            .collect();
+        let (d_vad_music, h_vad_music) = filter_clip_vad_for_dialogue(
+            0,
+            3000,
+            false,
+            true,
+            &[(200, 1200)],
+            &clip_bins,
+            &[(0, 3000)],
+            -42.0,
+        );
+        assert!(d_vad_music.is_empty() && h_vad_music.is_empty());
+
+        let (d_vad_cov, h_vad_cov) = filter_clip_vad_for_dialogue(
+            0,
+            3000,
+            false,
+            true,
+            &[(0, 2600)],
+            &clip_bins,
+            &[],
+            -42.0,
+        );
+        assert!(d_vad_cov.is_empty() && h_vad_cov.is_empty());
+
+        // 若是标记了对白的镜头，则完整保留全部 VAD 做零吞字保护
+        let (d_vad_marked, h_vad_marked) = filter_clip_vad_for_dialogue(
+            0,
+            3000,
+            true,
+            true,
+            &[(200, 1200)],
+            &clip_bins,
+            &[(0, 3000)],
+            -42.0,
+        );
+        assert_eq!(d_vad_marked, vec![(200, 1200)]);
+        assert_eq!(h_vad_marked, vec![(200, 1200)]);
+    }
+
+    #[test]
+    fn fast_scene_with_preserve_pause_stays_fast_and_allows_non_dialogue_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let mut p = multi_clip_project(dir.path(), &[1800, 4200, 2000]);
+        let mut sc = super::super::script_analysis::tests::example(&p);
+        sc.scenes = vec![super::super::script_context::ScriptScene {
+            title: "高潮冲突".into(),
+            mood: "激昂".into(),
+            position: 0,
+            direction: Some(super::super::script_context::SceneDirection {
+                beat: "当庭反击".into(),
+                intent: "爽点推进".into(),
+                pace: "fast".into(),
+                edit_hint: "紧凑凌厉".into(),
+                preserve_pause: true,
+                music_profile: "standoff".into(),
+                intensity: 95,
+                music_reason: "高冲突对抗".into(),
+                conflict_level: Some(98),
+                action_level: Some(90),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        p.script_context = Some(sc);
+        assert!(super::super::script_context::current(&p).is_some());
+
+        let ws = windows(&p, &agg, &[]).unwrap();
+        let pacing = resolve_window_pacing(&p, &ws, 1);
+        assert_eq!(pacing.mood, SceneMoodPace::Fast);
+        assert!(!pacing.preserve_scene_pause);
+
+        let op = |index: usize, action: &str, preserve_pause: bool| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let rev = Review {
+            story: "高潮节奏".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![
+                op(0, "开场", false),
+                op(1, "拖沓走廊空镜", false),
+                op(2, "尾镜", false),
+            ],
+        };
+        let (cuts, _) = safe_removals(
+            &p,
+            &agg,
+            &ws,
+            &rev,
+            &[],
+            &[
+                None,
+                Some(Motion { strength: 0.2, mean_strength: 0.1, ..Motion::default() }),
+                None,
+            ],
+            &AggressiveContext::default(),
+        );
+        assert!(
+            cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, ws[1].start, ws[1].end)),
+            "fast scene with preserve_pause=true must still allow Tier 4 trim on non-dialogue shot: {cuts:?}"
+        );
+
+        let rev_shot_pause = Review {
+            shots: vec![
+                op(0, "开场", false),
+                op(1, "拖沓走廊空镜", true),
+                op(2, "尾镜", false),
+            ],
+            ..rev
+        };
+        let (cuts_shot_pause, _) = safe_removals(
+            &p,
+            &agg,
+            &ws,
+            &rev_shot_pause,
+            &[],
+            &[
+                None,
+                Some(Motion { strength: 0.2, mean_strength: 0.1, ..Motion::default() }),
+                None,
+            ],
+            &AggressiveContext::default(),
+        );
+        assert!(
+            !cuts_shot_pause
+                .iter()
+                .any(|c| overlaps(c.start_ms, c.end_ms, ws[1].start, ws[1].end)),
+            "per-shot preserve_pause=true must still protect shot 1: {cuts_shot_pause:?}"
+        );
+    }
+
+    #[test]
+    fn framing_target_ms_requires_single_framing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let make_window = |framings: Vec<&str>| {
+            let mut p = multi_clip_project(dir.path(), &[3000]);
+            p.tracks[0].clips[0].cloud_ref = Some(CloudClipRef {
+                episode_id: 7376,
+                episode_number: 1,
+                draft_id: "d1".into(),
+                take_id: "t1".into(),
+                shot_framings: framings.into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+            windows(&p, &agg, &[]).unwrap().into_iter().next().unwrap()
+        };
+
+        assert_eq!(framing_target_ms(&make_window(vec!["大远景"])), Some((1750, 1350)));
+        assert_eq!(framing_target_ms(&make_window(vec!["特写"])), Some((1050, 850)));
+        assert_eq!(framing_target_ms(&make_window(vec!["大远景", "中近景"])), None);
+        assert_eq!(framing_target_ms(&make_window(vec![])), None);
+    }
+
+    #[test]
+    fn aggressive_walking_dialogue_trims_head_while_burst_peak_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index: usize, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        // 镜 0: 3500ms 持续走位对白镜，subtitle 在 1000..3000 -> 应裁镜首留白
+        // 镜 1: 3500ms 爆发动作对白镜，peak_ms=300 (绝对 3800)，subtitle 在 1200..3000 (4700..6500) -> 保护峰值不裁镜首
+        let mut p = multi_clip_project(dir.path(), &[3500, 3500, 2000]);
+        p.subtitles = vec![
+            SubtitleCue {
+                cue_id: "w1".into(),
+                start_ms: 1000,
+                end_ms: 3000,
+                text: "边走边说".into(),
+                role: "dialogue".into(),
+                speaker: None,
+                typo_hint: None,
+            },
+            SubtitleCue {
+                cue_id: "w2".into(),
+                start_ms: 4700,
+                end_ms: 6500,
+                text: "拔剑喝问".into(),
+                role: "dialogue".into(),
+                speaker: None,
+                typo_hint: None,
+            },
+        ];
+        let ws = windows(&p, &agg, &[(1000, 3000), (4700, 6500)]).unwrap();
+        let rev = Review {
+            story: "走位与爆发".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "边走边说"), op(1, "拔剑"), op(2, "尾镜")],
+        };
+        let motions = vec![
+            Some(Motion {
+                strength: 0.45,
+                mean_strength: 0.35,
+                profile: vec![0.35; 35],
+                ..Motion::default()
+            }),
+            Some(Motion {
+                strength: 0.65,
+                mean_strength: 0.08,
+                peak_ms: Some(300),
+                ..Motion::default()
+            }),
+            None,
+        ];
+        let (cuts, _) = safe_removals(
+            &p,
+            &agg,
+            &ws,
+            &rev,
+            &[(1000, 3000), (4700, 6500)],
+            &motions,
+            &AggressiveContext::default(),
+        );
+        assert!(
+            cuts.iter().any(|c| c.start_ms == 0 && c.end_ms >= 700),
+            "walking dialogue shot should trim head dead air: {cuts:?}"
+        );
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 3550, 4050)),
+            "burst peak at 3800ms must remain protected: {cuts:?}"
+        );
+    }
+
+    #[test]
+    fn aggressive_cross_shot_bleed_only_keeps_safe_head_and_trims_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index: usize, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let mut p = multi_clip_project(dir.path(), &[2800, 2000]);
+        p.subtitles = vec![SubtitleCue {
+            cue_id: "b1".into(),
+            start_ms: 0,
+            end_ms: 150,
+            text: "尾音".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        }];
+        let ws = windows(&p, &agg, &[(0, 150)]).unwrap();
+        let rev = Review {
+            story: "跨镜尾音".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "走位尾镜"), op(1, "尾镜")],
+        };
+        let (cuts, _) = safe_removals(
+            &p,
+            &agg,
+            &ws,
+            &rev,
+            &[(0, 150)],
+            &[None, None],
+            &AggressiveContext::default(),
+        );
+        let tail_cut = cuts
+            .iter()
+            .find(|c| overlaps(c.start_ms, c.end_ms, 0, 2800))
+            .expect("head-bleed-only shot should trim dead tail");
+        assert!(
+            tail_cut.start_ms >= 900,
+            "surviving head must be >= 900ms (no flash frame): {tail_cut:?}"
+        );
+        assert!(
+            tail_cut.end_ms - tail_cut.start_ms >= 1000,
+            "dead tail cut should remove >= 1000ms: {tail_cut:?}"
+        );
+    }
+
+    #[test]
+    fn aggressive_continuous_motion_non_dialogue_uses_visual_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index: usize, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let p = multi_clip_project(dir.path(), &[1800, 2600, 2000]);
+        let mut prof = vec![0.20_f32; 26];
+        for b in 10..16 {
+            prof[b] = 0.40;
+        }
+        let ws = windows(&p, &agg, &[]).unwrap();
+        let rev = Review {
+            story: "持续运动非对白".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "开场"), op(1, "拖沓过场"), op(2, "尾镜")],
+        };
+        let (cuts, _) = safe_removals(
+            &p,
+            &agg,
+            &ws,
+            &rev,
+            &[],
+            &[
+                None,
+                Some(Motion {
+                    strength: 0.40,
+                    mean_strength: 0.25,
+                    active_start_ms: Some(0),
+                    active_end_ms: Some(2600),
+                    peak_ms: Some(1200),
+                    profile: prof,
+                    ..Motion::default()
+                }),
+                None,
+            ],
+            &AggressiveContext::default(),
+        );
+        assert!(
+            cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, ws[1].start, ws[1].end)),
+            "continuous-motion non-dialogue shot should fall through to find_best_visual_core: {cuts:?}"
+        );
     }
 }

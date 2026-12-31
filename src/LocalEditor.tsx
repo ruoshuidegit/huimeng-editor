@@ -1393,9 +1393,6 @@ export default function LocalEditor() {
       if (!active) return;
       setCloudAuth(event.payload);
       void refreshScoreStatus();
-      if (event.payload?.logged_in) {
-        void invoke("editor_entitlement_refresh").catch(() => {});
-      }
     });
     const applyDeepLink = (
       payload: DeepLinkOpenPayload | null | undefined,
