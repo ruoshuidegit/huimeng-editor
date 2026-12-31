@@ -803,7 +803,10 @@ pub fn execute_on_loaded_project(
             let cues = parse_srt(&project.project_id, &srt_text, &glossary)?;
             let typo_count = cues.iter().filter(|c| c.typo_hint.is_some()).count();
             push_project_snapshot(project, "导入字幕");
-            project.subtitles = cues;
+            let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
+            if let Some(ctx) = project.script_context.as_mut() {
+                super::script_context::relink_cue_ids(ctx, &old_subtitles, &project.subtitles);
+            }
             project.revision = project.revision.saturating_add(1);
             project.touch();
             Ok(json!({

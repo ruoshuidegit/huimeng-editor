@@ -531,7 +531,8 @@ fn render_original_stem(
             } else {
                 (clip.volume * v_track.volume).clamp(0.0, 5.0)
             };
-            let timing = super::ffmpeg::clip_audio_timing(&v_clips, i);
+            let asset = project.find_media(&clip.media_id).unwrap();
+            let timing = super::render::build_clip_audio_timing_with_declick(&v_clips, i, asset);
             let fb_af = super::render::build_flashback_audio_filter(clip);
             filters.push(format!(
                 "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{timing}[a{i}]"

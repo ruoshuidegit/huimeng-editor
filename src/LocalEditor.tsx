@@ -1638,10 +1638,10 @@ export default function LocalEditor() {
       project?.audio_mix || {
         original_volume: 1.0,
         dub_volume: 1.0,
-        bgm_volume: 0.28,
+        bgm_volume: 0.46,
         music_duck: true,
-        music_duck_db: 10,
-        music_release_ms: 720,
+        music_duck_db: 4.8,
+        music_release_ms: 1200,
         duck_original_on_dub: false,
         duck_gain: 0.18,
         mute_original_audio: false,

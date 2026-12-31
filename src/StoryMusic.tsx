@@ -118,14 +118,15 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
   const valid = plan && plan.project_id === id && plan.revision === project?.revision ? plan : null;
   const ducking = useMemo<Ducking>(() => {
     const attack = mix.music_attack_ms ?? 500;
-    const release = mix.music_release_ms ?? 1400;
-    const bridgeGap = mix.music_bridge_gap_ms ?? (attack + release);
-    const gain = mix.music_duck === false ? 1 : 10 ** (-(mix.music_duck_db ?? 10) / 20);
+    const release = mix.music_release_ms ?? 1200;
+    const bridgeGap = mix.music_bridge_gap_ms ?? 4500;
+    const gain = mix.music_duck === false ? 1 : 10 ** (-(mix.music_duck_db ?? 4.8) / 20);
     if (
       valid &&
       valid.ducking.attack_ms === attack &&
       valid.ducking.release_ms === release &&
-      mix.music_bridge_gap_ms == null
+      (mix.music_bridge_gap_ms == null ||
+        mix.music_bridge_gap_ms === (project?.audio_mix?.music_bridge_gap_ms ?? null))
     ) {
       return { ...valid.ducking, gain };
     }
@@ -184,14 +185,14 @@ export function DuckControls({ curve, mix, change, time, busy }: {
   time: number; busy: boolean;
 }) {
   const on = mix.music_duck !== false;
-  const db = mix.music_duck_db ?? 10;
+  const db = mix.music_duck_db ?? 4.8;
   const attack = mix.music_attack_ms ?? 500;
-  const release = mix.music_release_ms ?? 1400;
-  const bridgeGap = mix.music_bridge_gap_ms ?? 2500;
+  const release = mix.music_release_ms ?? 1200;
+  const bridgeGap = mix.music_bridge_gap_ms ?? 4500;
   const dbOpts = withCurrentOption([3.2, 4.5, 4.8, 5.5, 6.5, 8, 10, 12, 15, 18], db);
-  const relOpts = withCurrentOption([350, 500, 720, 1000, 1400, 1500, 1600, 2000], release);
+  const relOpts = withCurrentOption([350, 500, 720, 1000, 1200, 1400, 1500, 1600, 2000], release);
   const atkOpts = withCurrentOption([120, 160, 250, 350, 500, 650, 800], attack);
-  const gapOpts = withCurrentOption([0, 500, 1200, 2500, 4000, 6000, 9000], bridgeGap);
+  const gapOpts = withCurrentOption([0, 500, 1200, 2500, 4000, 4500, 6000, 9000], bridgeGap);
   const level = autoLevel(curve, time);
   return <section className="hm-tool-card hm-duck-controls">
     <label className="hm-check-row">

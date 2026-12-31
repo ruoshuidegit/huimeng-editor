@@ -22,11 +22,11 @@ fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), Edit
             if project
                 .subtitles
                 .iter()
-                .any(|s| touches(s.start_ms, s.end_ms))
+                .any(|s| s.start_ms < s.end_ms && touches(s.start_ms, s.end_ms))
                 || plan
                     .auto_subtitles
                     .iter()
-                    .any(|s| touches(s.start_ms, s.end_ms))
+                    .any(|s| s.start_ms < s.end_ms && touches(s.start_ms, s.end_ms))
                 || project.audio_clips.iter().any(|c| {
                     c.track_id == "a2"
                         && !c.muted
@@ -660,7 +660,7 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
     if project
         .subtitles
         .iter()
-        .any(|s| clock.at(s.start_ms) >= clock.at(s.end_ms))
+        .any(|s| s.start_ms < s.end_ms && clock.at(s.start_ms) >= clock.at(s.end_ms))
     {
         return Err(EditorError::speech_protected(
             "精剪会导致字幕时长归零，请核对切点",
@@ -721,9 +721,19 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
             project.score_plan = Some(sp);
         }
     }
-    for cue in &mut project.subtitles {
+    project.subtitles.retain_mut(|cue| {
         cue.start_ms = clock.at(cue.start_ms);
         cue.end_ms = clock.at(cue.end_ms);
+        cue.start_ms < cue.end_ms
+    });
+    if let Some(ctx) = project.script_context.as_mut() {
+        for sc in &mut ctx.scenes {
+            if let Some(ref cid) = sc.cue_id {
+                if !project.subtitles.iter().any(|s| &s.cue_id == cid) {
+                    sc.cue_id = None;
+                }
+            }
+        }
     }
     if project.subtitles.is_empty() && !plan.auto_subtitles.is_empty() {
         let mut mapped = Vec::with_capacity(plan.auto_subtitles.len());
@@ -1478,5 +1488,81 @@ mod tests {
             apply(&mut p_real, &agg_plan).unwrap_err().code,
             "SPEECH_PROTECTED"
         );
+    }
+
+    #[test]
+    fn apply_drops_collapsed_zero_duration_subtitles_and_clears_dead_scene_cue_ids() {
+        use super::super::model::SubtitleCue;
+        use super::super::script_context::{SceneDirection, ScriptContext, ScriptScene};
+
+        let mut a = asset("one");
+        a.duration_ms = 10_000;
+        let mut p = init_project_from_media_list(None, vec![a]).unwrap();
+        p.tracks[0].clips[0].start_ms = 0;
+        p.tracks[0].clips[0].duration_ms = 10_000;
+        p.subtitles = vec![
+            SubtitleCue {
+                cue_id: "s1".into(),
+                start_ms: 4_000,
+                end_ms: 4_000,
+                text: "已坍缩为0ms的旧台词".into(),
+                role: "dialogue".into(),
+                speaker: None,
+                typo_hint: None,
+            },
+            SubtitleCue {
+                cue_id: "s2".into(),
+                start_ms: 5_000,
+                end_ms: 6_500,
+                text: "保留下来的台词".into(),
+                role: "dialogue".into(),
+                speaker: None,
+                typo_hint: None,
+            },
+        ];
+        let mk_sc = |pos: u64, title: &str, cid: &str| ScriptScene {
+            title: title.into(),
+            mood: "紧张".into(),
+            position: pos,
+            cue_id: Some(cid.into()),
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: title.into(),
+                intent: title.into(),
+                pace: "fast".into(),
+                edit_hint: "紧凑".into(),
+                preserve_pause: false,
+                music_profile: "standoff".into(),
+                intensity: 75,
+                music_reason: "冲突".into(),
+                ..Default::default()
+            }),
+        };
+        p.script_context = Some(ScriptContext {
+            analysis_source: "codex".into(),
+            scenes: vec![mk_sc(0, "场1", "s1"), mk_sc(5000, "场2", "s2")],
+            ..Default::default()
+        });
+        let plan = SmartPlan {
+            trim_aggressiveness: "aggressive".into(),
+            before_ms: 10_000,
+            duration_ms: 8_000,
+            removals: vec![Removal {
+                start_ms: 500,
+                end_ms: 2_500,
+                reason: "删除静音".into(),
+            }],
+            decisions: vec![clip("clip_1", 0, 500), clip("clip_1", 2_500, 10_000)],
+            ..Default::default()
+        };
+        apply(&mut p, &plan).unwrap();
+        assert_eq!(p.subtitles.len(), 1);
+        assert_eq!(p.subtitles[0].cue_id, "s2");
+        assert_eq!((p.subtitles[0].start_ms, p.subtitles[0].end_ms), (3_000, 4_500));
+        let ctx = p.script_context.as_ref().unwrap();
+        assert_eq!(ctx.scenes[0].cue_id, None);
+        assert_eq!(ctx.scenes[1].cue_id.as_deref(), Some("s2"));
     }
 }

@@ -908,7 +908,9 @@ fn looks_like_ancient_track_name(name: &str) -> bool {
 fn looks_like_modern_pop_track_name(name: &str) -> bool {
     let low = name.to_lowercase();
     [
-        "che'nelle", "destiny", "remix", "edm", "dj", "电音", "赛博", "hiphop", "rap",
+        "che'nelle", "destiny", "remix", "edm", "dj", "电音", "赛博", "hiphop", "hip-hop", "rap",
+        "electronic", "synth", "cyber", "techno", "dubstep", "trap",
+        "竞赛", "激烈竞争", "竞技", "电竞", "体育", "运动", "广告", "宣传片", "科技", "未来",
         "抖音", "神曲", "热歌", "社会摇", "蹦迪",
     ]
     .iter()
@@ -1589,7 +1591,8 @@ pub fn build_score_plan_from_movements(
         if m_end > m_start {
             let matched_clip = clips
                 .iter()
-                .find(|c| c.start_ms < m_end && c.end_ms() > m_start);
+                .filter(|c| c.start_ms < m_end && c.end_ms() > m_start)
+                .max_by_key(|c| c.end_ms().min(m_end).saturating_sub(c.start_ms.max(m_start)));
             let gain = matched_clip
                 .map(|c| (c.volume * p.audio_mix.bgm_volume).clamp(0.05, 0.95))
                 .unwrap_or_else(|| (0.18 + (f64::from(sc.intensity_ref) / 100.0) * 0.24).clamp(0.18, 0.44));
@@ -1923,6 +1926,7 @@ pub fn classify_song_window(
     let kind = if has_sys || ratio > 0.35 {
         SongWindowKind::DenseDialogue
     } else if is_last_active_scene
+        && span >= 6_500
         && tail_unspoken >= 3_000
         && (scene.intensity_ref >= 55
             || matches!(
@@ -1969,6 +1973,7 @@ struct Track {
     loop_start_ms: u64,
     loop_end_ms: u64,
     mood_tags: Vec<String>,
+    instruments: Vec<String>,
     is_diegetic_candidate: bool,
     vocal_class: VocalClass,
     root_policy: sound_library::LibraryRootPolicy,
@@ -2042,10 +2047,16 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
     let bins = compute_k_weighted_energy_bins_250ms(&pcm, 0, 1.);
     let peak_db = bins.iter().map(|(_, v)| *v).fold(-100.0_f64, f64::max);
     let gate_db = (peak_db - 24.0).max(-45.0);
-    let active_start_ms = bins
+    let coarse_start_ms = bins
         .iter()
         .position(|&(_, db)| db >= gate_db)
         .map_or(0, |idx| (idx as u64 * 250).min(duration.saturating_sub(1_000)));
+    let active_start_ms = sound_library::refine_active_start_20ms(
+        &pcm,
+        coarse_start_ms,
+        peak_db,
+        duration.saturating_sub(1_000),
+    );
     let energy: Vec<f64> = bins
         .into_iter()
         .map(|(_, v)| ((v + 45.) / 36.).clamp(0., 1.))
@@ -2153,6 +2164,7 @@ fn inspect_track(tools: &FfmpegTools, path: &Path) -> Result<Track, EditorError>
         loop_start_ms,
         loop_end_ms,
         mood_tags,
+        instruments: Vec::new(),
         is_diegetic_candidate,
         vocal_class: VocalClass::Instrumental,
         root_policy: sound_library::LibraryRootPolicy::AutoAndManual,
@@ -2520,6 +2532,7 @@ fn enrich_track_from_library(t: &mut Track, entry: &SoundAssetEntry) {
     t.paired_bank_id = entry.paired_bank_id;
     t.is_motif = entry.is_motif;
     t.era = entry.era.clone();
+    t.instruments = entry.instruments.clone();
     t.is_official_fallback = entry.is_official_fallback;
     for tag in &entry.mood_tags {
         if !t.mood_tags.contains(tag) {
@@ -2736,6 +2749,8 @@ fn choose_diverse_routed(
                 || low_name.contains("片头")
             {
                 1.8
+            } else if low_name.contains("60秒") || low_name.contains("60s") {
+                1.2
             } else {
                 0.0
             };
@@ -2743,20 +2758,38 @@ fn choose_diverse_routed(
         } else {
             0.0
         };
-        // 时代强隔离惩罚：杜绝现代剧混入古装宫廷 OST，也杜绝古装剧混入现代电音/流行歌曲
+        // 时代强隔离惩罚与同年代亲和加权：避免古装剧落入无年代标签的英文电子/竞赛曲目
+        let has_guzhuang_tracks = pool
+            .iter()
+            .any(|x| x.era.as_deref() == Some("guzhuang") || looks_like_ancient_track_name(&x.name));
+        let has_modern_tracks = pool.iter().any(|x| x.era.as_deref() == Some("modern"));
+        let has_cjk_name = t.name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let has_modern_inst = t.instruments.iter().any(|ins| ins == "电子" || ins == "爵士");
         let era_penalty = match era_hint {
             Some("modern")
                 if t.era.as_deref() == Some("guzhuang") || looks_like_ancient_track_name(&t.name) =>
             {
                 12.0
             }
+            Some("modern") if has_modern_tracks && t.era.as_deref() == Some("modern") => -0.85,
             Some("guzhuang")
-                if t.era.as_deref() == Some("modern") || looks_like_modern_pop_track_name(&t.name) =>
+                if t.era.as_deref() == Some("modern")
+                    || has_modern_inst
+                    || looks_like_modern_pop_track_name(&t.name) =>
             {
                 12.0
             }
+            Some("guzhuang")
+                if has_guzhuang_tracks
+                    && (t.era.as_deref() == Some("guzhuang")
+                        || looks_like_ancient_track_name(&t.name)) =>
+            {
+                -1.15
+            }
+            Some("guzhuang") if has_guzhuang_tracks && t.era.is_none() && !has_cjk_name => 0.85,
             Some("period")
-                if t.era.as_deref() == Some("guzhuang") && looks_like_ancient_track_name(&t.name) =>
+                if (t.era.as_deref() == Some("guzhuang") && looks_like_ancient_track_name(&t.name))
+                    || has_modern_inst =>
             {
                 8.0
             }
@@ -2944,6 +2977,12 @@ pub(crate) fn merge_scenes_into_musical_movements_with_guards(
     let is_explicit_pause = |s: &PlannedEpisodeScene| -> bool {
         s.silence_reason.starts_with("剧本显式")
     };
+    let has_tail_explicit_pause = |s: &PlannedEpisodeScene| -> bool {
+        is_explicit_pause(s) && s.local_silence_tail_ms > 0
+    };
+    let has_head_explicit_pause = |s: &PlannedEpisodeScene| -> bool {
+        is_explicit_pause(s) && s.local_silence_head_ms > 0
+    };
 
     let mut bridged = scenes.to_vec();
     for k in 0..bridged.len().saturating_sub(1) {
@@ -2987,6 +3026,11 @@ pub(crate) fn merge_scenes_into_musical_movements_with_guards(
         cur.end_ms = sc.end_ms;
         cur.music_end_ms = sc.music_end_ms;
         cur.local_silence_tail_ms = sc.local_silence_tail_ms;
+        if sc.local_silence_tail_ms > 0 {
+            cur.silence_reason = sc.silence_reason.clone();
+        } else if cur.local_silence_head_ms == 0 {
+            cur.silence_reason.clear();
+        }
         cur.rectified |= sc.rectified;
         cur.title = fold_title(&cur.title, &sc.title);
         if sc.intensity_ref > cur.intensity_ref.saturating_add(6)
@@ -3004,8 +3048,8 @@ pub(crate) fn merge_scenes_into_musical_movements_with_guards(
             && a.profile.id != "silence"
             && b.profile.id != "silence"
             && a.music_end_ms == b.music_start_ms
-            && !is_explicit_pause(a)
-            && !is_explicit_pause(b)
+            && !has_tail_explicit_pause(a)
+            && !has_head_explicit_pause(b)
             && !crosses_time_jump(a.end_ms, b.start_ms)
             && families_compatible(a.profile.id, b.profile.id)
     };
@@ -3020,8 +3064,8 @@ pub(crate) fn merge_scenes_into_musical_movements_with_guards(
             && a.profile.id != "silence"
             && b.profile.id != "silence"
             && a.music_end_ms == b.music_start_ms
-            && !is_explicit_pause(a)
-            && !is_explicit_pause(b)
+            && !has_tail_explicit_pause(a)
+            && !has_head_explicit_pause(b)
             && !crosses_time_jump(a.end_ms, b.start_ms);
         if !base_ok {
             return false;
@@ -3113,6 +3157,120 @@ pub(crate) fn merge_scenes_into_musical_movements_with_guards(
             continue;
         }
         i += 1;
+    }
+    // 三次收口：长片中清理 < 6.5s 孤立短乐段（bridge 短局部停顿 / 吸收紧邻残尾 / 孤立极短转留白）
+    if total_end >= 25_000 {
+        let can_bridge_short_pair = |a: &PlannedEpisodeScene, b: &PlannedEpisodeScene| -> bool {
+            let gap = b.music_start_ms.saturating_sub(a.music_end_ms);
+            let is_intense_tragic =
+                |s: &PlannedEpisodeScene| s.profile.id == "lament" && s.intensity_ref >= 72;
+            let is_dramatic_12 =
+                |s: &PlannedEpisodeScene| matches!(mood_family(s.profile.id), 1 | 2);
+            let family_ok = families_compatible(a.profile.id, b.profile.id)
+                || (is_intense_tragic(a) && is_dramatic_12(b))
+                || (is_dramatic_12(a) && is_intense_tragic(b));
+            a.sound_role == SoundRole::DramaticBgm
+                && b.sound_role == SoundRole::DramaticBgm
+                && a.profile.id != "silence"
+                && b.profile.id != "silence"
+                && a.end_ms == b.start_ms
+                && !crosses_time_jump(a.end_ms, b.start_ms)
+                && gap <= 3_500
+                && family_ok
+                && b.music_end_ms.saturating_sub(a.music_start_ms) <= 115_000
+        };
+        let mut i = 0usize;
+        while i < movements.len() {
+            let span = movements[i]
+                .music_end_ms
+                .saturating_sub(movements[i].music_start_ms);
+            if movements[i].sound_role == SoundRole::DramaticBgm
+                && movements[i].profile.id != "silence"
+                && span < 6_500
+            {
+                if i > 0 && can_bridge_short_pair(&movements[i - 1], &movements[i]) {
+                    movements[i - 1].music_end_ms = movements[i - 1].end_ms;
+                    movements[i - 1].local_silence_tail_ms = 0;
+                    let cur = movements.remove(i);
+                    movement_protected.remove(i);
+                    fold_into(&mut movements[i - 1], &cur);
+                    i = i.saturating_sub(1);
+                    continue;
+                }
+                if i + 1 < movements.len() && can_bridge_short_pair(&movements[i], &movements[i + 1]) {
+                    movements[i].music_end_ms = movements[i].end_ms;
+                    movements[i].local_silence_tail_ms = 0;
+                    movements[i + 1].music_start_ms = movements[i + 1].start_ms;
+                    movements[i + 1].local_silence_head_ms = 0;
+                    let cur = movements.remove(i);
+                    movement_protected.remove(i);
+                    let mut merged = cur;
+                    fold_into(&mut merged, &movements[i]);
+                    movements[i] = merged;
+                    continue;
+                }
+                if span < 5_000 {
+                    let can_prev = i > 0
+                        && movements[i - 1].sound_role == SoundRole::DramaticBgm
+                        && movements[i - 1].profile.id != "silence"
+                        && movements[i - 1].music_end_ms == movements[i].music_start_ms
+                        && !crosses_time_jump(movements[i - 1].end_ms, movements[i].start_ms)
+                        && movements[i]
+                            .music_end_ms
+                            .saturating_sub(movements[i - 1].music_start_ms)
+                            <= 115_000;
+                    let can_next = i + 1 < movements.len()
+                        && movements[i + 1].sound_role == SoundRole::DramaticBgm
+                        && movements[i + 1].profile.id != "silence"
+                        && movements[i].music_end_ms == movements[i + 1].music_start_ms
+                        && !crosses_time_jump(movements[i].end_ms, movements[i + 1].start_ms)
+                        && movements[i + 1]
+                            .music_end_ms
+                            .saturating_sub(movements[i].music_start_ms)
+                            <= 115_000;
+                    let pick_prev = match (can_prev, can_next) {
+                        (true, true) => {
+                            let ps = movements[i - 1]
+                                .music_end_ms
+                                .saturating_sub(movements[i - 1].music_start_ms);
+                            let ns = movements[i + 1]
+                                .music_end_ms
+                                .saturating_sub(movements[i + 1].music_start_ms);
+                            ps <= ns
+                        }
+                        (true, false) => true,
+                        (false, true) => false,
+                        (false, false) => false,
+                    };
+                    if can_prev || can_next {
+                        let cur = movements.remove(i);
+                        movement_protected.remove(i);
+                        if pick_prev {
+                            fold_into(&mut movements[i - 1], &cur);
+                            i = i.saturating_sub(1);
+                        } else {
+                            let mut merged = cur;
+                            fold_into(&mut merged, &movements[i]);
+                            movements[i] = merged;
+                        }
+                        continue;
+                    }
+                }
+                if span < 4_500 {
+                    movements[i].profile = &SILENCE;
+                    movements[i].dramatic_function = "留白";
+                    movements[i].intensity_ref = 0;
+                    movements[i].music_start_ms = movements[i].start_ms;
+                    movements[i].music_end_ms = movements[i].start_ms;
+                    movements[i].sound_role = SoundRole::Silence;
+                    movements[i].silence_kind = "keep_ambient";
+                    movements[i].silence_reason = "过短孤立乐段转为自然留白".into();
+                    movements[i].local_silence_head_ms = 0;
+                    movements[i].local_silence_tail_ms = 0;
+                }
+            }
+            i += 1;
+        }
     }
     movements
 }
@@ -3350,13 +3508,7 @@ pub fn plan(
     let last_active_scene_idx = movement_scenes
         .iter()
         .rposition(|sc| sc.profile.id != "silence" && sc.music_end_ms > sc.music_start_ms);
-    let original_music_spans: Vec<(u64, u64)> = p
-        .last_analysis
-        .as_ref()
-        .and_then(|a| a.audio_classification.as_ref())
-        .filter(|c| c.original_music_suspected)
-        .map(|c| c.original_music_spans.clone())
-        .unwrap_or_default();
+    let original_music_spans = super::automix::original_music_spans_of(p);
     let mut rows = vec![];
     let mut clips: Vec<AudioClip> = Vec::new();
     let mut twin_vocal_seams: HashSet<u64> = HashSet::new();
@@ -3545,66 +3697,17 @@ pub fn plan(
                     } else {
                         420.min(duration / 4)
                     };
-                    // 若原视频疑似自带音乐且与本段剧情 BGM 重叠，先合并近邻区间再生成平滑避让包络（防 t=0 被吞 / 尖峰 / 尾端锁死）
-                    let mut conflict_gain_points: Vec<super::model::GainPoint> = Vec::new();
-                    if sc.sound_role == SoundRole::DramaticBgm && !original_music_spans.is_empty() {
-                        let c_end = at + duration;
-                        let mut raw_ov: Vec<(u64, u64)> = original_music_spans
-                            .iter()
-                            .copied()
-                            .filter_map(|(os, oe)| {
-                                let lo = at.max(os);
-                                let hi = c_end.min(oe);
-                                (hi > lo.saturating_add(500)).then_some((lo - at, hi - at))
-                            })
-                            .collect();
-                        raw_ov.sort_by_key(|v| v.0);
-                        let mut overlaps: Vec<(u64, u64)> = Vec::new();
-                        for (rs, re) in raw_ov {
-                            if let Some(last) = overlaps.last_mut().filter(|v| rs <= v.1.saturating_add(600)) {
-                                last.1 = last.1.max(re);
-                            } else {
-                                overlaps.push((rs, re));
-                            }
-                        }
-                        if !overlaps.is_empty() {
-                            let mut pts: Vec<(u64, f64)> = Vec::new();
-                            if overlaps[0].0 > 0 {
-                                pts.push((0, 1.0));
-                            }
-                            for (rs, re) in overlaps {
-                                let ramp_in = rs.saturating_sub(250);
-                                let ramp_out = (re + 300).min(duration);
-                                if ramp_in > 0 && pts.last().is_none_or(|p| ramp_in > p.0) {
-                                    pts.push((ramp_in, 1.0));
-                                }
-                                pts.push((rs, 0.28));
-                                pts.push((re, 0.28));
-                                if ramp_out < duration {
-                                    pts.push((ramp_out, 1.0));
-                                }
-                            }
-                            pts.push((duration, 1.0));
-                            pts.sort_by_key(|(t_ms, _)| *t_ms);
-                            // 同一时间戳优先保留更深避让值，绝不用 (0, 1.0) 覆盖 (0, 0.28)
-                            let mut dedup: Vec<(u64, f64)> = Vec::new();
-                            for (t_ms, lvl) in pts {
-                                if let Some(last) = dedup.last_mut().filter(|p| p.0 == t_ms) {
-                                    last.1 = last.1.min(lvl);
-                                } else {
-                                    dedup.push((t_ms, lvl));
-                                }
-                            }
-                            if dedup.len() > 24 {
-                                let last_pt = dedup.pop().unwrap();
-                                dedup.truncate(23);
-                                dedup.push(last_pt);
-                            }
-                            for (time_ms, level) in dedup {
-                                conflict_gain_points.push(super::model::GainPoint { time_ms, level });
-                            }
-                        }
-                    }
+                    // 若原视频疑似自带音乐且与本段剧情 BGM 重叠，复用 automix 统一生成平滑避让包络
+                    let conflict_gain_points =
+                        if sc.sound_role == SoundRole::DramaticBgm && !original_music_spans.is_empty() {
+                            super::automix::build_original_music_conflict_points(
+                                at,
+                                duration,
+                                &original_music_spans,
+                            )
+                        } else {
+                            Vec::new()
+                        };
                     let stem_tag = if sc.sound_role == SoundRole::DiegeticMusic {
                         format!("diegetic_music:{}", sc.profile.id)
                     } else {
@@ -3613,6 +3716,17 @@ pub fn plan(
                             VocalClass::VocalForeignOrHum => format!("vocal_song_foreign:{}", sc.profile.id),
                             VocalClass::Instrumental => format!("dramatic_bgm:{}", sc.profile.id),
                         }
+                    };
+                    let enters_from_silence =
+                        at > 0 && clips.last().is_none_or(|c| c.end_ms() < at);
+                    let default_fade_in = if seg_idx == 0 {
+                        if enters_from_silence {
+                            480.min(duration / 4)
+                        } else {
+                            360.min(duration / 4)
+                        }
+                    } else {
+                        180.min(duration / 4)
                     };
                     let clip = AudioClip {
                         clip_id: id,
@@ -3627,7 +3741,7 @@ pub fn plan(
                         volume: (clip_volume * 1000.0).round() / 1000.0,
                         muted: false,
                         locked: false,
-                        fade_in_ms: if seg_idx == 0 { 260.min(duration / 4) } else { 180.min(duration / 4) },
+                        fade_in_ms: default_fade_in,
                         fade_out_ms: fade_out,
                         gain_points: conflict_gain_points,
                         subtitle_cue_id: None,
@@ -3977,6 +4091,7 @@ mod tests {
             paired_bank_id: None,
             is_motif: false,
             era: None,
+            instruments: vec![],
             is_official_fallback: false,
         }
     }
@@ -4097,6 +4212,7 @@ mod tests {
             paired_bank_id: None,
             is_motif: false,
             era: None,
+            instruments: vec![],
             is_official_fallback: false,
         };
         let pool = [track];
@@ -4142,6 +4258,7 @@ mod tests {
             paired_bank_id: None,
             is_motif: false,
             era: None,
+            instruments: vec![],
             is_official_fallback: false,
         };
         assert_eq!(track.best_section(0.1, 5000, None).0, 0);
@@ -4557,6 +4674,7 @@ mod tests {
             paired_bank_id: Some(2),
             is_motif: false,
             era: None,
+            instruments: vec![],
             is_official_fallback: false,
         };
         let vocal_track = Track {
@@ -4644,6 +4762,7 @@ mod tests {
             paired_bank_id: None,
             is_motif: false,
             era: None,
+            instruments: vec![],
             is_official_fallback: false,
         };
         // chase 15s -> lead ~= 3.3s -> 21_000 - 3_300 = 17_700ms -> 应吸附至换气低谷 18_000ms
@@ -4787,5 +4906,219 @@ mod tests {
         }
         // Intentional silence gap preserved!
         assert!(movs.iter().any(|m| m.profile.id == "silence"));
+    }
+
+    #[test]
+    fn tail_explicit_pause_does_not_block_head_merge_and_short_tail_stub_absorbs() {
+        let mk_sc = |s: u64, e: u64, id: &'static str, tail_sil: u64, sil_reason: &str| {
+            PlannedEpisodeScene {
+                start_ms: s,
+                end_ms: e,
+                music_start_ms: s,
+                music_end_ms: e.saturating_sub(tail_sil),
+                title: id.into(),
+                feeling: String::new(),
+                profile: scoring_profiles().iter().find(|sp| sp.id == id).unwrap_or(&SILENCE),
+                dramatic_function: "推进",
+                intensity_ref: 75,
+                sound_role: SoundRole::DramaticBgm,
+                silence_kind: "duck_bgm",
+                silence_reason: sil_reason.into(),
+                evidence: String::new(),
+                original_was_silence: false,
+                rectified: false,
+                local_silence_tail_ms: tail_sil,
+                local_silence_head_ms: 0,
+            }
+        };
+        // Case A: tail pause on b must not block merging a into b's head, while keeping pause before c.
+        let beats_a = vec![
+            mk_sc(0, 10_000, "ambush", 0, ""),
+            mk_sc(10_000, 45_000, "standoff", 2_000, "剧本显式尾段留白"),
+            mk_sc(45_000, 80_000, "epic", 0, ""),
+        ];
+        let movs_a = merge_scenes_into_musical_movements(&beats_a);
+        assert_eq!(movs_a.len(), 2, "got {} movements", movs_a.len());
+        assert_eq!(movs_a[0].start_ms, 0);
+        assert_eq!(movs_a[0].end_ms, 45_000);
+        assert_eq!(movs_a[0].music_end_ms, 43_000);
+        assert_eq!(movs_a[0].local_silence_tail_ms, 2_000);
+        assert_eq!(movs_a[0].silence_reason, "剧本显式尾段留白");
+        assert_eq!(movs_a[1].start_ms, 45_000);
+        assert_eq!(movs_a[1].end_ms, 80_000);
+
+        // Case B: EP2 pattern — 3.48s tail stub after 2s tail pause absorbs cleanly.
+        let beats_b = vec![
+            mk_sc(53_859, 87_992, "standoff", 2_000, "剧本显式尾段留白"),
+            mk_sc(87_992, 91_468, "resolve", 0, ""),
+        ];
+        let movs_b = merge_scenes_into_musical_movements(&beats_b);
+        assert_eq!(movs_b.len(), 1, "expected short tail stub to merge, got {}", movs_b.len());
+        assert_eq!(movs_b[0].music_start_ms, 53_859);
+        assert_eq!(movs_b[0].music_end_ms, 91_468);
+    }
+
+    #[test]
+    fn build_score_plan_from_movements_matches_max_overlap_clip_across_crossfade() {
+        let mut p = project();
+        p.tracks[0].clips[0].duration_ms = 90_000;
+        let mk_sc = |s: u64, e: u64, id: &'static str| PlannedEpisodeScene {
+            start_ms: s,
+            end_ms: e,
+            music_start_ms: s,
+            music_end_ms: e,
+            title: id.into(),
+            feeling: String::new(),
+            profile: scoring_profiles().iter().find(|sp| sp.id == id).unwrap(),
+            dramatic_function: "推进",
+            intensity_ref: 70,
+            sound_role: SoundRole::DramaticBgm,
+            silence_kind: "duck_bgm",
+            silence_reason: String::new(),
+            evidence: String::new(),
+            original_was_silence: false,
+            rectified: false,
+            local_silence_tail_ms: 0,
+            local_silence_head_ms: 0,
+        };
+        let movements = vec![
+            mk_sc(58_585, 72_001, "lively"),
+            mk_sc(72_001, 83_995, "standoff"),
+        ];
+        let clips = vec![
+            AudioClip {
+                clip_id: "c0".into(),
+                track_id: "a3".into(),
+                path: "/lib/lively.mp3".into(),
+                label: "lively".into(),
+                start_ms: 58_585,
+                duration_ms: 13_796, // crossfades to 72_381
+                source_in_ms: 0,
+                source_duration_ms: 30_000,
+                speed: 1.0,
+                volume: 0.45,
+                muted: false,
+                locked: false,
+                fade_in_ms: 260,
+                fade_out_ms: 580,
+                gain_points: vec![],
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: None,
+                stem_origin: Some("dramatic_bgm:lively".into()),
+                waveform_peaks: vec![],
+            },
+            AudioClip {
+                clip_id: "c1".into(),
+                track_id: "a3".into(),
+                path: "/lib/tense.mp3".into(),
+                label: "tense".into(),
+                start_ms: 72_001,
+                duration_ms: 11_994,
+                source_in_ms: 0,
+                source_duration_ms: 30_000,
+                speed: 1.0,
+                volume: 0.25,
+                muted: false,
+                locked: false,
+                fade_in_ms: 480,
+                fade_out_ms: 180,
+                gain_points: vec![],
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: None,
+                stem_origin: Some("dramatic_bgm:standoff".into()),
+                waveform_peaks: vec![],
+            },
+        ];
+        let sp = build_score_plan_from_movements(&p, &movements, &clips).unwrap();
+        assert_eq!(sp.cues.len(), 2);
+        assert_eq!(sp.cues[0].local_music_path.as_deref(), Some("/lib/lively.mp3"));
+        assert_eq!(sp.cues[1].local_music_path.as_deref(), Some("/lib/tense.mp3"));
+    }
+
+    #[test]
+    fn guzhuang_scoring_rejects_electronic_and_competition_tracks_and_prefers_authentic_ost() {
+        let profiles = scoring_profiles();
+        let epic = profiles.iter().find(|p| p.id == "epic").unwrap();
+        let standoff = profiles.iter().find(|p| p.id == "standoff").unwrap();
+        let mk_sc = |prof: &'static ScoringProfileSpec| PlannedEpisodeScene {
+            start_ms: 0,
+            end_ms: 30_000,
+            music_start_ms: 0,
+            music_end_ms: 30_000,
+            title: "宫廷对峙".into(),
+            feeling: "肃杀".into(),
+            profile: prof,
+            dramatic_function: "高潮",
+            intensity_ref: 80,
+            sound_role: SoundRole::DramaticBgm,
+            silence_kind: "duck_bgm",
+            silence_reason: String::new(),
+            evidence: String::new(),
+            original_was_silence: false,
+            rectified: false,
+            local_silence_tail_ms: 0,
+            local_silence_head_ms: 0,
+        };
+        let mut t_elec = mk_track("Collateral Damage (Epic Electronic Heroic Orchestral Music)", 120.0, 0.72);
+        t_elec.duration = 120_000;
+        t_elec.analyzed_duration = 120_000;
+        t_elec.era = None;
+        t_elec.instruments = vec!["管弦乐".into(), "电子".into()];
+        t_elec.mood_tags = vec!["epic".into()];
+
+        let mut t_comp = mk_track("60秒战斗音乐_竞赛音乐-紧张刺激充满挑战", 120.0, 0.72);
+        t_comp.duration = 60_000;
+        t_comp.analyzed_duration = 60_000;
+        t_comp.era = Some("guzhuang".into());
+        t_comp.mood_tags = vec!["standoff".into()];
+
+        let mut t_ost = mk_track("[海上牧云记] 宿命", 100.0, 0.72);
+        t_ost.duration = 120_000;
+        t_ost.analyzed_duration = 120_000;
+        t_ost.era = Some("guzhuang".into());
+        t_ost.mood_tags = vec!["epic".into(), "standoff".into()];
+
+        let pool = vec![t_elec, t_comp, t_ost];
+        let used = HashMap::new();
+        let counts = HashMap::new();
+        let cool = HashSet::new();
+
+        let (epic_idx, _, _) = choose_diverse_routed(
+            &pool,
+            None,
+            &mk_sc(epic),
+            30_000,
+            None,
+            &used,
+            &counts,
+            VocalPolicy::InstrumentalOnly,
+            SongWindowKind::StandardScene,
+            0.25,
+            &cool,
+            None,
+            Some("guzhuang"),
+        )
+        .unwrap();
+        assert_eq!(epic_idx, 2);
+
+        let (standoff_idx, _, _) = choose_diverse_routed(
+            &pool,
+            None,
+            &mk_sc(standoff),
+            30_000,
+            None,
+            &used,
+            &counts,
+            VocalPolicy::InstrumentalOnly,
+            SongWindowKind::StandardScene,
+            0.25,
+            &cool,
+            None,
+            Some("guzhuang"),
+        )
+        .unwrap();
+        assert_eq!(standoff_idx, 2);
     }
 }

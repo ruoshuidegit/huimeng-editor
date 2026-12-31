@@ -265,6 +265,10 @@ fn bin_is_vocal_tail(bin: &TimelineAcousticBin) -> bool {
     bin.db > -38.0 && bin.db > bin.floor_db + 7.0
 }
 
+fn bin_is_sharp_sfx(bin: &TimelineAcousticBin) -> bool {
+    bin.db > -25.0 && bin.db > bin.floor_db + 18.0
+}
+
 fn snap_cut_to_quiet_boundary(
     mut cut_start: u64,
     mut cut_end: u64,
@@ -307,6 +311,55 @@ fn snap_cut_to_quiet_boundary(
     }
     if cut_end <= cut_start {
         return None;
+    }
+    let sfx_spans = merge_intervals(
+        energy_bins
+            .iter()
+            .filter(|b| {
+                let bs = b.at_ms;
+                let be = bs.saturating_add(50);
+                bs < cut_end && be > cut_start && bin_is_sharp_sfx(b)
+            })
+            .map(|b| (b.at_ms.saturating_sub(100), b.at_ms.saturating_add(150)))
+            .collect(),
+    );
+    if !sfx_spans.is_empty() {
+        if !snap_left && snap_right {
+            cut_end = cut_end.min(sfx_spans[0].0);
+            if cut_end <= cut_start {
+                return None;
+            }
+        } else if snap_left && !snap_right {
+            cut_start = cut_start.max(sfx_spans.last().unwrap().1);
+            if cut_end <= cut_start {
+                return None;
+            }
+        } else {
+            let mut cursor = cut_start;
+            let mut best: Option<(u64, u64)> = None;
+            for &(ss, se) in &sfx_spans {
+                if ss > cursor {
+                    let seg = (cursor, ss.min(cut_end));
+                    if seg.1 > seg.0
+                        && best.is_none_or(|b| seg.1 - seg.0 > b.1 - b.0)
+                    {
+                        best = Some(seg);
+                    }
+                }
+                cursor = cursor.max(se);
+            }
+            if cut_end > cursor {
+                let seg = (cursor, cut_end);
+                if best.is_none_or(|b| seg.1 - seg.0 > b.1 - b.0) {
+                    best = Some(seg);
+                }
+            }
+            let Some((best_s, best_e)) = best else {
+                return None;
+            };
+            cut_start = best_s;
+            cut_end = best_e;
+        }
     }
     let mut total_bins = 0usize;
     let mut active_bins = 0usize;
@@ -4127,5 +4180,45 @@ mod tests {
             cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, ws[1].start, ws[1].end)),
             "continuous-motion non-dialogue shot should fall through to find_best_visual_core: {cuts:?}"
         );
+    }
+
+    #[test]
+    fn snap_cut_protects_interior_sharp_sfx_without_creating_jump_cuts() {
+        let mut bins = Vec::new();
+        for t in (88_000..90_000).step_by(50) {
+            let db = if t == 88_700 || t == 88_750 {
+                -23.0
+            } else {
+                -49.0
+            };
+            bins.push(TimelineAcousticBin {
+                at_ms: t,
+                db,
+                floor_db: -52.0,
+            });
+        }
+
+        // 1. Interior gap (snap both sides): avoids 88_600..88_900, picks longer right side 88_900..89_293.
+        let r1 = snap_cut_to_quiet_boundary(88_593, 89_293, true, true, true, &bins)
+            .expect("right quiet side should survive");
+        assert!(
+            !overlaps(r1.0, r1.1, 88_600, 88_900),
+            "interior cut must not touch transient SFX guard zone: {r1:?}"
+        );
+        assert_eq!(r1, (88_900, 89_293));
+
+        // 2. Head trim (snap_left=false, snap_right=true): stays anchored to 88_400, clamps end <= 88_600.
+        let r2 = snap_cut_to_quiet_boundary(88_400, 89_293, false, true, true, &bins)
+            .expect("head trim before SFX should survive");
+        assert_eq!(r2, (88_400, 88_600));
+
+        // 3. Tail trim (snap_left=true, snap_right=false): stays anchored to 89_400, clamps start >= 88_900.
+        let r3 = snap_cut_to_quiet_boundary(88_593, 89_400, true, false, true, &bins)
+            .expect("tail trim after SFX should survive");
+        assert_eq!(r3, (88_900, 89_400));
+
+        // 4. Transient centered so neither quiet side survives.
+        let r4 = snap_cut_to_quiet_boundary(88_650, 88_850, true, true, true, &bins);
+        assert!(r4.is_none(), "expected None when SFX consumes entire gap, got {r4:?}");
     }
 }

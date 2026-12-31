@@ -581,7 +581,7 @@ fn taxonomy() -> &'static TaxonomyPatterns {
             high_int: re(r"(?i)(?:重鼓版?|强节奏|高燃|快节奏|激烈|爆发|战斗|追逐|燃)"),
             low_int: re(r"(?i)(?:弱版|舒缓|安静|柔和|平静|轻柔|慢版|轻缓|空灵|小甜曲)"),
             era_guzhuang: re(r"(?i)(?:古装|古风|国风|古代|王朝|大乾|大雍|大秦|秦代|赵高|皇上|朕|殿下|王爷|丞相|奴才|将军|末将|陛下|太后|皇后|御书房|仙侠|修仙|武侠|宫廷|宫斗|宅斗|江湖|朝堂|墨雨云间|卿卿日常|莲花楼|琅琊榜|庆余年|延禧攻略|骊歌行|将夜|海上牧云记|一念关山|绝代双骄|步步惊心|古相思曲|媚者无疆|大奉打更人|春闺梦里人|大梦归离|仙剑|凤凰于飞|宫女扶摇录|天降锦鲤旺全家|珍馐记)"),
-            era_modern: re(r"(?i)(?:现代|都市|职场|总裁|豪门|霸总|科幻|机甲|校园|异能|公路|国道|规则怪谈|医院|警察|手机|微信|外卖|高铁|汽车|教授|宿舍|同学|公司|老板|科技|赛博|电子|电音|狂飙|人民警察|漂白|杀人依赖|非自然死亡|顶楼|不会恋爱的我们|西红柿首富|红果)"),
+            era_modern: re(r"(?i)(?:现代|都市|职场|总裁|豪门|霸总|科幻|机甲|校园|异能|公路|国道|规则怪谈|医院|警察|手机|微信|外卖|高铁|汽车|教授|宿舍|同学|公司|老板|科技|赛博|电子|电音|electronic|edm|synth|dubstep|techno|cyberpunk|hiphop|hip[\s_-]*hop|trap|竞赛音乐|激烈竞争|竞技|电竞|体育|运动会|广告|宣传片|企业宣传|狂飙|人民警察|漂白|杀人依赖|非自然死亡|顶楼|不会恋爱的我们|西红柿首富|红果)"),
             era_period: re(r"(?i)(?:年代|民国|谍战|乡村|农村|田园|渔村|伪装者|追风者|父母爱情|大山的荣耀|八零|九零|七零)"),
             moods: vec![
                 ("reversal", re(r"(?i)(?:反转|逆转|打脸|高能|破局|惊变|震惊|揭穿|装逼|装x|爽剧|爽感|出场|神武|护国|帅|reversal|reveal|drop|epic)")),
@@ -1508,6 +1508,40 @@ fn compute_vocal_band_250ms(pcm_16k: &[i16]) -> Vec<f64> {
     out
 }
 
+/// 在粗粒度 250ms `active_start_ms` 基础上做 20ms 精确定位，剥离 MP3 首部 60–240ms 死静音，
+/// 避免短淡入前半程浪费在数字静音上导致真实起音处发生硬切跳变（`MUSIC_HARD_JUMP`）。
+pub(crate) fn refine_active_start_20ms(
+    pcm_16k: &[i16],
+    coarse_start_ms: u64,
+    peak_db: f64,
+    max_start_ms: u64,
+) -> u64 {
+    const HOP: usize = 320; // 20ms @ 16kHz
+    if pcm_16k.len() < HOP {
+        return coarse_start_ms.min(max_start_ms);
+    }
+    let gate_db = (peak_db - 28.0).max(-48.0);
+    let start_frame = (coarse_start_ms as usize) / 20;
+    let end_frame = ((coarse_start_ms.saturating_add(260) as usize) / 20)
+        .min(pcm_16k.len() / HOP);
+    for f in start_frame..end_frame {
+        let slice = &pcm_16k[f * HOP..(f + 1) * HOP];
+        let mean_sq: f64 = slice
+            .iter()
+            .map(|&s| {
+                let x = s as f64 / 32768.0;
+                x * x
+            })
+            .sum::<f64>()
+            / HOP as f64;
+        let db = 10.0 * mean_sq.max(1e-12).log10();
+        if db >= gate_db {
+            return ((f as u64) * 20).min(max_start_ms);
+        }
+    }
+    coarse_start_ms.min(max_start_ms)
+}
+
 /// Stage-1 按需懒解码单个条目：10ms 起音剥离、`<15s` 短过门剔除、副歌高潮锚点及 PCM 指纹。
 pub fn probe_entry_in_place(tools: &FfmpegTools, entry: &mut SoundAssetEntry) -> bool {
     let p = Path::new(&entry.path);
@@ -1560,7 +1594,9 @@ pub fn probe_entry_in_place(tools: &FfmpegTools, entry: &mut SoundAssetEntry) ->
         .iter()
         .rposition(|&(_, db)| db >= gate_db)
         .unwrap_or(bins.len().saturating_sub(1));
-    let active_start_ms = (first_bin as u64 * 250).min(dur_ms.saturating_sub(100));
+    let coarse_start_ms = (first_bin as u64 * 250).min(dur_ms.saturating_sub(100));
+    let active_start_ms =
+        refine_active_start_20ms(&pcm, coarse_start_ms, peak_db, dur_ms.saturating_sub(100));
     let active_end_ms = if dur_ms > PROBE_DECODE_MAX_MS {
         dur_ms.saturating_sub(100)
     } else {
@@ -1945,6 +1981,31 @@ pub fn search_music_library_at(
     Ok(out)
 }
 
+fn is_incompatible_for_era(entry: &SoundAssetEntry, era_hint: Option<&str>) -> bool {
+    let Some(req) = era_hint else {
+        return false;
+    };
+    if entry.era.is_some() && entry.era.as_deref() != Some(req) {
+        return true;
+    }
+    match req {
+        "guzhuang" => {
+            if entry.instruments.iter().any(|i| i == "电子" || i == "爵士") {
+                return true;
+            }
+            let low = entry.title.to_lowercase();
+            [
+                "electronic", "edm", "synth", "dubstep", "techno", "cyber", "hiphop", "hip-hop",
+                "竞赛", "激烈竞争", "电竞", "体育", "广告", "宣传片", "赛博", "电音",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw))
+        }
+        "period" => entry.instruments.iter().any(|i| i == "电子"),
+        _ => false,
+    }
+}
+
 /// 为整集自动配乐精准预筛最多 `max_candidates` 首多元候选（含强时代隔离、跨集冷却轮换、探测淘汰实时补位与人声复检）。
 pub fn select_pool_for_episode_at(
     data_root: &Path,
@@ -2074,7 +2135,7 @@ pub fn select_pool_for_episode_at_with_context(
                         && e.vocal_class == VocalClass::Instrumental
                         && e.root_policy == LibraryRootPolicy::AutoAndManual
                         && e.mood_tags.iter().any(|m| m == prof)
-                        && (era_hint.is_none() || e.era.is_none() || e.era.as_deref() == era_hint)
+                        && !is_incompatible_for_era(e, era_hint)
                 })
                 .map(|(i, e)| {
                     let mut sc = if e.is_official_fallback { -3.0 } else { 3.0 };
@@ -2140,7 +2201,7 @@ pub fn select_pool_for_episode_at_with_context(
                     && e.asset_kind == AssetKind::Music
                     && !e.is_short_stinger
                     && e.vocal_class.is_vocal()
-                    && (era_hint.is_none() || e.era.is_none() || e.era.as_deref() == era_hint)
+                    && !is_incompatible_for_era(e, era_hint)
             })
             .map(|(i, e)| {
                 let mut sc = if e.is_official_fallback { -3.0 } else { 2.0 };
@@ -3671,5 +3732,81 @@ mod tests {
             .unwrap();
         assert!(!removed.online);
         assert!(removed.user_removed);
+    }
+
+    #[test]
+    fn era_incompatibility_blocks_electronic_and_competition_cues_for_guzhuang() {
+        let mk = |title: &str, era: Option<&str>, instruments: &[&str]| SoundAssetEntry {
+            bank_id: 1,
+            path: "/tmp/x.mp3".into(),
+            root_path: "/tmp".into(),
+            root_policy: LibraryRootPolicy::AutoAndManual,
+            title: title.into(),
+            aliases: vec![],
+            size_bytes: 100,
+            mtime_ms: 0,
+            online: true,
+            asset_kind: AssetKind::Music,
+            vocal_class: VocalClass::Instrumental,
+            paired_bank_id: None,
+            is_short_stinger: false,
+            mood_tags: vec!["epic".into()],
+            era: era.map(ToString::to_string),
+            channel: None,
+            instruments: instruments.iter().map(|s| (*s).to_string()).collect(),
+            intensity_bias: None,
+            is_motif: false,
+            is_official_fallback: false,
+            is_managed_ai: false,
+            user_removed: false,
+            probed: false,
+            probe_version: 0,
+            probe_size_bytes: 0,
+            probe_mtime_ms: 0,
+            duration_ms: 90_000,
+            active_start_ms: 0,
+            active_end_ms: 90_000,
+            bpm: None,
+            energy_mean: 0.5,
+            energy_peak: 0.8,
+            climax_ms: 30_000,
+            chorus_entry_ms: 30_000,
+            pre_chorus_ms: 26_000,
+            entries_ms: vec![],
+            loop_start_ms: 0,
+            loop_end_ms: 88_000,
+            has_embedded_lyrics: false,
+            pcm_hash_prefix: None,
+        };
+        assert!(is_incompatible_for_era(
+            &mk("Collateral Damage (Epic Electronic Heroic Orchestral Music)", None, &["管弦乐", "电子"]),
+            Some("guzhuang")
+        ));
+        assert!(is_incompatible_for_era(
+            &mk("60秒战斗音乐_竞赛音乐-紧张刺激充满挑战", Some("guzhuang"), &[]),
+            Some("guzhuang")
+        ));
+        assert!(!is_incompatible_for_era(
+            &mk("[凤凰于飞] 危机与真相", Some("guzhuang"), &[]),
+            Some("guzhuang")
+        ));
+    }
+
+    #[test]
+    fn refine_active_start_20ms_strips_sub_250ms_encoder_silence() {
+        let mut pcm = vec![0i16; 8000]; // 500ms @ 16kHz
+        for (i, s) in pcm.iter_mut().enumerate().skip(2240) {
+            let t = i as f64 / 16_000.0;
+            *s = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.25 * 32767.0) as i16;
+        }
+        assert_eq!(refine_active_start_20ms(&pcm, 0, -15.0, 400), 140);
+
+        let pcm_immediate: Vec<i16> = (0..8000)
+            .map(|i| {
+                let t = i as f64 / 16_000.0;
+                ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.25 * 32767.0) as i16
+            })
+            .collect();
+        assert_eq!(refine_active_start_20ms(&pcm_immediate, 0, -15.0, 400), 0);
     }
 }

@@ -80,6 +80,204 @@ fn is_auto_arranged_a3_clip(c: &AudioClip) -> bool {
             }))
 }
 
+pub(crate) fn original_music_spans_of(project: &ProjectFile) -> Vec<(u64, u64)> {
+    project
+        .last_analysis
+        .as_ref()
+        .and_then(|a| a.audio_classification.as_ref())
+        .filter(|c| c.original_music_suspected)
+        .map(|c| c.original_music_spans.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_original_music_conflict_points(
+    clip_start_ms: u64,
+    duration_ms: u64,
+    original_music_spans: &[(u64, u64)],
+) -> Vec<GainPoint> {
+    if original_music_spans.is_empty() || duration_ms == 0 {
+        return Vec::new();
+    }
+    let c_end = clip_start_ms.saturating_add(duration_ms);
+    let mut raw_ov: Vec<(u64, u64)> = original_music_spans
+        .iter()
+        .copied()
+        .filter_map(|(os, oe)| {
+            let lo = clip_start_ms.max(os);
+            let hi = c_end.min(oe);
+            (hi > lo.saturating_add(500)).then_some((lo - clip_start_ms, hi - clip_start_ms))
+        })
+        .collect();
+    raw_ov.sort_by_key(|v| v.0);
+    let mut overlaps: Vec<(u64, u64)> = Vec::new();
+    for (rs, re) in raw_ov {
+        if let Some(last) = overlaps
+            .last_mut()
+            .filter(|v| rs <= v.1.saturating_add(600))
+        {
+            last.1 = last.1.max(re);
+        } else {
+            overlaps.push((rs, re));
+        }
+    }
+    if overlaps.is_empty() {
+        return Vec::new();
+    }
+    let mut pts: Vec<(u64, f64)> = Vec::new();
+    if overlaps[0].0 > 0 {
+        pts.push((0, 1.0));
+    }
+    for (rs, re) in overlaps {
+        let ramp_in = rs.saturating_sub(250);
+        let ramp_out = (re.saturating_add(300)).min(duration_ms);
+        if ramp_in > 0 && pts.last().is_none_or(|p| ramp_in > p.0) {
+            pts.push((ramp_in, 1.0));
+        }
+        pts.push((rs, 0.28));
+        pts.push((re, 0.28));
+        if ramp_out < duration_ms {
+            pts.push((ramp_out, 1.0));
+        }
+    }
+    pts.push((duration_ms, 1.0));
+    pts.sort_by_key(|(t_ms, _)| *t_ms);
+    let mut dedup: Vec<(u64, f64)> = Vec::new();
+    for (t_ms, lvl) in pts {
+        if let Some(last) = dedup.last_mut().filter(|p| p.0 == t_ms) {
+            last.1 = last.1.min(lvl);
+        } else {
+            dedup.push((t_ms, lvl));
+        }
+    }
+    if dedup.len() > 24 {
+        let last_pt = dedup.pop().unwrap();
+        dedup.truncate(23);
+        dedup.push(last_pt);
+    }
+    dedup
+        .into_iter()
+        .map(|(time_ms, level)| GainPoint { time_ms, level })
+        .collect()
+}
+
+fn merge_conflict_gain_points(
+    base: Vec<GainPoint>,
+    conflict: &[GainPoint],
+    audible_dur: u64,
+) -> Vec<GainPoint> {
+    if conflict.is_empty() {
+        return base;
+    }
+    let mut ts = BTreeSet::new();
+    for p in &base {
+        ts.insert(p.time_ms.min(audible_dur));
+    }
+    for p in conflict {
+        ts.insert(p.time_ms.min(audible_dur));
+    }
+    let sampled: Vec<GainPoint> = ts
+        .into_iter()
+        .map(|t| {
+            let g_new = eval_gain_points_at(&base, t);
+            let g_conf = eval_gain_points_at(conflict, t);
+            let g = g_new.min(g_conf);
+            GainPoint {
+                time_ms: t,
+                level: ((g * 1000.0).round() / 1000.0).clamp(0.0, 2.0),
+            }
+        })
+        .collect();
+    let capped = if sampled.len() <= MAX_GAIN_POINTS {
+        sampled
+    } else {
+        (0..MAX_GAIN_POINTS)
+            .map(|k| sampled[(k * (sampled.len() - 1)) / (MAX_GAIN_POINTS - 1)].clone())
+            .collect()
+    };
+    sanitize_gain_points(capped, audible_dur).unwrap_or(base)
+}
+
+fn calibrate_clip_volume_for_bed(
+    cur_clip_vol: f64,
+    target_a3_bus_vol: f64,
+    bgm_ref_db: f64,
+    dlg_db: f64,
+    is_diegetic: bool,
+) -> Option<f64> {
+    let bus = target_a3_bus_vol.max(0.05);
+    let target_bed_db = if is_diegetic {
+        (dlg_db - 5.5).clamp(-33.0, -19.0)
+    } else {
+        (dlg_db - 8.0).clamp(-35.5, -21.0)
+    };
+    let cur_bed_db = bgm_ref_db + 20.0 * (cur_clip_vol.max(0.05) * bus).log10();
+    let delta_db = target_bed_db - cur_bed_db;
+    if delta_db.abs() <= 0.6 {
+        return None;
+    }
+    let adj_db = delta_db.clamp(-16.0, 10.0);
+    // Clamp in effective total-gain space [0.06, 0.72] so bed loudness stays invariant across bgm_volume [0.36, 1.35]
+    let min_clip_vol = (0.06 / bus).clamp(0.05, 0.18);
+    let max_clip_vol = (0.72 / bus).clamp(0.65, 1.50);
+    let v = (cur_clip_vol * 10f64.powf(adj_db / 20.0)).clamp(min_clip_vol, max_clip_vol);
+    Some((v * 1000.0).round() / 1000.0)
+}
+
+fn apply_resolved_conflict_dips(
+    gain_points: Vec<GainPoint>,
+    clip: &AudioClip,
+    audible_dur: u64,
+    orig_music_spans: &[(u64, u64)],
+) -> Vec<GainPoint> {
+    let is_diegetic = clip
+        .stem_origin
+        .as_deref()
+        .is_some_and(|s| s.starts_with("diegetic_music"));
+    if is_auto_arranged_a3_clip(clip) {
+        if !is_diegetic && !orig_music_spans.is_empty() {
+            let conflict =
+                build_original_music_conflict_points(clip.start_ms, audible_dur, orig_music_spans);
+            return merge_conflict_gain_points(gain_points, &conflict, audible_dur);
+        }
+        return gain_points;
+    }
+    if !orig_music_spans.is_empty() {
+        let conflict =
+            build_original_music_conflict_points(clip.start_ms, audible_dur, orig_music_spans);
+        merge_conflict_gain_points(gain_points, &conflict, audible_dur)
+    } else if clip.gain_points.iter().any(|p| p.level <= 0.30) {
+        let mut ts = BTreeSet::new();
+        for p in &gain_points {
+            ts.insert(p.time_ms.min(audible_dur));
+        }
+        for p in &clip.gain_points {
+            ts.insert(p.time_ms.min(audible_dur));
+        }
+        let sampled: Vec<GainPoint> = ts
+            .into_iter()
+            .map(|t| {
+                let g_new = eval_gain_points_at(&gain_points, t);
+                let g_old = eval_gain_points_at(&clip.gain_points, t);
+                let g = if g_old <= 0.30 { g_new.min(g_old) } else { g_new };
+                GainPoint {
+                    time_ms: t,
+                    level: ((g * 1000.0).round() / 1000.0).clamp(0.0, 2.0),
+                }
+            })
+            .collect();
+        let capped = if sampled.len() <= MAX_GAIN_POINTS {
+            sampled
+        } else {
+            (0..MAX_GAIN_POINTS)
+                .map(|k| sampled[(k * (sampled.len() - 1)) / (MAX_GAIN_POINTS - 1)].clone())
+                .collect()
+        };
+        sanitize_gain_points(capped, audible_dur).unwrap_or(gain_points)
+    } else {
+        gain_points
+    }
+}
+
 /// 当 `audio_mix.music_duck` 从 `false` 切换为 `true` 时，消除先跑 `score arrange` 烘焙的对白闪避关键帧
 /// 与后续动态闪避叠加导致的双重衰减（`BGM_INAUDIBLE_IN_MP4`）及抽吸起伏（`BGM_PUMPING_BURSTS`）。
 pub(crate) fn on_music_duck_enabled(
@@ -120,6 +318,13 @@ pub(crate) fn on_music_duck_enabled(
         if let Ok(tools) = super::ffmpeg::resolve_ffmpeg_tools() {
             let saved_bgm_vol = project.audio_mix.bgm_volume;
             let duck_db = project.audio_mix.music_duck_db;
+            for clip in project
+                .audio_clips
+                .iter_mut()
+                .filter(|c| is_auto_arranged_a3_clip(c) && !c.muted && !c.locked)
+            {
+                clip.gain_points.clear();
+            }
             calibrate_a3_clips_in_place(&tools, project, Some(duck_db));
             if explicit_bgm_vol {
                 project.audio_mix.bgm_volume = saved_bgm_vol;
@@ -128,6 +333,7 @@ pub(crate) fn on_music_duck_enabled(
             return;
         }
     }
+    let orig_music_spans = original_music_spans_of(project);
     for clip in project
         .audio_clips
         .iter_mut()
@@ -145,7 +351,19 @@ pub(crate) fn on_music_duck_enabled(
                 .map(|p| p.level)
                 .fold(f64::NEG_INFINITY, f64::max);
             if min_lvl <= 0.65 && max_lvl >= 0.80 {
-                clip.gain_points.clear();
+                let is_diegetic = clip
+                    .stem_origin
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("diegetic_music"));
+                if !is_diegetic && !orig_music_spans.is_empty() {
+                    clip.gain_points = build_original_music_conflict_points(
+                        clip.start_ms,
+                        clip.duration_ms,
+                        &orig_music_spans,
+                    );
+                } else {
+                    clip.gain_points.clear();
+                }
             }
         }
     }
@@ -1062,6 +1280,7 @@ pub fn run_project_automix(
         .filter(|c| c.track_id == "a3" && !c.muted)
         .cloned()
         .collect();
+    let orig_music_spans = original_music_spans_of(project);
     let total_dur = project.total_duration_ms();
     let mut ops: Vec<EditOp> = Vec::with_capacity(targets.len());
     let mut updated_clips: Vec<Value> = Vec::with_capacity(targets.len());
@@ -1106,28 +1325,20 @@ pub fn run_project_automix(
                     .stem_origin
                     .as_deref()
                     .is_some_and(|s| s.starts_with("diegetic_music"));
-                // 放宽低音量原声的下限，杜绝原始对白在 -26..-32 LUFS 时 BGM 撞底反超人声
-                let target_bed_db = if is_diegetic {
-                    (dlg_db - 5.5).clamp(-33.0, -19.0)
-                } else {
-                    (dlg_db - 8.0).clamp(-35.5, -21.0)
-                };
-                let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * target_a3_bus_vol).log10();
-                let delta_db = target_bed_db - cur_bed_db;
-                if delta_db.abs() > 0.6 {
-                    let adj_db = delta_db.clamp(-12.0, 8.0);
-                    let v = (clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.35);
-                    Some((v * 1000.0).round() / 1000.0)
-                } else {
-                    None
-                }
+                calibrate_clip_volume_for_bed(
+                    clip.volume,
+                    target_a3_bus_vol,
+                    bgm_ref_db,
+                    dlg_db,
+                    is_diegetic,
+                )
             } else {
                 None
             }
         } else {
             None
         };
-        let (fade_in_ms, fade_out_ms, mut gain_points) = build_bgm_envelope_curve_with_options(
+        let (fade_in_ms, fade_out_ms, gain_points) = build_bgm_envelope_curve_with_options(
             audible_dur,
             clip.start_ms,
             &background_db,
@@ -1139,38 +1350,13 @@ pub fn run_project_automix(
             is_vocal_song,
             swell_trims.as_deref(),
         );
-        // 保留既有深度避让谷值（如原视频自带音乐冲突避让 <= 0.45）
-        if clip.gain_points.iter().any(|p| p.level <= 0.45) {
-            let mut merged_pts: Vec<GainPoint> = Vec::with_capacity(MAX_GAIN_POINTS);
-            let mut ts = BTreeSet::new();
-            for p in &gain_points {
-                ts.insert(p.time_ms);
-            }
-            for p in &clip.gain_points {
-                ts.insert(p.time_ms.min(audible_dur));
-            }
-            let sampled: Vec<GainPoint> = ts
-                .into_iter()
-                .map(|t| {
-                    let g_new = eval_gain_points_at(&gain_points, t);
-                    let g_old = eval_gain_points_at(&clip.gain_points, t);
-                    let g = if g_old <= 0.45 { g_new * g_old } else { g_new };
-                    GainPoint {
-                        time_ms: t,
-                        level: ((g * 1000.0).round() / 1000.0).clamp(0.0, 2.0),
-                    }
-                })
-                .collect();
-            if sampled.len() <= MAX_GAIN_POINTS {
-                merged_pts = sampled;
-            } else {
-                for k in 0..MAX_GAIN_POINTS {
-                    let idx = (k * (sampled.len() - 1)) / (MAX_GAIN_POINTS - 1);
-                    merged_pts.push(sampled[idx].clone());
-                }
-            }
-            gain_points = sanitize_gain_points(merged_pts, audible_dur).unwrap_or(gain_points);
-        }
+        // 仅按真实 original_music_spans 或手动深度谷值（<=0.30）幂等融合，绝不把旧对白闪避乘平方成 -16dB 深坑
+        let gain_points = apply_resolved_conflict_dips(
+            gain_points,
+            clip,
+            audible_dur,
+            &orig_music_spans,
+        );
         let (fade_in_ms, fade_out_ms, gain_points) = if seamless_bgm {
             let fi_t = project.audio_mix.bgm_fade_in_ms.unwrap_or(600).clamp(500, 800);
             let fo_t = project.audio_mix.bgm_fade_out_ms.unwrap_or(600).clamp(500, 800);
@@ -1302,6 +1488,7 @@ pub(crate) fn calibrate_a3_clips_in_place(
             None
         }
     };
+    let orig_music_spans = original_music_spans_of(project);
     let total_dur = project.total_duration_ms();
     let seamless_bgm = project.audio_mix.bgm_seamless_non_overlap == Some(true);
     let all_a3_bounds: Vec<(String, u64, u64)> = project
@@ -1346,16 +1533,14 @@ pub(crate) fn calibrate_a3_clips_in_place(
                 .stem_origin
                 .as_deref()
                 .is_some_and(|s| s.starts_with("diegetic_music"));
-            let target_bed_db = if is_diegetic {
-                (dlg_db - 5.5).clamp(-33.0, -19.0)
-            } else {
-                (dlg_db - 8.0).clamp(-35.5, -21.0)
-            };
-            let cur_bed_db = bgm_ref_db + 20.0 * (clip.volume.max(0.05) * target_a3_bus_vol).log10();
-            let delta_db = target_bed_db - cur_bed_db;
-            if delta_db.abs() > 0.6 {
-                let adj_db = delta_db.clamp(-12.0, 8.0);
-                clip.volume = ((clip.volume * 10f64.powf(adj_db / 20.0)).clamp(0.18, 1.35) * 1000.0).round() / 1000.0;
+            if let Some(v) = calibrate_clip_volume_for_bed(
+                clip.volume,
+                target_a3_bus_vol,
+                bgm_ref_db,
+                dlg_db,
+                is_diegetic,
+            ) {
+                clip.volume = v;
             }
         }
         let is_vocal_song = clip
@@ -1369,7 +1554,7 @@ pub(crate) fn calibrate_a3_clips_in_place(
         } else {
             mix_patch.music_duck_db
         };
-        let (fi_auto, fo_auto, mut gain_points) = build_bgm_envelope_curve_with_options(
+        let (fi_auto, fo_auto, gain_points) = build_bgm_envelope_curve_with_options(
             audible_dur,
             clip.start_ms,
             &background_db,
@@ -1380,35 +1565,12 @@ pub(crate) fn calibrate_a3_clips_in_place(
             is_vocal_song,
             swell_trims.as_deref(),
         );
-        if clip.gain_points.iter().any(|p| p.level <= 0.45) {
-            let mut ts = BTreeSet::new();
-            for p in &gain_points {
-                ts.insert(p.time_ms);
-            }
-            for p in &clip.gain_points {
-                ts.insert(p.time_ms.min(audible_dur));
-            }
-            let sampled: Vec<GainPoint> = ts
-                .into_iter()
-                .map(|t| {
-                    let g_new = eval_gain_points_at(&gain_points, t);
-                    let g_old = eval_gain_points_at(&clip.gain_points, t);
-                    let g = if g_old <= 0.45 { g_new * g_old } else { g_new };
-                    GainPoint {
-                        time_ms: t,
-                        level: ((g * 1000.0).round() / 1000.0).clamp(0.0, 2.0),
-                    }
-                })
-                .collect();
-            let capped = if sampled.len() <= MAX_GAIN_POINTS {
-                sampled
-            } else {
-                (0..MAX_GAIN_POINTS)
-                    .map(|k| sampled[(k * (sampled.len() - 1)) / (MAX_GAIN_POINTS - 1)].clone())
-                    .collect()
-            };
-            gain_points = sanitize_gain_points(capped, audible_dur).unwrap_or(gain_points);
-        }
+        let mut gain_points = apply_resolved_conflict_dips(
+            gain_points,
+            clip,
+            audible_dur,
+            &orig_music_spans,
+        );
         if seamless_bgm {
             let floor_lin = 10f64.powf(-project.audio_mix.bgm_floor_db.unwrap_or(-7.0).abs().clamp(2.0, 18.0) / 20.0);
             for pt in &mut gain_points {
@@ -2182,5 +2344,130 @@ mod tests {
         assert_eq!(proj.audio_mix.music_bridge_gap_ms, Some(4_500));
         assert!(proj.audio_clips[0].gain_points.is_empty());
         assert_eq!(proj.audio_clips[1].gain_points.len(), 3);
+    }
+
+    #[test]
+    fn calibrate_and_on_music_duck_enabled_eliminate_baked_speech_potholes_and_preserve_real_conflicts() {
+        use crate::editor_core::model::{
+            init_project_from_media, AnalysisSummary, AudioSceneClassification, MediaAsset,
+        };
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let make_proj = |orig_spans: Vec<(u64, u64)>| {
+            let mut proj = init_project_from_media(
+                Some("幂等校准测试".into()),
+                MediaAsset {
+                    media_id: "m1".into(),
+                    path: "/tmp/nonexistent_vid_calib.mp4".into(),
+                    duration_ms: 10_000,
+                    width: 854,
+                    height: 480,
+                    fps: 24.0,
+                    has_audio: true,
+                    size_bytes: 1024,
+                    sha256_prefix: "cccc".into(),
+                    preview: None,
+                },
+            );
+            proj.audio_mix.music_duck = true;
+            proj.audio_mix.music_duck_db = 4.8;
+            proj.audio_mix.music_release_ms = 1_200;
+            if !orig_spans.is_empty() {
+                proj.last_analysis = Some(AnalysisSummary {
+                    audio_classification: Some(AudioSceneClassification {
+                        original_music_suspected: true,
+                        original_music_spans: orig_spans,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            proj.audio_clips = vec![AudioClip {
+                clip_id: "auto_1".into(),
+                track_id: "a3".into(),
+                label: "BGM".into(),
+                path: "/tmp/nonexistent_bgm_calib.mp3".into(),
+                start_ms: 0,
+                duration_ms: 10_000,
+                source_in_ms: 0,
+                source_duration_ms: 10_000,
+                speed: 1.0,
+                volume: 0.35,
+                muted: false,
+                locked: false,
+                fade_in_ms: 200,
+                fade_out_ms: 200,
+                gain_points: vec![
+                    GainPoint { time_ms: 0, level: 0.98 },
+                    GainPoint { time_ms: 2500, level: 0.35 },
+                    GainPoint { time_ms: 5000, level: 0.35 },
+                    GainPoint { time_ms: 8000, level: 0.95 },
+                ],
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: Some("local_story_match".into()),
+                stem_origin: Some("dramatic_bgm:standoff".into()),
+                waveform_peaks: Vec::new(),
+            }];
+            proj
+        };
+
+        // Case 1: no original_music_spans -> baked speech dips disappear and second call is identical.
+        let mut p1 = make_proj(vec![]);
+        calibrate_a3_clips_in_place(&tools, &mut p1, Some(4.8));
+        assert!(
+            p1.audio_clips[0].gain_points.iter().all(|pt| pt.level > 0.45),
+            "expected no potholes <= 0.45, got {:?}",
+            p1.audio_clips[0].gain_points
+        );
+        let as_pairs = |pts: &[GainPoint]| -> Vec<(u64, f64)> {
+            pts.iter().map(|p| (p.time_ms, p.level)).collect()
+        };
+        let first_pass = as_pairs(&p1.audio_clips[0].gain_points);
+        calibrate_a3_clips_in_place(&tools, &mut p1, Some(4.8));
+        assert_eq!(as_pairs(&p1.audio_clips[0].gain_points), first_pass);
+
+        // Case 2: real original_music_spans (2000..4000) -> ~0.28 valley inside, >=0.80 outside, idempotent.
+        let mut p2 = make_proj(vec![(2000, 4000)]);
+        calibrate_a3_clips_in_place(&tools, &mut p2, Some(4.8));
+        let in_valley = eval_gain_points_at(&p2.audio_clips[0].gain_points, 3000);
+        let out_early = eval_gain_points_at(&p2.audio_clips[0].gain_points, 500);
+        let out_late = eval_gain_points_at(&p2.audio_clips[0].gain_points, 7500);
+        assert!(
+            (0.24..=0.32).contains(&in_valley),
+            "expected valley ~0.28 inside 2000..4000ms, got {in_valley}"
+        );
+        assert!(out_early >= 0.80 && out_late >= 0.80, "early={out_early}, late={out_late}");
+        calibrate_a3_clips_in_place(&tools, &mut p2, Some(4.8));
+        let in_valley_2 = eval_gain_points_at(&p2.audio_clips[0].gain_points, 3000);
+        assert!(
+            (in_valley_2 - in_valley).abs() < 1e-3,
+            "second calibration squared valley: {in_valley} -> {in_valley_2}"
+        );
+    }
+
+    #[test]
+    fn bed_volume_calibration_is_invariant_across_high_and_default_bgm_bus_volumes() {
+        let v_default = calibrate_clip_volume_for_bed(0.50, 0.46, -10.5, -22.0, false)
+            .expect("hot track at default bus should adjust");
+        let v_high = calibrate_clip_volume_for_bed(0.50, 1.10, -10.5, -22.0, false)
+            .expect("hot track at high bus should adjust");
+        assert!(v_high < 0.18, "high bus clip volume must go below old 0.18 floor, got {v_high}");
+        let eff_default = v_default * 0.46;
+        let eff_high = v_high * 1.10;
+        assert!(
+            (eff_default - eff_high).abs() < 0.005,
+            "effective gain should be invariant: default={eff_default}, high={eff_high}"
+        );
+        let resulting_bed_db = -10.5 + 20.0 * eff_high.log10();
+        assert!(
+            (resulting_bed_db - (-30.0)).abs() <= 0.3,
+            "expected bed ~ -30.0 dB, got {resulting_bed_db}"
+        );
+
+        let v_quiet = calibrate_clip_volume_for_bed(0.50, 0.46, -26.0, -18.0, false)
+            .expect("quiet track should boost");
+        assert!(v_quiet > 0.50 && v_quiet <= 1.50, "got {v_quiet}");
     }
 }

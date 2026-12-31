@@ -278,23 +278,98 @@ impl ScriptContext {
                 let n = non_silence.len();
                 let m = real_spans.len();
                 if n > 0 {
-                    let mut span_by_title: Vec<(u64, u64)> = Vec::with_capacity(n);
+                    let mut span_idx_for_ns: Vec<usize> = Vec::with_capacity(n);
+                    let mut prev_span_idx = 0usize;
                     for (k, sc) in non_silence.iter().enumerate() {
-                        let span = sc
+                        let idx = if let Some(idx) = sc
                             .scene_position
-                            .and_then(|pos| real_spans.iter().find(|v| v.0 == pos))
-                            .copied()
-                            .unwrap_or_else(|| {
-                                let idx = if n == m {
-                                    k
-                                } else if n <= 1 {
-                                    0
+                            .and_then(|pos| real_spans.iter().position(|v| v.0 == pos))
+                        {
+                            idx
+                        } else if n == m {
+                            k
+                        } else if n <= 1 {
+                            0
+                        } else {
+                            let raw_ms = total.saturating_mul(sc.position) / 10_000;
+                            let picked = real_spans
+                                .iter()
+                                .position(|&(_, s, e)| s <= raw_ms && raw_ms < e)
+                                .unwrap_or_else(|| {
+                                    real_spans
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|&(_, &(_, s, e))| {
+                                            if raw_ms < s {
+                                                s - raw_ms
+                                            } else if raw_ms >= e {
+                                                raw_ms - e
+                                            } else {
+                                                0
+                                            }
+                                        })
+                                        .map_or(0, |(i, _)| i)
+                                });
+                            picked.max(prev_span_idx)
+                        };
+                        let idx = idx.min(m - 1);
+                        prev_span_idx = idx;
+                        span_idx_for_ns.push(idx);
+                    }
+
+                    let mut ns_windows: Vec<(u64, u64)> = vec![(0, 0); n];
+                    let mut g_start = 0usize;
+                    while g_start < n {
+                        let span_idx = span_idx_for_ns[g_start];
+                        let mut g_end = g_start + 1;
+                        while g_end < n && span_idx_for_ns[g_end] == span_idx {
+                            g_end += 1;
+                        }
+                        let (_, s_ms, e_ms) = real_spans[span_idx];
+                        let p_first = non_silence[g_start].position;
+                        let p_next = non_silence.get(g_end).map_or(10_000, |s| s.position);
+                        let mut starts: Vec<u64> = Vec::with_capacity(g_end - g_start);
+                        for j in g_start..g_end {
+                            let at = if j == g_start {
+                                if j == 0 { 0 } else { s_ms }
+                            } else {
+                                let prev_start = *starts.last().unwrap();
+                                let p_span = p_next.saturating_sub(p_first);
+                                let raw_at = if p_span > 0 && non_silence[j].position > p_first {
+                                    s_ms + (e_ms.saturating_sub(s_ms))
+                                        .saturating_mul(non_silence[j].position - p_first)
+                                        / p_span
                                 } else {
-                                    (k * (m - 1) + (n - 1) / 2) / (n - 1)
+                                    s_ms + (e_ms.saturating_sub(s_ms))
+                                        .saturating_mul((j - g_start) as u64)
+                                        / ((g_end - g_start) as u64).max(1)
                                 };
-                                real_spans[idx.min(m - 1)]
-                            });
-                        span_by_title.push((span.1, span.2));
+                                let snapped = v1_cuts
+                                    .iter()
+                                    .copied()
+                                    .filter(|&cut| {
+                                        cut > prev_start.saturating_add(1_000)
+                                            && cut.saturating_add(1_000) < e_ms
+                                            && cut.abs_diff(raw_at) <= 2_500
+                                    })
+                                    .min_by_key(|&cut| cut.abs_diff(raw_at))
+                                    .unwrap_or(raw_at);
+                                snapped
+                                    .max(prev_start.saturating_add(1_000))
+                                    .min(e_ms.saturating_sub(200))
+                            };
+                            starts.push(at);
+                        }
+                        for (offset, j) in (g_start..g_end).enumerate() {
+                            let w_start = starts[offset];
+                            let w_end = if offset + 1 < starts.len() {
+                                starts[offset + 1]
+                            } else {
+                                e_ms
+                            };
+                            ns_windows[j] = (w_start, w_end);
+                        }
+                        g_start = g_end;
                     }
 
                     let mut out: Vec<(u64, &'a ScriptScene)> = Vec::new();
@@ -307,7 +382,7 @@ impl ScriptContext {
                             .as_ref()
                             .is_some_and(|d| d.music_profile == "silence");
                         if !is_silence {
-                            let (s_ms, e_ms) = span_by_title[ns_cursor];
+                            let (s_ms, e_ms) = ns_windows[ns_cursor];
                             ns_cursor += 1;
                             last_span = Some((s_ms, e_ms));
                             let mut at = s_ms;
@@ -324,7 +399,7 @@ impl ScriptContext {
                             }
                             out.push((at, sc));
                         } else if let Some((prev_s, prev_e)) = last_span {
-                            let next_ns_start = span_by_title
+                            let next_ns_start = ns_windows
                                 .get(ns_cursor)
                                 .map_or(total, |v| v.0);
                             let upper = next_ns_start.max(prev_e).min(total);
@@ -371,7 +446,7 @@ impl ScriptContext {
                         } else {
                             // Scene 0 本身是静音场：保留在 0ms，绝不丢弃
                             out.push((0, sc));
-                            last_span = Some((0, span_by_title[0].0.max(2_000)));
+                            last_span = Some((0, ns_windows[0].0.max(2_000)));
                         }
                     }
                     if !out.is_empty() {
@@ -453,6 +528,91 @@ impl ScriptContext {
 
 pub fn current(p: &ProjectFile) -> Option<&ScriptContext> {
     p.script_context.as_ref().filter(|ctx| ctx.is_codex())
+}
+
+/// 字幕重新生成或导入时，按归一化文本与时间窗口重连 `script_context.scenes[*].cue_id`，
+/// 防止新生成的 UUID 使场次字幕锚点静默悬空失效，并清理已彻底消失的死链。
+pub fn relink_cue_ids(
+    ctx: &mut ScriptContext,
+    old_subtitles: &[super::model::SubtitleCue],
+    new_subtitles: &[super::model::SubtitleCue],
+) -> usize {
+    let norm_text = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let char_overlap_ratio = |a: &str, b: &str| -> f64 {
+        if a.is_empty() || b.is_empty() {
+            return 0.0;
+        }
+        if a.contains(b) || b.contains(a) {
+            return 1.0;
+        }
+        let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+        let mut a_len = 0usize;
+        for ch in a.chars() {
+            *counts.entry(ch).or_insert(0) += 1;
+            a_len += 1;
+        }
+        let mut b_len = 0usize;
+        let mut inter = 0usize;
+        for ch in b.chars() {
+            b_len += 1;
+            if let Some(cnt) = counts.get_mut(&ch) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    inter += 1;
+                }
+            }
+        }
+        inter as f64 / a_len.min(b_len).max(1) as f64
+    };
+
+    let mut relinked = 0usize;
+    for scene in &mut ctx.scenes {
+        let Some(old_id) = scene.cue_id.as_deref() else {
+            continue;
+        };
+        if new_subtitles.iter().any(|s| s.cue_id == old_id) {
+            continue;
+        }
+        let Some(old_cue) = old_subtitles.iter().find(|s| s.cue_id == old_id) else {
+            scene.cue_id = None;
+            continue;
+        };
+        let old_norm = norm_text(&old_cue.text);
+        let exact = if !old_norm.is_empty() {
+            new_subtitles
+                .iter()
+                .filter(|c| norm_text(&c.text) == old_norm)
+                .min_by_key(|c| c.start_ms.abs_diff(old_cue.start_ms))
+        } else {
+            None
+        };
+        let matched = exact.or_else(|| {
+            new_subtitles
+                .iter()
+                .filter_map(|c| {
+                    let td = c.start_ms.abs_diff(old_cue.start_ms);
+                    if td > 8_000 {
+                        return None;
+                    }
+                    let ratio = char_overlap_ratio(&old_norm, &norm_text(&c.text));
+                    (ratio >= 0.60).then_some(((ratio * 1000.0).round() as u32, td, c))
+                })
+                .max_by_key(|&(ov, td, _)| (ov, std::cmp::Reverse(td)))
+                .map(|(_, _, c)| c)
+        });
+        if let Some(m) = matched {
+            scene.cue_id = Some(m.cue_id.clone());
+            relinked += 1;
+        } else {
+            scene.cue_id = None;
+        }
+    }
+    relinked
 }
 
 /// 精剪只取得整集摘要及当前窗口的场次。题材与表演提示不是视频证据，也不是删改授权。
@@ -969,6 +1129,101 @@ mod tests {
     }
 
     #[test]
+    fn many_beats_across_few_video_spans_distribute_proportionally_without_1s_pileup() {
+        let mut p = init_project_from_media(
+            None,
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep1.mp4".into(),
+                duration_ms: 147_529,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "a".into(),
+                preview: None,
+            },
+        );
+        let mk_clip = |id: &str, sp: i64, s: u64, e: u64| TrackClip {
+            clip_id: id.into(),
+            media_id: "m1".into(),
+            label: id.into(),
+            start_ms: s,
+            duration_ms: e - s,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            flip_horizontal: false,
+            rotation: 0,
+            cloud_ref: Some(CloudClipRef {
+                episode_id: 1,
+                episode_number: 1,
+                draft_id: id.into(),
+                take_id: id.into(),
+                media_id: None,
+                scene_position: sp,
+                position: 0,
+                sha256: None,
+                ..Default::default()
+            }),
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
+        };
+        p.tracks = vec![Track {
+            track_id: "v1".into(),
+            kind: "video".into(),
+            name: "V1".into(),
+            locked: false,
+            muted: false,
+            volume: 1.0,
+            clips: vec![
+                mk_clip("c0", 0, 0, 59_773),
+                mk_clip("c1", 2, 59_773, 147_529),
+            ],
+        }];
+        let positions = [0, 847, 2134, 3065, 4178, 5316, 6306, 7457, 8214, 8829];
+        let ctx = ScriptContext {
+            source_name: "ep1".into(),
+            analysis_source: "codex".into(),
+            episode_arc: "arc".into(),
+            edit_genre: "drama".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装".into(),
+            era: "大雍".into(),
+            style: "写实".into(),
+            tone: "肃杀".into(),
+            palette: "弦乐".into(),
+            synopsis: "syn".into(),
+            pace: "fast".into(),
+            characters: vec!["萧承渊".into()],
+            cast: vec![],
+            scenes: positions
+                .iter()
+                .enumerate()
+                .map(|(i, &pos)| scene(&format!("场{i}"), pos, "standoff", 75))
+                .collect(),
+        };
+        let anchors = ctx.anchors(&p);
+        assert_eq!(anchors.len(), 10);
+        assert_eq!(anchors[4].0, 59_773, "anchors: {:?}", anchors.iter().map(|a| a.0).collect::<Vec<_>>());
+        for w in anchors.windows(2) {
+            assert!(
+                w[1].0.saturating_sub(w[0].0) >= 5_000,
+                "scene gap too small: {} -> {}",
+                w[0].0,
+                w[1].0
+            );
+        }
+    }
+
+    #[test]
     fn cloud_analysis_source_validates_applies_and_powers_current_context() {
         let mut p = init_project_from_media(
             None,
@@ -1010,5 +1265,47 @@ mod tests {
         ctx.analysis_source = "legacy".into();
         assert!(!ctx.is_codex());
         assert!(ctx.validate().is_err());
+    }
+
+    #[test]
+    fn relink_cue_ids_preserves_anchors_across_subtitle_replacement_and_clears_orphans() {
+        use crate::editor_core::model::SubtitleCue;
+        let mk_sub = |id: &str, s: u64, e: u64, text: &str| SubtitleCue {
+            cue_id: id.into(),
+            start_ms: s,
+            end_ms: e,
+            text: text.into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        };
+        let old_subs = vec![
+            mk_sub("old-1", 10_000, 12_000, "臣乃奉陛下旨意而来！"),
+            mk_sub("old-2", 40_000, 42_000, "请陛下称孤为太子殿下"),
+            mk_sub("old-3", 70_000, 72_000, "这句已经删掉了"),
+        ];
+        let new_subs = vec![
+            mk_sub("new-1", 10_300, 12_200, "臣乃奉陛下旨意而来"),
+            mk_sub("new-2", 40_500, 42_400, "请陛下，称孤为太子！"),
+        ];
+        let mut s0 = scene("场0", 0, "ambush", 70);
+        s0.cue_id = Some("old-1".into());
+        let mut s1 = scene("场1", 2500, "standoff", 75);
+        s1.cue_id = Some("old-2".into());
+        let mut s2 = scene("场2", 5000, "reversal", 80);
+        s2.cue_id = Some("old-3".into());
+        let mut s3 = scene("场3", 7500, "epic", 90);
+        s3.cue_id = Some("already-dead".into());
+        let mut ctx = ScriptContext {
+            analysis_source: "codex".into(),
+            scenes: vec![s0, s1, s2, s3],
+            ..Default::default()
+        };
+        let relinked = relink_cue_ids(&mut ctx, &old_subs, &new_subs);
+        assert_eq!(relinked, 2);
+        assert_eq!(ctx.scenes[0].cue_id.as_deref(), Some("new-1"));
+        assert_eq!(ctx.scenes[1].cue_id.as_deref(), Some("new-2"));
+        assert_eq!(ctx.scenes[2].cue_id, None);
+        assert_eq!(ctx.scenes[3].cue_id, None);
     }
 }

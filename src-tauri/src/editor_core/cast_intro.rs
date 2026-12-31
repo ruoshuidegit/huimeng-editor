@@ -375,6 +375,23 @@ fn overlay_norm_rect(p: &ProjectFile, item: &OverlayItem) -> Option<Bounds> {
     ])
 }
 
+fn append_existing_overlay_obstacles(
+    p: &ProjectFile,
+    at: &impl Fn(u64) -> u64,
+    from: u64,
+    to: u64,
+    obstacles: &mut Vec<Bounds>,
+) {
+    for ov in p.overlays.iter().filter(|ov| {
+        let (ov_s, ov_e) = (at(ov.start_ms), at(ov.end_ms));
+        ov_s < to && from < ov_e
+    }) {
+        if let Some(rect) = overlay_norm_rect(p, ov) {
+            obstacles.push(rect);
+        }
+    }
+}
+
 pub(super) fn plan(
     p: &ProjectFile,
     plan: &SmartPlan,
@@ -498,7 +515,7 @@ pub(super) fn plan(
                                 break;
                             }
                             *count += 1;
-                            let obstacles =
+                            let mut obstacles =
                                 match intro_faces::inspect(tools, p, track, from, to, s, grounded) {
                                     Ok(regions) => regions,
                                     Err(why) => {
@@ -506,6 +523,7 @@ pub(super) fn plan(
                                         continue;
                                     }
                                 };
+                            append_existing_overlay_obstacles(p, &at, from, to, &mut obstacles);
                             let Some(base) = card(p, &s.name, start, end) else {
                                 continue;
                             };
@@ -630,8 +648,9 @@ pub(super) fn plan(
                     else {
                         continue;
                     };
-                    let (obstacles, detected_face) =
+                    let (mut obstacles, detected_face) =
                         intro_faces::collect_obstacles(tools, p, track, from, to);
+                    append_existing_overlay_obstacles(p, &at, from, to, &mut obstacles);
                     let face_hint = detected_face.unwrap_or([350, 200, 650, 600]);
                     let Some(base) = card(p, name, start, end) else {
                         continue;
@@ -1038,14 +1057,7 @@ pub(super) fn plan_scene_cards(
                         obstacles.push(rect);
                     }
                 }
-                for ov in p.overlays.iter().filter(|ov| {
-                    let (ov_s, ov_e) = (at(ov.start_ms), at(ov.end_ms));
-                    ov_s < o_to && o_from < ov_e
-                }) {
-                    if let Some(rect) = overlay_norm_rect(p, ov) {
-                        obstacles.push(rect);
-                    }
-                }
+                append_existing_overlay_obstacles(p, &at, o_from, o_to, &mut obstacles);
                 let base = build_scene_card_item(p, idx, &loc, &time_label, &subtitle, s, e)?;
                 place_scene_card(p, base, &obstacles)
             };
@@ -1834,5 +1846,32 @@ mod tests {
         let (intros_s, _) = plan(&p_short, &smart_short, &strategy, &proj_short, |t| t, vec![], &tools);
         assert_eq!(intros_s.len(), 1);
         assert!(intros_s[0].output_end_ms - intros_s[0].output_start_ms >= 400);
+    }
+
+    #[test]
+    fn character_intro_placement_avoids_existing_overlapping_plot_caption() {
+        let mut p = sample();
+        p.width = 854;
+        p.height = 480;
+        p.aspect_ratio = "16:9".into();
+        let mut existing =
+            build_scene_card_item(&p, 0, "永安崇德殿", "日 内", "", 0, 2500).unwrap();
+        existing.anchor = Anchor::MiddleLeft;
+        let existing_rect = overlay_norm_rect(&p, &existing).unwrap();
+        p.overlays.push(existing);
+
+        let mut obstacles = Vec::new();
+        append_existing_overlay_obstacles(&p, &|t| t, 0, 2000, &mut obstacles);
+        assert!(!obstacles.is_empty());
+
+        let base = card(&p, "阿林", 0, 2000).unwrap();
+        // Face on left causes MiddleLeft to be attempted first; must dodge existing plot_caption.
+        let placed = place(&p, base, [150, 200, 350, 600], &obstacles)
+            .expect("should find non-overlapping anchor");
+        let placed_rect = overlay_norm_rect(&p, &placed).unwrap();
+        assert!(
+            !intro_faces::overlaps(placed_rect, existing_rect),
+            "placed intro {placed_rect:?} overlapped existing plot_caption {existing_rect:?}"
+        );
     }
 }
