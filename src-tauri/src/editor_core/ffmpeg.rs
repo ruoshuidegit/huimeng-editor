@@ -1610,11 +1610,7 @@ pub fn extract_project_light_audio(
         let src_end = (clip.source_in_ms + clip.source_used_ms()) as f64 / 1000.0;
         let speed = clip.speed.clamp(0.25, 4.0);
         if asset.has_audio {
-            let tempo = if (speed - 1.0).abs() > 0.001 {
-                format!(",atempo={speed:.4}")
-            } else {
-                String::new()
-            };
+            let tempo = super::render::format_atempo_chain(speed);
             let timing = clip_audio_timing(&ordered_clips, i);
             filters.push(format!(
                 "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono{timing}[a{i}]"
@@ -1726,18 +1722,29 @@ pub fn parse_srt(
         if end_ms <= start_ms {
             continue;
         }
-        let text = lines[pos + 1..].join(" ").trim().to_string();
-        if text.is_empty() {
+        let raw_text = lines[pos + 1..].join(" ").trim().to_string();
+        if raw_text.is_empty() {
             continue;
         }
+        let (clean, inferred_role, speaker) = super::subtitles::clean_dialogue_text(&raw_text);
+        let text = if clean.is_empty() {
+            raw_text.clone()
+        } else {
+            clean
+        };
+        let role = if inferred_role != "dialogue" {
+            inferred_role.to_string()
+        } else {
+            super::styles::subtitle_role(&raw_text).to_string()
+        };
         let typo_hint = detect_typo_in_text(&text, glossary_terms);
         cues.push(SubtitleCue {
             cue_id: stable_uuid(project_id, &format!("srt:{idx}:{start_ms}:{end_ms}")),
             start_ms,
             end_ms,
-            role: super::styles::subtitle_role(&text).to_string(),
+            role,
             text,
-            speaker: None,
+            speaker,
             typo_hint,
         });
     }
@@ -1953,6 +1960,11 @@ mod tests {
         assert_eq!(hint.wrong_term, "小棉奥");
         assert_eq!(hint.suggested_term, "小棉袄");
         assert!(cues[1].typo_hint.is_none());
+
+        let srt_spk = "1\n00:00:00,500 --> 00:00:02,000\n高照（冷笑）：你们凭什么！\n";
+        let spk_cues = parse_srt("p1", srt_spk, &[]).unwrap();
+        assert_eq!(spk_cues[0].speaker.as_deref(), Some("高照"));
+        assert_eq!(spk_cues[0].text, "你们凭什么！");
     }
 
     #[test]
@@ -1971,6 +1983,35 @@ mod tests {
         assert!((peaks[2] - 0.5).abs() < 1e-4);
         assert!((peaks[3] - 0.04).abs() < 1e-4);
         assert!(compute_waveform_peaks(&[], 160).is_empty());
+    }
+
+    #[test]
+    fn extract_project_light_audio_supports_slow_motion_below_half_speed() {
+        let Ok(tools) = resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src_mp4 = dir.path().join("slow_src.mp4");
+        let st = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=160x90:r=24:d=1.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-ar", "48000", "-shortest",
+            ])
+            .arg(&src_mp4)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let asset = probe_media(&tools, &src_mp4).unwrap();
+        let mut p = super::super::model::init_project_from_media(Some("慢放音频".into()), asset);
+        p.tracks[0].clips[0].speed = 0.35;
+        p.tracks[0].clips[0].duration_ms = 2_000;
+        let out_mp3 = dir.path().join("light.mp3");
+        extract_project_light_audio(&tools, &p, &out_mp3).unwrap();
+        assert!(out_mp3.is_file() && fs::metadata(&out_mp3).unwrap().len() > 0);
     }
 
     #[test]

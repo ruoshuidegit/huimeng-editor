@@ -4420,7 +4420,10 @@ async fn cloud_pull_episodes_at(
                         &[],
                     );
                     if !cues.is_empty() {
-                        project.subtitles = cues;
+                        let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
+                if let Some(ctx) = project.script_context.as_mut() {
+                    super::script_context::relink_cue_ids(ctx, &old_subtitles, &project.subtitles);
+                }
                         project.packaging.subtitle_enabled = true;
                     }
                     project
@@ -4766,7 +4769,10 @@ async fn cloud_pull_episodes_at(
                             &[],
                         );
                         if !cues.is_empty() {
-                            project.subtitles = cues;
+                            let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
+                if let Some(ctx) = project.script_context.as_mut() {
+                    super::script_context::relink_cue_ids(ctx, &old_subtitles, &project.subtitles);
+                }
                             project.packaging.subtitle_enabled = true;
                         }
                         project
@@ -5516,7 +5522,10 @@ async fn cloud_sync_project_episodes_inner(
             .map_err(|e| EditorError::io_error(format!("同步云端字幕异常: {e}")))?;
             if !cues.is_empty() {
                 ensure_snapshot(&mut project, &mut snapshot_taken);
-                project.subtitles = cues;
+                let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
+                if let Some(ctx) = project.script_context.as_mut() {
+                    super::script_context::relink_cue_ids(ctx, &old_subtitles, &project.subtitles);
+                }
                 project.packaging.subtitle_enabled = true;
                 updated_subtitles = true;
             }

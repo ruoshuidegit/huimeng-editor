@@ -302,18 +302,21 @@ pub fn detect_silent_mouth_suspects(
             ])
             .output()
             .ok();
-        let (Some(v_out), Some(a_out)) = (v_out, a_out) else {
+        let (Some(v_out), a_out) = (v_out, a_out) else {
             continue;
         };
         let frame_bytes = W * H;
-        if !v_out.status.success() || !a_out.status.success() || v_out.stdout.len() < frame_bytes * 2 {
+        if !v_out.status.success() || v_out.stdout.len() < frame_bytes * 2 {
             continue;
         }
-        let pcm: Vec<f32> = a_out
-            .stdout
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+        let pcm: Vec<f32> = if let Some(ref ao) = a_out.filter(|o| o.status.success()) {
+            ao.stdout
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let n_frames = v_out.stdout.len() / frame_bytes;
         let fx = box_pm[0] as f32 / 1000.0;
         let fy = box_pm[1] as f32 / 1000.0;
@@ -372,6 +375,7 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
     let mut clips = track.clips.clone();
     clips.sort_by_key(|c| c.start_ms);
     let total_dur = project.total_duration_ms();
+    let mut seen_cuts: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
     for clip in &clips {
         let clip_start = clip.start_ms;
         let clip_end = clip.end_ms();
@@ -379,7 +383,10 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
             if cue.end_ms <= cue.start_ms {
                 continue;
             }
-            if cue.start_ms < clip_start && clip_start < cue.end_ms {
+            if cue.start_ms < clip_start
+                && clip_start < cue.end_ms
+                && seen_cuts.insert((cue.cue_id.clone(), clip_start))
+            {
                 issues.push(Issue::new(
                     "word_boundary_cut",
                     clip_start,
@@ -388,7 +395,10 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
                     false,
                 ));
             }
-            if cue.start_ms < clip_end && clip_end < cue.end_ms {
+            if cue.start_ms < clip_end
+                && clip_end < cue.end_ms
+                && seen_cuts.insert((cue.cue_id.clone(), clip_end))
+            {
                 issues.push(Issue::new(
                     "word_boundary_cut",
                     clip_end,
@@ -399,7 +409,7 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
             }
             if clip_start > 0 && cue.start_ms >= clip_start && cue.start_ms - clip_start < 50 && cue.end_ms <= clip_end {
                 issues.push(Issue::new(
-                    "word_boundary_margin",
+                    "word_boundary_tight",
                     clip_start,
                     cue.start_ms,
                     format!("入点距字幕「{}」首字不足 50ms", cue.text.chars().take(12).collect::<String>()),
@@ -408,7 +418,7 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
             }
             if clip_end < total_dur && cue.end_ms <= clip_end && clip_end - cue.end_ms < 80 && cue.start_ms >= clip_start {
                 issues.push(Issue::new(
-                    "word_boundary_margin",
+                    "word_boundary_tight",
                     cue.end_ms,
                     clip_end,
                     format!("出点距字幕「{}」末字不足 80ms", cue.text.chars().take(12).collect::<String>()),
@@ -739,12 +749,15 @@ pub(super) fn scan(
     for shot in &mut audit.shots {
         shot.dialogue = dialogue.iter().any(|&s| overlaps(shot, s));
         if !audit.from_plan {
-            if let Some(track) = project.and_then(ProjectFile::primary_video_track) {
-                shot.retimed = track.clips.iter().any(|c| {
-                    (c.speed != 1. || c.media_id.starts_with("speed_"))
-                        && c.start_ms < shot.end_ms
-                        && shot.start_ms < c.end_ms()
-                });
+            if let Some(proj) = project {
+                if let Some(track) = proj.primary_video_track() {
+                    shot.retimed = track.clips.iter().any(|c| {
+                        (c.speed != 1. || c.media_id.starts_with("speed_"))
+                            && proj
+                                .shift_interval_for_time_jumps(c.start_ms, c.end_ms())
+                                .is_some_and(|(s, e)| s < shot.end_ms && shot.start_ms < e)
+                    });
+                }
             }
         }
     }
@@ -1034,7 +1047,23 @@ mod tests {
             typo_hint: None,
         });
         let issues = audit_subtitle_cut_boundaries(&p);
-        assert!(issues.iter().any(|i| i.kind == "word_boundary_cut" && i.start_ms == 1000));
+        let cut_hits: Vec<_> = issues
+            .iter()
+            .filter(|i| i.kind == "word_boundary_cut" && i.start_ms == 1000)
+            .collect();
+        assert_eq!(cut_hits.len(), 1, "internal cut must be deduped: {issues:?}");
+        p.subtitles.push(SubtitleCue {
+            cue_id: "tight_in".into(),
+            start_ms: 1020,
+            end_ms: 1500,
+            text: "紧贴入点".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        let issues2 = audit_subtitle_cut_boundaries(&p);
+        assert!(issues2.iter().any(|i| i.kind == "word_boundary_tight" && i.start_ms == 1000));
+        assert!(!issues2.iter().any(|i| i.kind == "word_boundary_margin"));
 
         let raw = vec![
             Issue::new("black_frame", 1000, 1500, "计划内闪黑", false),

@@ -257,6 +257,30 @@ struct CutCandidate {
     ai_suggested: bool,
 }
 
+fn local_50ms_floors(
+    energy_50ms: &[(u64, f64)],
+    voice_spans: &[(u64, u64)],
+    fallback_floor: f64,
+) -> Vec<f64> {
+    let mut floors = vec![fallback_floor; energy_50ms.len()];
+    let mut win = Vec::with_capacity(121);
+    for (i, out) in floors.iter_mut().enumerate() {
+        let lo = i.saturating_sub(60);
+        let hi = (i + 61).min(energy_50ms.len());
+        win.clear();
+        for &(t, db) in &energy_50ms[lo..hi] {
+            if !voice_spans.iter().any(|&(a, b)| t < b && t.saturating_add(50) > a) {
+                win.push(db.max(-65.0));
+            }
+        }
+        if win.len() >= 4 {
+            win.sort_by(|a, b| a.total_cmp(b));
+            *out = win[win.len() / 4];
+        }
+    }
+    floors
+}
+
 fn bin_is_active(bin: &TimelineAcousticBin) -> bool {
     bin.db > -36.0 && bin.db > bin.floor_db + 8.0
 }
@@ -294,7 +318,7 @@ fn snap_cut_to_quiet_boundary(
         })
     };
     if snap_right {
-        for _ in 0..5 {
+        for _ in 0..12 {
             if cut_end <= cut_start || !has_active_near(cut_end) {
                 break;
             }
@@ -302,14 +326,17 @@ fn snap_cut_to_quiet_boundary(
         }
     }
     if snap_left {
-        for _ in 0..5 {
+        for _ in 0..12 {
             if cut_end <= cut_start || !has_active_near(cut_start) {
                 break;
             }
             cut_start = cut_start.saturating_add(50);
         }
     }
-    if cut_end <= cut_start {
+    if cut_end <= cut_start
+        || (snap_right && has_active_near(cut_end))
+        || (snap_left && has_active_near(cut_start))
+    {
         return None;
     }
     let sfx_spans = merge_intervals(
@@ -523,14 +550,19 @@ fn collect_aggressive_acoustics(
                     continue;
                 };
                 let rate = clip.speed.max(0.1);
+                let local_floors = local_50ms_floors(
+                    &profile.energy_50ms,
+                    &profile.voice_spans,
+                    profile.noise_floor_db,
+                );
                 let mut clip_bins = Vec::with_capacity(profile.energy_50ms.len());
-                for (off_ms, db) in profile.energy_50ms {
+                for (bin_idx, (off_ms, db)) in profile.energy_50ms.into_iter().enumerate() {
                     let at_ms = clip.start_ms + (off_ms as f64 / rate).round() as u64;
                     if at_ms < clip.end_ms() {
                         clip_bins.push(TimelineAcousticBin {
                             at_ms,
                             db,
-                            floor_db: profile.noise_floor_db,
+                            floor_db: local_floors[bin_idx],
                         });
                     }
                 }
@@ -589,14 +621,19 @@ fn collect_aggressive_acoustics(
                 continue;
             };
             let rate = c.speed.max(0.1);
+            let local_floors = local_50ms_floors(
+                &profile.energy_50ms,
+                &profile.voice_spans,
+                profile.noise_floor_db,
+            );
             let mut clip_bins = Vec::with_capacity(profile.energy_50ms.len());
-            for (off_ms, db) in profile.energy_50ms {
+            for (bin_idx, (off_ms, db)) in profile.energy_50ms.into_iter().enumerate() {
                 let at_ms = c.start_ms + (off_ms as f64 / rate).round() as u64;
                 if at_ms < c.end_ms() {
                     clip_bins.push(TimelineAcousticBin {
                         at_ms,
                         db,
-                        floor_db: profile.noise_floor_db,
+                        floor_db: local_floors[bin_idx],
                     });
                 }
             }
@@ -625,6 +662,7 @@ fn collect_aggressive_acoustics(
             );
             dialogue_vad.extend(d_vad);
             hard_speech_vad.extend(h_vad);
+            energy_bins.extend(clip_bins);
         }
     }
     energy_bins.sort_by_key(|b| b.at_ms);
@@ -645,6 +683,49 @@ fn collect_aggressive_acoustics(
             && clip.volume > 0.001
             && clip.duration_ms > 0
         {
+            if clip.stem_origin.as_deref() == Some("separated") {
+                if clip.track_id == "a5" {
+                    let path = Path::new(&clip.path);
+                    if path.is_file() {
+                        if let Ok(profile) = super::dialogue::scan_voice_and_energy_50ms(
+                            tools,
+                            path,
+                            clip.source_in_ms,
+                            clip.effective_source_duration_ms(),
+                        ) {
+                            let local_floors = local_50ms_floors(
+                                &profile.energy_50ms,
+                                &profile.voice_spans,
+                                profile.noise_floor_db,
+                            );
+                            let rate = clip.speed.max(0.1);
+                            let c_end = clip.end_ms();
+                            for (bin_idx, (off_ms, db)) in
+                                profile.energy_50ms.into_iter().enumerate()
+                            {
+                                let at_ms =
+                                    clip.start_ms + (off_ms as f64 / rate).round() as u64;
+                                if at_ms >= c_end {
+                                    break;
+                                }
+                                let bin = TimelineAcousticBin {
+                                    at_ms,
+                                    db,
+                                    floor_db: local_floors[bin_idx],
+                                };
+                                if bin_is_sharp_sfx(&bin) {
+                                    let s = at_ms.saturating_sub(100).max(clip.start_ms);
+                                    let e = at_ms.saturating_add(150).min(c_end);
+                                    if e > s {
+                                        anchors.push((s, e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             anchors.push((clip.start_ms, clip.end_ms()));
         }
     }
@@ -1116,10 +1197,37 @@ fn safe_removals(
         }
         for (win_idx, w) in clips.iter().enumerate() {
             if overlaps(a, b, w.start, w.end) {
+                let mut cs = a.max(w.start);
+                let mut ce = b.min(w.end);
+                if cs > w.start && cs - w.start < 100 {
+                    if !overlaps_speech(project, w.start, cs)
+                        && !has_speech(w.start, cs)
+                        && !has_dub(w.start, cs)
+                        && !has_locked_audio(w.start, cs)
+                    {
+                        cs = w.start;
+                    } else {
+                        continue;
+                    }
+                }
+                if ce < w.end && w.end - ce < 100 {
+                    if !overlaps_speech(project, ce, w.end)
+                        && !has_speech(ce, w.end)
+                        && !has_dub(ce, w.end)
+                        && !has_locked_audio(ce, w.end)
+                    {
+                        ce = w.end;
+                    } else {
+                        continue;
+                    }
+                }
+                if ce <= cs {
+                    continue;
+                }
                 candidates.push(CutCandidate {
                     win_idx,
-                    start_ms: a.max(w.start),
-                    end_ms: b.min(w.end),
+                    start_ms: cs,
+                    end_ms: ce,
                     tier: CutTier::Waste,
                     reason: item.message.clone(),
                     ai_suggested: false,
@@ -1348,7 +1456,10 @@ fn safe_removals(
                 keep_start = keep_start.saturating_sub(rem).max(w.start);
             }
             let min_trim = pacing.min_dialogue_trim_ms;
-            if keep_start.saturating_sub(w.start) >= min_trim && !has_speech(w.start, keep_start) {
+            if !pacing.preserve_scene_pause
+                && keep_start.saturating_sub(w.start) >= min_trim
+                && !has_speech(w.start, keep_start)
+            {
                 if let Some((cs, ce)) = snap_cut_to_quiet_boundary(
                     w.start,
                     keep_start,
@@ -1371,7 +1482,8 @@ fn safe_removals(
                     }
                 }
             }
-            if !is_last_clip
+            if !pacing.preserve_scene_pause
+                && !is_last_clip
                 && w.end.saturating_sub(keep_end) >= min_trim
                 && !has_speech(keep_end, w.end)
             {
@@ -1856,6 +1968,50 @@ fn safe_removals(
         }
         merged = adjusted;
         warnings.push("激进模式已保留至少 1 个主画面镜头".into());
+    }
+    // 兜底守卫：剔除任何会在窗口内遗留 < 40ms 碎片的移除段，防止下游 join_unchanged 报 400。
+    for _ in 0..8 {
+        let mut stub: Option<(u64, u64, u64, u64)> = None;
+        'scan: for w in clips {
+            let mut pos = w.start;
+            for &(a, b) in &merged {
+                if !overlaps(a, b, w.start, w.end) {
+                    continue;
+                }
+                let ca = a.max(w.start);
+                if ca > pos && ca - pos < 40 {
+                    stub = Some((w.start, w.end, pos, ca));
+                    break 'scan;
+                }
+                pos = pos.max(b.min(w.end));
+            }
+            if w.end > pos && w.end - pos < 40 {
+                stub = Some((w.start, w.end, pos, w.end));
+                break 'scan;
+            }
+        }
+        let Some((ws, we, ss, se)) = stub else {
+            break;
+        };
+        let mut next = Vec::with_capacity(merged.len());
+        let mut changed = false;
+        for (a, b) in merged {
+            if overlaps(a, b, ws, we) && (a.max(ws) == se || b.min(we) == ss) {
+                changed = true;
+                if a < ws {
+                    next.push((a, ws));
+                }
+                if b > we {
+                    next.push((we, b));
+                }
+            } else {
+                next.push((a, b));
+            }
+        }
+        merged = next;
+        if !changed {
+            break;
+        }
     }
     let removals = merged
         .into_iter()
@@ -4220,5 +4376,196 @@ mod tests {
         // 4. Transient centered so neither quiet side survives.
         let r4 = snap_cut_to_quiet_boundary(88_650, 88_850, true, true, true, &bins);
         assert!(r4.is_none(), "expected None when SFX consumes entire gap, got {r4:?}");
+    }
+
+    #[test]
+    fn snap_cut_rejects_boundary_still_inside_active_speech_after_backoff() {
+        // 800ms continuous active speech (exceeds 600ms backoff limit) followed by 600ms silence.
+        let bins: Vec<TimelineAcousticBin> = (0..28)
+            .map(|i| {
+                let t = i * 50;
+                TimelineAcousticBin {
+                    at_ms: t,
+                    db: if t < 800 { -18.0 } else { -50.0 },
+                    floor_db: -52.0,
+                }
+            })
+            .collect();
+        // Tail trim snapping left starts at 0ms (deep inside 800ms speech): must reject rather than cut mid-speech.
+        assert!(
+            snap_cut_to_quiet_boundary(0, 1_400, true, false, true, &bins).is_none(),
+            "must reject cut whose snapped left boundary stays inside active speech"
+        );
+        // Same if right edge stays inside >600ms active speech.
+        let bins_r: Vec<TimelineAcousticBin> = (0..28)
+            .map(|i| {
+                let t = i * 50;
+                TimelineAcousticBin {
+                    at_ms: t,
+                    db: if t >= 600 { -18.0 } else { -50.0 },
+                    floor_db: -52.0,
+                }
+            })
+            .collect();
+        assert!(
+            snap_cut_to_quiet_boundary(0, 1_400, false, true, true, &bins_r).is_none(),
+            "must reject cut whose snapped right boundary stays inside active speech"
+        );
+    }
+
+    #[test]
+    fn aggressive_ignores_separated_a5_full_span_anchor_and_respects_preserve_scene_pause() {
+        use super::super::script_context::{SceneDirection, ScriptScene};
+        use super::super::model::AudioClip;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = multi_clip_project(dir.path(), &[4_000, 4_000]);
+        p.subtitles = vec![SubtitleCue {
+            cue_id: "s1".into(),
+            start_ms: 1_200,
+            end_ms: 2_200,
+            text: "这是一句台词".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        }];
+        // Add full-episode MRX separated a5 clip: collect_aggressive_acoustics must NOT treat it as full anchor.
+        p.audio_clips.push(AudioClip {
+            clip_id: "sep_a5".into(),
+            track_id: "a5".into(),
+            label: "分离环境音效 (本地 MRX)".into(),
+            path: "/tmp/nonexistent_sep_sfx.wav".into(),
+            start_ms: 0,
+            duration_ms: 8_000,
+            source_in_ms: 0,
+            source_duration_ms: 8_000,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: Some("local_mrx_onnx".into()),
+            stem_origin: Some("separated".into()),
+            waveform_peaks: vec![],
+        });
+        let tools = super::super::ffmpeg::FfmpegTools {
+            ffmpeg_bin: "ffmpeg".into(),
+            ffprobe_bin: "ffprobe".into(),
+            encoder: "libx264".into(),
+        };
+        let acoustics = collect_aggressive_acoustics(&p, &tools);
+        assert!(
+            !acoustics.ctx.audio_anchors.iter().any(|&(a, b)| a == 0 && b >= 7_500),
+            "separated a5 stem must not produce a full-episode anchor: {:?}",
+            acoustics.ctx.audio_anchors
+        );
+
+        // Preserve-scene-pause dialogue shot must NOT have its head or tail silence tightened in Tier 3.
+        let mut sc = super::super::script_analysis::tests::example(&p);
+        sc.scenes = vec![ScriptScene {
+            title: "留白场".into(),
+            mood: "悲伤".into(),
+            position: 0,
+            cue_id: None,
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: "留白".into(),
+                intent: "余韵".into(),
+                pace: "calm".into(),
+                edit_hint: "保留".into(),
+                preserve_pause: true,
+                music_profile: "silence".into(),
+                intensity: 0,
+                music_reason: "留白".into(),
+                ..Default::default()
+            }),
+        }];
+        p.script_context = Some(sc);
+        assert!(super::super::script_context::current(&p).is_some());
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let wp = windows(&p, &agg, &[(1_200, 2_200)]).unwrap();
+        assert!(resolve_window_pacing(&p, &wp, 0).preserve_scene_pause);
+        let rev = Review {
+            story: "留白保护".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "对白"), op(1, "尾镜")],
+        };
+        let (cuts, _) = safe_removals(&p, &agg, &wp, &rev, &[(1_200, 2_200)], &[None, None], &acoustics.ctx);
+        assert!(
+            !cuts.iter().any(|c| overlaps(c.start_ms, c.end_ms, 0, 4_000)),
+            "preserve_scene_pause must protect dialogue head/tail silence: {cuts:?}"
+        );
+    }
+
+    #[test]
+    fn aggressive_waste_edge_stub_never_produces_sub_40ms_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = multi_clip_project(dir.path(), &[3_000, 3_000]);
+        p.findings = vec![super::super::model::AuditFinding {
+            finding_id: "f1".into(),
+            kind: super::super::model::FindingKind::LeadingSilence,
+            start_ms: 25,
+            end_ms: 900,
+            in_speech: false,
+            safe_to_trim: true,
+            confidence: 0.95,
+            message: "片头静音".into(),
+            suggested_action: "trim".into(),
+        }];
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let op = |index, action: &str| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause: false,
+            reason: "测试".into(),
+            action_ms: -1,
+            preset: "auto".into(),
+        };
+        let wp = windows(&p, &agg, &[]).unwrap();
+        let rev = Review {
+            story: "废片边缘".into(),
+            appearances: vec![],
+            remove: vec![0],
+            aggressive_remove_shots: vec![],
+            aggressive_trim_shots: vec![],
+            shots: vec![op(0, "静音头"), op(1, "后续")],
+        };
+        let (cuts, _) = safe_removals(&p, &agg, &wp, &rev, &[], &[None, None], &AggressiveContext::default());
+        assert!(
+            cuts.iter().any(|c| c.start_ms == 0 && c.end_ms >= 900),
+            "25ms left edge stub should snap to window start 0: {cuts:?}"
+        );
+        let kept = kept_windows(&wp, &cuts);
+        for (_, kw) in &kept {
+            assert!(
+                kw.end - kw.start >= 40,
+                "kept window must never be < 40ms: {kept:?}"
+            );
+        }
     }
 }

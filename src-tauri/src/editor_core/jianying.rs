@@ -113,6 +113,46 @@ fn push_layers(tracks: &mut Vec<serde_json::Value>, id: &str, kind: &str, segmen
     }
 }
 
+// 同一角色的音频片段重叠（如配乐交叉淡化或 SFX 叠加）也必须分轨，避免剪映截断重叠部分。
+fn push_audio_lanes(
+    tracks: &mut Vec<serde_json::Value>,
+    id: &str,
+    role_key: &str,
+    segments: &[serde_json::Value],
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let mut lanes: Vec<(u64, Vec<&serde_json::Value>)> = vec![];
+    let mut ordered = segments.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|s| s["target_timerange"]["start"].as_u64());
+    for seg in ordered {
+        let range = &seg["target_timerange"];
+        let start = range["start"].as_u64().unwrap_or_default();
+        let end = start.saturating_add(range["duration"].as_u64().unwrap_or_default());
+        if let Some(lane) = lanes.iter_mut().find(|l| l.0 <= start) {
+            lane.0 = end;
+            lane.1.push(seg);
+        } else {
+            lanes.push((end, vec![seg]));
+        }
+    }
+    for (i, (_, items)) in lanes.into_iter().enumerate() {
+        let track_key = if i == 0 {
+            format!("jy:track:{role_key}")
+        } else {
+            format!("jy:track:{role_key}:{i}")
+        };
+        tracks.push(json!({
+            "id": stable_uuid(id, &track_key),
+            "type": "audio",
+            "attribute": 0,
+            "flag": 0,
+            "segments": items
+        }));
+    }
+}
+
 fn canvas_px_to_jianying_transform(
     x_px: i32,
     y_px: i32,
@@ -263,16 +303,25 @@ pub fn export_with_styles(
 
     // 剪映会按整帧分别截断每个变速片段的声音，原生保调还会丢掉片尾采样。
     // 连续原声轨沿用慧梦 A1 的采样时钟。视频按片段保留素材和速度控件，避免两份声音叠加。
-    let needs_stem = ordered_clips.len() > 1 && ordered_clips.iter().any(|clip| {
-        clip.media_id.starts_with("speed_") || (clip.speed != 1. && clip.source_used_ms() >= 100)
-    });
+    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
+    let has_ducked_dub = !a1_muted
+        && project.audio_mix.duck_original_on_dub
+        && project
+            .audio_clips
+            .iter()
+            .any(|c| c.track_id == "a2" && !c.muted && c.duration_ms > 0 && c.volume > 0.001);
+    let needs_stem = has_ducked_dub
+        || (ordered_clips.len() > 1
+            && ordered_clips.iter().any(|clip| {
+                clip.media_id.starts_with("speed_")
+                    || (clip.speed != 1. && clip.source_used_ms() >= 100)
+            }));
     let original_path = audio_res_dir.join("original.wav");
     let mut speed_tools = if needs_stem {
         Some(super::ffmpeg::resolve_ffmpeg_tools()?)
     } else {
         None
     };
-    let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
     let continuous_audio = if a1_muted {
         false
     } else {
@@ -865,38 +914,14 @@ pub fn export_with_styles(
             }]
         }));
     }
-    if !dub_segments.is_empty() {
-        tracks.push(json!({
-            "id": stable_uuid(&project.project_id, "jy:track:dub"),
-            "type": "audio",
-            "attribute": 0,
-            "flag": 0,
-            "segments": dub_segments
-        }));
-    }
-    if !bgm_segments.is_empty() {
-        tracks.push(json!({
-            "id": stable_uuid(&project.project_id, "jy:track:bgm"),
-            "type": "audio",
-            "attribute": 0,
-            "flag": 0,
-            "segments": bgm_segments
-        }));
-    }
+    push_audio_lanes(&mut tracks, &project.project_id, "dub", &dub_segments);
+    push_audio_lanes(&mut tracks, &project.project_id, "bgm", &bgm_segments);
     for (tid, segs) in [
         ("ambient", &ambient_segments),
         ("sfx_action", &sfx_action_segments),
         ("sfx_cue", &sfx_cue_segments),
     ] {
-        if !segs.is_empty() {
-            tracks.push(json!({
-                "id": stable_uuid(&project.project_id, &format!("jy:track:{tid}")),
-                "type": "audio",
-                "attribute": 0,
-                "flag": 0,
-                "segments": segs
-            }));
-        }
+        push_audio_lanes(&mut tracks, &project.project_id, tid, segs);
     }
 
     let stamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
@@ -1343,5 +1368,78 @@ mod tests {
             .unwrap();
         assert!(v_vol_after > 0.0);
         assert_eq!(bgm_vol_after, 0.0);
+    }
+
+    #[test]
+    fn jianying_export_splits_overlapping_bgm_and_sfx_into_non_overlapping_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_video = dir.path().join("src.mp4");
+        fs::write(&src_video, b"fake-mp4").unwrap();
+        let src_bgm1 = dir.path().join("bgm1.mp3");
+        let src_bgm2 = dir.path().join("bgm2.mp3");
+        let src_sfx1 = dir.path().join("sfx1.wav");
+        let src_sfx2 = dir.path().join("sfx2.wav");
+        for p in [&src_bgm1, &src_bgm2, &src_sfx1, &src_sfx2] {
+            fs::write(p, b"fake-audio").unwrap();
+        }
+        let mut proj = init_project_from_media(
+            Some("音轨分轨测试".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: src_video.display().to_string(),
+                duration_ms: 8000,
+                width: 1080,
+                height: 1920,
+                fps: 30.0,
+                has_audio: true,
+                size_bytes: 8,
+                sha256_prefix: "abc".into(),
+                preview: None,
+            },
+        );
+        proj.audio_mix.music_duck = false;
+        let mk = |id: &str, tid: &str, path: &Path, s: u64, d: u64| crate::editor_core::model::AudioClip {
+            clip_id: id.into(),
+            track_id: tid.into(),
+            label: id.into(),
+            path: path.display().to_string(),
+            start_ms: s,
+            duration_ms: d,
+            source_in_ms: 0,
+            source_duration_ms: d,
+            speed: 1.0,
+            volume: 0.8,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: None,
+            waveform_peaks: vec![],
+        };
+        proj.audio_clips = vec![
+            mk("b1", "a3", &src_bgm1, 0, 5000),
+            mk("b2", "a3", &src_bgm2, 3500, 4500),
+            mk("s1", "a6", &src_sfx1, 1000, 2000),
+            mk("s2", "a6", &src_sfx2, 1800, 1500),
+        ];
+        let out_root = dir.path().join("jy_lanes");
+        let rep = export_jianying_draft(&mut proj, false, Some(&out_root)).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(PathBuf::from(&rep.draft_dir).join("draft_content.json")).unwrap(),
+        )
+        .unwrap();
+        let tracks = saved["tracks"].as_array().unwrap();
+        let bgm0 = stable_uuid(&proj.project_id, "jy:track:bgm");
+        let bgm1 = stable_uuid(&proj.project_id, "jy:track:bgm:1");
+        let sfx0 = stable_uuid(&proj.project_id, "jy:track:sfx_cue");
+        let sfx1 = stable_uuid(&proj.project_id, "jy:track:sfx_cue:1");
+        assert!(tracks.iter().any(|t| t["id"] == bgm0));
+        assert!(tracks.iter().any(|t| t["id"] == bgm1));
+        assert!(tracks.iter().any(|t| t["id"] == sfx0));
+        assert!(tracks.iter().any(|t| t["id"] == sfx1));
     }
 }

@@ -135,7 +135,8 @@ pub fn inspect(
         let offset =
             (clip.source_in_ms as f64 + (start - clip.start_ms) as f64 * clip.speed) / 1000.;
         let duration = (end - start) as f64 * clip.speed / 1000.;
-        let vf = format!("setpts=(PTS-STARTPTS)/{:.8},fps=8,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",clip.speed);
+        let xform = super::render::clip_transform_filter(clip);
+        let vf = format!("setpts=(PTS-STARTPTS)/{:.8},fps=8{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",clip.speed);
         let out = super::ffmpeg::make_command(&tools.ffmpeg_bin)
             .args([
                 "-nostdin",
@@ -168,7 +169,8 @@ pub fn inspect(
             .map_err(|_| "无法提取复核帧")?;
         let size = (w * h * 4) as usize;
         let frames = out.stdout.len() / size;
-        let min_frames = ((end - start) * 8 / 1000).saturating_sub(2).clamp(3, 10) as usize;
+        let floor_frames = if end - start < 600 { 2 } else { 3 };
+        let min_frames = ((end - start) * 8 / 1000).saturating_sub(2).clamp(floor_frames, 10) as usize;
         if !out.status.success()
             || out.stdout.len() % size != 0
             || frames < min_frames
@@ -176,7 +178,7 @@ pub fn inspect(
         {
             return Err("没有足够的复核帧");
         }
-        let mut regions = [Observation::default(); 64];
+        let mut regions = [Observation::default(); 256];
         let mut visible = 0usize;
         let target_head = head(sight.face);
         for (i, frame) in out.stdout.chunks_exact(size).enumerate() {
@@ -286,8 +288,9 @@ pub fn collect_obstacles(
         let offset =
             (clip.source_in_ms as f64 + (start - clip.start_ms) as f64 * clip.speed) / 1000.;
         let duration = (end - start) as f64 * clip.speed / 1000.;
+        let xform = super::render::clip_transform_filter(clip);
         let vf = format!(
-            "setpts=(PTS-STARTPTS)/{:.8},fps=2,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "setpts=(PTS-STARTPTS)/{:.8},fps=2{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
             clip.speed
         );
         let Ok(out) = super::ffmpeg::make_command(&tools.ffmpeg_bin)
@@ -326,7 +329,7 @@ pub fn collect_obstacles(
         if !out.status.success() || size == 0 || out.stdout.len() % size != 0 {
             return (blocked, None);
         }
-        let mut regions = [Observation::default(); 64];
+        let mut regions = [Observation::default(); 256];
         for frame in out.stdout.chunks_exact(size) {
             let n = unsafe {
                 hm_intro_observations(

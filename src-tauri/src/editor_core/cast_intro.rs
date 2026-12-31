@@ -510,7 +510,7 @@ pub(super) fn plan(
                             else {
                                 continue;
                             };
-                            let count = attempts.entry(s.name.clone()).or_insert(0);
+                            let count = attempts.entry((s.name.clone(), req_min)).or_insert(0);
                             if *count >= 8 {
                                 break;
                             }

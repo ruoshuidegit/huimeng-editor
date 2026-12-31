@@ -5,31 +5,25 @@ use std::path::{Path, PathBuf};
 use super::draft::merge_intervals;
 use super::ffmpeg::{make_command, parse_loudnorm_stats, parse_silence_and_loudnorm, probe_media, FfmpegTools, LoudnormStats};
 
-/// 构建与在线端对齐的两遍线性 loudnorm 滤镜（TP=-1.5 dBTP，保持正常人声波峰因数下 linear=true 不退化为 AGC）；
+/// 根据 Pass 1 实测积分响度构建严格纯线性增益滤镜，绝不触发 FFmpeg `loudnorm` 静默退化为动态 AGC
+///（高波峰因数瞬态或 LRA > 11 会把对白/配乐比例彻底拉反）。真峰值由后续 `build_post_loudnorm_tp_ceiling_filter` 兜底。
 /// 实测纯静音（<= -60 LUFS）返回 acopy；Pass 1 测值缺失或异常时使用软限幅兜底避免削波。
 pub fn build_two_pass_loudnorm_filter(target_lufs: f64, stats: Option<LoudnormStats>) -> String {
     let target = target_lufs.clamp(-24.0, -10.0);
     match stats {
         Some(s) if s.input_i <= -60.0 => "acopy".to_string(),
-        Some(s) if s.input_tp.is_finite()
-            && s.input_lra.is_finite()
-            && s.input_thresh.is_finite()
-            && s.target_offset.is_finite() =>
-        {
-            format!(
-                "loudnorm=I={target:.1}:TP=-1.5:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=none",
-                s.input_i, s.input_tp, s.input_lra, s.input_thresh, s.target_offset
-            )
+        Some(s) if s.input_i.is_finite() => {
+            let gain_db = (target - s.input_i).clamp(-18.0, 18.0);
+            format!("volume={gain_db:.2}dB")
         }
         _ => "alimiter=limit=0.95:level=0:latency=1".to_string(),
     }
 }
 
-/// `loudnorm` 内部升采样到 192kHz，降回 48kHz 及 AAC 有损编码可能产生 +0.5~+1.5 dB 采样间真峰值过冲；
-/// 在 `aresample=48000` 之后串接零延迟补偿（`latency=1`）软限幅器（0.84 ≈ -1.51 dBFS），
-/// 既确保成片真峰值严格 <= -0.8 dBTP、不削波，又不引入声画偏移。
+/// 在线性响度增益之后、AAC 有损编码之前串接 4× 过采样零延迟补偿（`latency=1`）软真峰值限幅器
+///（0.84 ≈ -1.51 dBFS），既避免采样间与 MDCT 真峰值削波，又保持校准后的对白/配乐相对比例与声画同步。
 pub(crate) fn build_post_loudnorm_tp_ceiling_filter() -> &'static str {
-    "aresample=48000,alimiter=limit=0.84:level=0:attack=5:release=50:asc=1:latency=1"
+    "aresample=192000,alimiter=limit=0.84:level=0:attack=5:release=50:asc=1:latency=1,aresample=48000"
 }
 use super::{artwork, styles::{Frame, Motion, pages}};
 use super::model::{
@@ -252,13 +246,15 @@ pub fn build_smooth_duck_filter(dub_spans: &[(u64, u64)], orig_vol: f64, duck_ga
         }
     }
 
-    let ducked = (clean_orig * clean_duck_gain).clamp(0.0, 3.0);
-    let delta = ducked - clean_orig;
+    let atten = (1.0 - clean_duck_gain).clamp(0.0, 1.0);
     let mut chain = String::from("[acat]asetnsamples=n=480:p=0");
+    if (clean_orig - 1.0).abs() > 1e-4 {
+        chain.push_str(&format!(",volume={clean_orig:.4}"));
+    }
     for chunk in masks.chunks(8) {
         let sum = chunk.join("+");
         chain.push_str(&format!(
-            ",volume='{clean_orig:.4}+({delta:.4})*min(1,{sum})':eval=frame"
+            ",volume='1-({atten:.4})*min(1,{sum})':eval=frame"
         ));
     }
     chain.push_str("[aorig]");
@@ -266,7 +262,7 @@ pub fn build_smooth_duck_filter(dub_spans: &[(u64, u64)], orig_vol: f64, duck_ga
 }
 
 /// 剪映恒速从入点向下取源帧。片前空隙只计入 tpad，不能摊进变速时长。
-fn clip_transform_filter(clip: &TrackClip) -> String {
+pub(super) fn clip_transform_filter(clip: &TrackClip) -> String {
     let mut parts: Vec<&str> = Vec::new();
     // 与 CSS `transform: rotate(Rdeg) scaleX(-1)` 语义一致：局部坐标先水平镜像再顺时针旋转。
     if clip.flip_horizontal {
@@ -1288,6 +1284,7 @@ fn compose_with_policy(
         quiet_hf_hiss_p10_dbfs: audio_qc.quiet_hf_hiss_p10_dbfs,
         hf_hiss_warning: audio_qc.hf_hiss_warning,
         music_audit,
+        rendered_revision: None,
     };
     Ok(report)
 }
@@ -1587,7 +1584,7 @@ pub fn build_flashback_video_filter(clip: &TrackClip) -> String {
             let d = e - s;
             if d > 0.01 {
                 parts.push(format!(
-                    "eq=brightness='0.65*(1-(t-{s:.3})/{d:.3})':saturation='1-0.85*(1-(t-{s:.3})/{d:.3})':enable='between(t,{s:.3},{e:.3})'"
+                    "eq=brightness='0.65*(1-(t-{s:.3})/{d:.3})':saturation='1-0.85*(1-(t-{s:.3})/{d:.3})':eval=frame:enable='between(t,{s:.3},{e:.3})'"
                 ));
             }
         }
@@ -1598,7 +1595,7 @@ pub fn build_flashback_video_filter(clip: &TrackClip) -> String {
             let d = e - s;
             if d > 0.01 {
                 parts.push(format!(
-                    "eq=brightness='0.60*((t-{s:.3})/{d:.3})':saturation='1-0.80*((t-{s:.3})/{d:.3})':enable='between(t,{s:.3},{e:.3})'"
+                    "eq=brightness='0.60*((t-{s:.3})/{d:.3})':saturation='1-0.80*((t-{s:.3})/{d:.3})':eval=frame:enable='between(t,{s:.3},{e:.3})'"
                 ));
             }
         }
@@ -1808,8 +1805,43 @@ mod tests {
         assert!(p_vf.contains("enable='between(t,0.400,1.800)'"));
         assert!(p_vf.contains("brightness='0.65*(1-(t-0.400)"));
         assert!(p_vf.contains("brightness='0.60*((t-1.600)"));
+        assert_eq!(p_vf.matches(":eval=frame:").count(), 2, "both flash_in and flash_out eq need :eval=frame: {p_vf}");
 
         if let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() {
+            // Verify flash_out actually ramps brightness UP (not collapsed to black mean Y=0 under eval=init).
+            let fo_vf = format!("format=yuv420p{p_vf},format=gray");
+            let fo_out = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x444444:s=64x36:r=25:d=2.0",
+                    "-vf",
+                    &fo_vf,
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1",
+                ])
+                .output()
+                .expect("spawn ffmpeg flash_out probe");
+            assert!(fo_out.status.success(), "ffmpeg flash_out probe failed");
+            let frame_sz = 64 * 36;
+            let mean_y = |frame_idx: usize| -> f64 {
+                let s = &fo_out.stdout[frame_idx * frame_sz..(frame_idx + 1) * frame_sz];
+                s.iter().map(|&v| v as f64).sum::<f64>() / frame_sz as f64
+            };
+            let y_mid_fb = mean_y(25); // t=1.0s (steady flashback)
+            let y_fo_start = mean_y(41); // t=1.64s (early flash_out)
+            let y_fo_end = mean_y(44); // t=1.76s (late flash_out)
+            assert!(
+                y_fo_start > y_mid_fb && y_fo_end > y_fo_start,
+                "flash_out must ramp luma upward instead of black/white block: mid={y_mid_fb:.1} start={y_fo_start:.1} end={y_fo_end:.1}"
+            );
             let vf = format!("format=yuv420p{f1_fb}{f1_seam},format=yuv420p");
             let status = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
                 .args([
@@ -2600,9 +2632,23 @@ mod tests {
             target_offset: 0.4,
         };
         let f = build_two_pass_loudnorm_filter(-16.0, Some(stats));
-        assert!(f.contains("TP=-1.5"));
-        assert!(f.contains("linear=true"));
-        assert!(f.contains("measured_I=-18.50"));
+        assert_eq!(f, "volume=2.50dB");
+        let clamped_hi = build_two_pass_loudnorm_filter(
+            -12.0,
+            Some(LoudnormStats {
+                input_i: -40.0,
+                ..stats
+            }),
+        );
+        assert_eq!(clamped_hi, "volume=18.00dB");
+        let clamped_lo = build_two_pass_loudnorm_filter(
+            -24.0,
+            Some(LoudnormStats {
+                input_i: -2.0,
+                ..stats
+            }),
+        );
+        assert_eq!(clamped_lo, "volume=-18.00dB");
 
         let parsed = parse_loudnorm_stats(
             r#"[Parsed_loudnorm] {"input_i":"-18.50","input_tp":"-2.10","input_lra":"7.40","input_thresh":"-29.00","target_offset":"0.40"}"#,
@@ -2748,6 +2794,109 @@ mod tests {
         assert!(
             dur_ms.abs_diff(2000) <= 60,
             "expected duration ~2000ms, got {dur_ms}ms"
+        );
+    }
+
+    #[test]
+    fn smooth_duck_filter_applies_orig_vol_once_across_multiple_chunks() {
+        let spans: Vec<(u64, u64)> = (0..18).map(|i| (i * 2000, i * 2000 + 800)).collect();
+        let f = build_smooth_duck_filter(&spans, 0.6, 0.25);
+        assert_eq!(f.matches(",volume=0.6000").count(), 1, "orig_vol must apply once: {f}");
+        assert_eq!(
+            f.matches(",volume='1-(0.7500)*min(1,").count(),
+            3,
+            "expected 3 unit-baseline duck chunks for 18 spans: {f}"
+        );
+    }
+
+    #[test]
+    fn linear_loudness_gain_preserves_dialogue_bgm_balance_with_loud_transient() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("transient_mix.wav");
+        let sr = 48_000u32;
+        let dur_s = 6usize;
+        let n = sr as usize * dur_s;
+        let data_len = (n * 4) as u32;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        // 0..3s dialogue level (~0.18), 3..6s quiet BGM (~0.05), one 20ms -0.5dBFS transient at 1.5s
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let amp = if i >= 72_000 && i < 72_960 {
+                0.94
+            } else if i < 3 * sr as usize {
+                0.18
+            } else {
+                0.05
+            };
+            let s = (amp * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32767.0)
+                .clamp(-32767.0, 32767.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&wav, buf).unwrap();
+
+        let pass1 = make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&wav)
+            .args(["-af", "loudnorm=I=-16.0:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let stats = parse_loudnorm_stats(&String::from_utf8_lossy(&pass1.stderr));
+        let af = format!(
+            "{},{}",
+            build_two_pass_loudnorm_filter(-16.0, stats),
+            build_post_loudnorm_tp_ceiling_filter()
+        );
+        let raw_in = make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(&wav)
+            .args(["-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
+            .output()
+            .unwrap();
+        let raw_out = make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(&wav)
+            .args(["-af", &af, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(raw_out.status.success());
+
+        let rms_db = |bytes: &[u8], s_sec: usize, e_sec: usize| -> f64 {
+            let vals: Vec<i16> = bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let lo = s_sec * sr as usize * 2;
+            let hi = (e_sec * sr as usize * 2).min(vals.len());
+            let sum_sq: f64 = vals[lo..hi]
+                .iter()
+                .map(|&v| {
+                    let x = v as f64 / 32768.0;
+                    x * x
+                })
+                .sum();
+            20.0 * (sum_sq / (hi - lo).max(1) as f64).sqrt().max(1e-9).log10()
+        };
+        let in_sep = rms_db(&raw_in.stdout, 0, 1) - rms_db(&raw_in.stdout, 4, 5);
+        let out_sep = rms_db(&raw_out.stdout, 0, 1) - rms_db(&raw_out.stdout, 4, 5);
+        assert!(
+            (out_sep - in_sep).abs() <= 0.3,
+            "linear gain must preserve dialogue/BGM separation: in={in_sep:.2}dB out={out_sep:.2}dB"
         );
     }
 }

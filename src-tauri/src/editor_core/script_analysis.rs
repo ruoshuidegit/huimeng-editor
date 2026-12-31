@@ -410,10 +410,11 @@ pub(crate) fn from_precomputed_cloud(
         let position = if i == 0 {
             0
         } else {
+            let max_pos = 9_999 - (total_scenes - i - 1) as u64;
             let fallback = ((i as u64) * 10_000 / (total_scenes as u64))
-                .clamp(prev_pos + 1, 9_999 - (total_scenes - i - 1) as u64);
+                .clamp(prev_pos + 1, max_pos);
             let candidate = pre.scene_positions_bp.get(i).copied().unwrap_or(fallback);
-            if candidate > prev_pos && candidate < 10_000 {
+            if candidate > prev_pos && candidate <= max_pos {
                 candidate
             } else {
                 fallback
@@ -935,5 +936,26 @@ pub(super) mod tests {
         assert_eq!(p.packaging.pack_code, "suspense_noir");
         assert!(p.score_plan.is_some());
         assert!(p.project_score.is_some());
+    }
+
+    #[test]
+    fn from_precomputed_cloud_handles_saturated_scene_positions_without_panic() {
+        let p = project();
+        let mut raw_answer = answer();
+        let extra = raw_answer["scenes"][1].clone();
+        raw_answer["scenes"].as_array_mut().unwrap().push(extra);
+        let pre = CloudEpisodeScriptAnalysis {
+            status: "ready".into(),
+            source_name: Some("ep.txt".into()),
+            input_fingerprint: Some("fp-sat".into()),
+            analysis: Some(raw_answer),
+            scene_positions_bp: vec![0, 9_999, 9_999],
+            scene_dialogue_keys: vec![],
+        };
+        let ctx = from_precomputed_cloud(&p, &pre, None).unwrap();
+        assert_eq!(ctx.scenes.len(), 3);
+        assert!(ctx.scenes[0].position < ctx.scenes[1].position);
+        assert!(ctx.scenes[1].position < ctx.scenes[2].position);
+        assert!(ctx.scenes[2].position <= 9_999);
     }
 }

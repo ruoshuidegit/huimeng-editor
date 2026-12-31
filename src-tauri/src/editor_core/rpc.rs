@@ -487,6 +487,57 @@ fn resolve_headless_project_path(
     ))
 }
 
+fn invalidate_v1_edit_caches(project: &mut ProjectFile) {
+    project.findings.clear();
+    project.last_analysis = None;
+    project.last_rhythm = None;
+    project.last_contact_sheets.clear();
+    project.last_render = None;
+    project.last_jianying_export = None;
+    if project.score_plan.is_some() {
+        let key = super::model::compute_score_source_key(project);
+        if let Some(ref mut sp) = project.score_plan {
+            sp.source_key = key;
+        }
+    }
+}
+
+fn remap_span_by_clips(
+    s: u64,
+    e: u64,
+    clip_map: &[(u64, u64, u64)],
+) -> Option<(u64, u64, u64)> {
+    let best = clip_map
+        .iter()
+        .copied()
+        .filter_map(|(os, oe, ns)| {
+            let ov = oe.min(e).saturating_sub(os.max(s));
+            (ov > 0).then_some((ov, (os, oe, ns)))
+        })
+        .max_by_key(|(ov, _)| *ov)
+        .map(|(_, entry)| entry)?;
+    let (os, oe, ns) = best;
+    let off = ns as i128 - os as i128;
+    let new_s = ((s as i128 + off).max(ns as i128)) as u64;
+    let new_e = ((e as i128 + off).min((ns + oe.saturating_sub(os)) as i128)) as u64;
+    let head_cut = os.saturating_sub(s);
+    (new_e > new_s).then_some((new_s, new_e, head_cut))
+}
+
+fn remap_point_by_clips(at: u64, clip_map: &[(u64, u64, u64)]) -> Option<u64> {
+    let (os, _, ns) = clip_map
+        .iter()
+        .copied()
+        .find(|&(os, oe, _)| at >= os && at < oe)
+        .or_else(|| {
+            clip_map
+                .iter()
+                .copied()
+                .find(|&(os, oe, _)| at == oe && oe > os)
+        })?;
+    Some((at as i128 + (ns as i128 - os as i128)).max(ns as i128) as u64)
+}
+
 /// Execute a command against an already-loaded `ProjectFile` (shared by headless & GUI server).
 pub fn execute_on_loaded_project(
     method: &str,
@@ -800,7 +851,8 @@ pub fn execute_on_loaded_project(
                         .collect()
                 })
                 .unwrap_or_default();
-            let cues = parse_srt(&project.project_id, &srt_text, &glossary)?;
+            let mut cues = parse_srt(&project.project_id, &srt_text, &glossary)?;
+            super::subtitles::backfill_single_clip_speakers(project, &mut cues);
             let typo_count = cues.iter().filter(|c| c.typo_hint.is_some()).count();
             push_project_snapshot(project, "导入字幕");
             let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
@@ -1402,15 +1454,72 @@ pub fn execute_on_loaded_project(
             let clamped = target_idx.min(vtrack.clips.len().saturating_sub(1));
             if from_idx != clamped {
                 push_project_snapshot(project, format!("调整片段顺序 {clip_id}"));
+                let old_bounds: std::collections::HashMap<String, (u64, u64)> = project
+                    .primary_video_track()
+                    .map(|vt| {
+                        vt.clips
+                            .iter()
+                            .map(|c| (c.clip_id.clone(), (c.start_ms, c.end_ms())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut clip_map: Vec<(u64, u64, u64)> = Vec::new();
+                let mut last_clip_id: Option<String> = None;
                 if let Some(vt) = project.primary_video_track_mut() {
                     let moved = vt.clips.remove(from_idx);
                     vt.clips.insert(clamped, moved);
                     let mut cursor = 0u64;
                     for c in &mut vt.clips {
+                        if let Some(&(os, oe)) = old_bounds.get(&c.clip_id) {
+                            clip_map.push((os, oe, cursor));
+                        }
                         c.start_ms = cursor;
                         cursor = cursor.saturating_add(c.duration_ms);
                     }
+                    last_clip_id = vt.clips.last().map(|c| c.clip_id.clone());
                 }
+                for sub in &mut project.subtitles {
+                    if let Some((ns, ne, _)) = remap_span_by_clips(sub.start_ms, sub.end_ms, &clip_map) {
+                        sub.start_ms = ns;
+                        sub.end_ms = ne;
+                    }
+                }
+                project.subtitles.sort_by_key(|c| (c.start_ms, c.end_ms));
+                for ov in &mut project.overlays {
+                    if let Some((ns, ne, _)) = remap_span_by_clips(ov.start_ms, ov.end_ms, &clip_map) {
+                        ov.start_ms = ns;
+                        ov.end_ms = ne;
+                    }
+                }
+                project.overlays.sort_by_key(|o| (o.start_ms, o.end_ms));
+                for ac in &mut project.audio_clips {
+                    if ac.track_id == "a3" {
+                        continue;
+                    }
+                    if let Some((ns, ne, head_cut)) =
+                        remap_span_by_clips(ac.start_ms, ac.end_ms(), &clip_map)
+                    {
+                        if head_cut > 0 {
+                            let src_adv = ((head_cut as f64) * ac.speed.max(0.1)).round() as u64;
+                            ac.source_in_ms = ac.source_in_ms.saturating_add(src_adv);
+                        }
+                        ac.start_ms = ns;
+                        ac.duration_ms = ne.saturating_sub(ns).max(1);
+                    }
+                }
+                project
+                    .audio_clips
+                    .sort_by(|a, b| a.track_id.cmp(&b.track_id).then_with(|| a.start_ms.cmp(&b.start_ms)));
+                for m in &mut project.markers {
+                    if let Some(new_at) = remap_point_by_clips(m.at_ms, &clip_map) {
+                        m.at_ms = new_at;
+                    }
+                }
+                project.markers.sort_by_key(|m| m.at_ms);
+                if let Some(ref last_id) = last_clip_id {
+                    project.time_jumps.retain(|tj| &tj.after_clip_id != last_id);
+                }
+                invalidate_v1_edit_caches(project);
                 project.revision = project.revision.saturating_add(1);
                 project.touch();
             }
@@ -1467,6 +1576,8 @@ pub fn execute_on_loaded_project(
                 );
                 cloned.clip_id = new_id.clone();
                 cloned.locked = false;
+                let ins_at = vtrack.clips[pos].end_ms();
+                let ins_dur = cloned.duration_ms;
                 push_project_snapshot(project, "粘贴视频片段");
                 if let Some(vt) = project.primary_video_track_mut() {
                     vt.clips.insert(pos + 1, cloned);
@@ -1476,6 +1587,37 @@ pub fn execute_on_loaded_project(
                         cursor = cursor.saturating_add(c.duration_ms);
                     }
                 }
+                for sub in &mut project.subtitles {
+                    if sub.start_ms >= ins_at {
+                        sub.start_ms = sub.start_ms.saturating_add(ins_dur);
+                        sub.end_ms = sub.end_ms.saturating_add(ins_dur);
+                    }
+                }
+                for ov in &mut project.overlays {
+                    if ov.start_ms >= ins_at {
+                        ov.start_ms = ov.start_ms.saturating_add(ins_dur);
+                        ov.end_ms = ov.end_ms.saturating_add(ins_dur);
+                    }
+                }
+                for ac in &mut project.audio_clips {
+                    if ac.start_ms >= ins_at {
+                        ac.start_ms = ac.start_ms.saturating_add(ins_dur);
+                    }
+                }
+                for m in &mut project.markers {
+                    if m.at_ms >= ins_at {
+                        m.at_ms = m.at_ms.saturating_add(ins_dur);
+                    }
+                }
+                if let Some(ref mut sp) = project.score_plan {
+                    for cue in &mut sp.cues {
+                        if cue.start_ms >= ins_at {
+                            cue.start_ms = cue.start_ms.saturating_add(ins_dur);
+                            cue.end_ms = cue.end_ms.saturating_add(ins_dur);
+                        }
+                    }
+                }
+                invalidate_v1_edit_caches(project);
                 project.revision = project.revision.saturating_add(1);
                 project.touch();
                 Ok(json!({ "revision": project.revision, "clip_id": new_id, "kind": "video", "total_duration_ms": project.total_duration_ms() }))
@@ -1499,6 +1641,9 @@ pub fn execute_on_loaded_project(
                 return Err(EditorError::locked_target("片段已锁定，请先解锁再删除"));
             }
             let label = vtrack.clips[pos].label.clone();
+            let rem_s = vtrack.clips[pos].start_ms;
+            let rem_e = vtrack.clips[pos].end_ms();
+            let rem_len = rem_e.saturating_sub(rem_s);
             let prev_clip_id = (pos > 0).then(|| vtrack.clips[pos - 1].clip_id.clone());
             push_project_snapshot(project, format!("删除视频片段 {label}"));
             if let Some(vt) = project.primary_video_track_mut() {
@@ -1507,6 +1652,77 @@ pub fn execute_on_loaded_project(
                 for c in &mut vt.clips {
                     c.start_ms = cursor;
                     cursor = cursor.saturating_add(c.duration_ms);
+                }
+            }
+            project.subtitles = super::draft::ripple_timed_items(
+                &project.subtitles,
+                rem_s,
+                rem_e,
+                |c| (c.start_ms, c.end_ms),
+                |c, ns, ne| super::model::SubtitleCue {
+                    start_ms: ns,
+                    end_ms: ne,
+                    ..c.clone()
+                },
+            );
+            project.overlays = super::draft::ripple_timed_items(
+                &project.overlays,
+                rem_s,
+                rem_e,
+                |o| (o.start_ms, o.end_ms),
+                |o, ns, ne| super::model::OverlayItem {
+                    start_ms: ns,
+                    end_ms: ne,
+                    ..o.clone()
+                },
+            );
+            project.audio_clips = super::draft::ripple_timed_items(
+                &project.audio_clips,
+                rem_s,
+                rem_e,
+                |c| (c.start_ms, c.end_ms()),
+                |c, ns, ne| {
+                    let mut next = c.clone();
+                    if c.start_ms < rem_e && c.end_ms() > rem_e && c.start_ms >= rem_s {
+                        let cut_head = rem_e - c.start_ms;
+                        let src_adv = ((cut_head as f64) * c.speed.max(0.1)).round() as u64;
+                        next.source_in_ms = c.source_in_ms.saturating_add(src_adv);
+                    }
+                    next.start_ms = ns;
+                    next.duration_ms = ne.saturating_sub(ns).max(1);
+                    next
+                },
+            );
+            if let Some(ref mut sp) = project.score_plan {
+                sp.cues = super::draft::ripple_timed_items(
+                    &sp.cues,
+                    rem_s,
+                    rem_e,
+                    |c| (c.start_ms, c.end_ms),
+                    |c, ns, ne| {
+                        let mut next = c.clone();
+                        next.start_ms = ns;
+                        next.end_ms = ne;
+                        next
+                    },
+                );
+            }
+            project.markers.retain_mut(|m| {
+                if m.at_ms >= rem_s && m.at_ms < rem_e {
+                    return false;
+                }
+                if m.at_ms >= rem_e {
+                    m.at_ms = m.at_ms.saturating_sub(rem_len);
+                }
+                true
+            });
+            if let Some(ctx) = project.script_context.as_mut() {
+                for sc in &mut ctx.scenes {
+                    if let Some(ref cid) = sc.cue_id {
+                        if !project.subtitles.iter().any(|s| &s.cue_id == cid) {
+                            sc.cue_id = None;
+                        }
+                    }
                 }
             }
             let remaining_len = project.primary_video_track().map_or(0, |t| t.clips.len());
@@ -1522,6 +1738,7 @@ pub fn execute_on_loaded_project(
                 }
                 true
             });
+            invalidate_v1_edit_caches(project);
             project.revision = project.revision.saturating_add(1);
             project.touch();
             Ok(json!({ "revision": project.revision, "removed_clip_id": clip_id, "total_duration_ms": project.total_duration_ms() }))

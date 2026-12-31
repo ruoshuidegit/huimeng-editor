@@ -105,14 +105,16 @@ pub fn resolve_ambient_lpf_hz(mix: &AudioMixSettings) -> Option<u32> {
 }
 
 /// 按片段切点隔离构建轻度 FFT 降噪 + 温和气口向下扩展链（保护巴掌、关门等瞬态）。
+/// 输入已重采样至 48 kHz；`afftdn` 存在固定 1200 采样（25 ms）FFT 半窗延迟，
+/// 用 `apad` + `atrim=start_sample=1200` 做精确零延迟与尾音保留补偿。
 pub fn build_cut_denoise_chain(preset: AudioFinishPreset) -> String {
     match preset {
         AudioFinishPreset::Off => String::new(),
         AudioFinishPreset::GentleDenoise => {
-            ",afftdn=nr=7:nf=-48:tn=1:gs=6,agate=detection=peak:attack=1.5:release=140:threshold=0.004:ratio=1.8:range=0.45:knee=4.0".to_string()
+            ",apad=pad_len=1200,afftdn=nr=7:nf=-48:tn=1:gs=6,atrim=start_sample=1200,asetpts=PTS-STARTPTS,agate=detection=peak:attack=1.5:release=140:threshold=0.004:ratio=1.8:range=0.45:knee=4.0".to_string()
         }
         AudioFinishPreset::CinemaVocal => {
-            ",afftdn=nr=10:nf=-44:tn=1:gs=8,agate=detection=peak:attack=1.5:release=150:threshold=0.006:ratio=2.2:range=0.32:knee=4.0".to_string()
+            ",apad=pad_len=1200,afftdn=nr=10:nf=-44:tn=1:gs=8,atrim=start_sample=1200,asetpts=PTS-STARTPTS,agate=detection=peak:attack=1.5:release=150:threshold=0.006:ratio=2.2:range=0.32:knee=4.0".to_string()
         }
     }
 }
@@ -1285,5 +1287,64 @@ mod tests {
         assert!(env_speech > 0.8, "expected active speech_env > 0.8, got {env_speech:.3}");
         assert!(env_gap < 0.1, "expected released gap speech_env < 0.1, got {env_gap:.3}");
         assert_eq!(full_pcm.len(), frames);
+    }
+
+    #[test]
+    fn cut_denoise_chain_compensates_afftdn_latency_and_preserves_tail_impulse() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("impulses.wav");
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let mut samples = vec![0i16; n * 2];
+        for idx in [4_800usize, 47_500usize] {
+            samples[idx * 2] = 28_000;
+            samples[idx * 2 + 1] = 28_000;
+        }
+        let data_len = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&wav, buf).unwrap();
+
+        let af = format!(
+            "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{}",
+            build_cut_denoise_chain(AudioFinishPreset::CinemaVocal)
+        );
+        let out = super::super::ffmpeg::make_command(&tools.ffmpeg_bin)
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(&wav)
+            .args(["-af", &af, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
+        let vals: Vec<i16> = out
+            .stdout
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let left: Vec<i16> = vals.iter().step_by(2).copied().collect();
+        assert_eq!(left.len(), n);
+        let p1 = (4_000..7_000).max_by_key(|&i| left[i].unsigned_abs()).unwrap();
+        let p2 = (46_000..left.len()).max_by_key(|&i| left[i].unsigned_abs()).unwrap();
+        assert!(p1.abs_diff(4_800) <= 2, "head impulse shifted to {p1}");
+        assert!(left[p1].unsigned_abs() >= 20_000, "head impulse attenuated: {}", left[p1]);
+        assert!(p2.abs_diff(47_500) <= 2, "tail impulse shifted to {p2}");
+        assert!(left[p2].unsigned_abs() >= 20_000, "tail impulse lost: {}", left[p2]);
     }
 }

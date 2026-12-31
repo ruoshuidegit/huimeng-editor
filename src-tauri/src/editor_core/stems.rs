@@ -619,15 +619,7 @@ pub(super) fn render_original_wav(
         .tempdir_in(dir)
         .map_err(|_| EditorError::io_error("无法创建原声轨临时目录"))?;
     let wav = temp.path().join("original.wav");
-    let dub_clips: Vec<AudioClip> = active_dub_clips(project)
-        .into_iter()
-        .filter_map(|mut clip| {
-            let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
-            clip.start_ms = s;
-            clip.duration_ms = e - s;
-            Some(clip)
-        })
-        .collect();
+    let dub_clips = project.split_audio_clips_across_time_jumps(active_dub_clips(project));
     if !render_original_stem(
         tools,
         project,

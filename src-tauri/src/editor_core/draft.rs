@@ -685,7 +685,7 @@ fn apply_non_delete_op(
                 .unwrap_or_else(|| {
                     stable_uuid(&project.project_id, &format!("sub:{start_ms}:{end_ms}:{text}"))
                 });
-            let new_cue = SubtitleCue {
+            let mut new_cue = SubtitleCue {
                 cue_id: id.clone(),
                 start_ms: *start_ms,
                 end_ms: *end_ms,
@@ -695,6 +695,7 @@ fn apply_non_delete_op(
                 typo_hint: None,
             };
             if let Some(existing) = project.subtitles.iter_mut().find(|c| c.cue_id == id) {
+                new_cue.speaker = existing.speaker.clone();
                 *existing = new_cue;
             } else {
                 project.subtitles.push(new_cue);
@@ -1379,10 +1380,85 @@ fn apply_delete_range(
             }
         })
         .collect();
+    if let Some(analysis) = project.last_analysis.as_mut() {
+        let keep_range = |s: &mut u64, e: &mut u64| -> bool {
+            if *e <= del_start {
+                true
+            } else if *s >= del_end {
+                *s -= del_len;
+                *e -= del_len;
+                true
+            } else if *s >= del_start && *e <= del_end {
+                false
+            } else if *s < del_start && *e > del_end {
+                *e -= del_len;
+                *e > *s
+            } else if *s < del_start {
+                *e = del_start;
+                *e > *s
+            } else {
+                *s = del_start;
+                *e = del_start + (*e - del_end);
+                *e > *s
+            }
+        };
+        analysis
+            .non_silent_spans
+            .retain_mut(|(s, e)| keep_range(s, e));
+        if let Some(ref mut speech) = analysis.speech_spans {
+            speech.retain_mut(|(s, e)| keep_range(s, e));
+        }
+        if let Some(ref mut cls) = analysis.audio_classification {
+            for spans in [
+                &mut cls.original_music_spans,
+                &mut cls.action_sfx_spans,
+                &mut cls.system_broadcast_spans,
+            ] {
+                spans.retain_mut(|(s, e)| keep_range(s, e));
+            }
+        }
+        analysis
+            .shots
+            .retain_mut(|sh| keep_range(&mut sh.start_ms, &mut sh.end_ms));
+        for (i, shot) in analysis.shots.iter_mut().enumerate() {
+            shot.shot_index = i + 1;
+            shot.duration_ms = shot.end_ms - shot.start_ms;
+            shot.mid_ms = shot.start_ms + shot.duration_ms / 2;
+        }
+        analysis.protected_ranges_count = project.findings.iter().filter(|f| f.in_speech).count();
+        analysis.safe_waste_count = project
+            .findings
+            .iter()
+            .filter(|f| f.safe_to_trim && !f.in_speech)
+            .count();
+    }
+    if let Some(r) = project.last_rhythm.as_mut() {
+        for beats in [&mut r.beats_ms, &mut r.downbeats_ms] {
+            beats.retain_mut(|t| {
+                if *t >= del_start && *t < del_end {
+                    false
+                } else {
+                    if *t >= del_end {
+                        *t -= del_len;
+                    }
+                    true
+                }
+            });
+        }
+    }
+    project.last_contact_sheets.clear();
+    project.last_render = None;
+    project.last_jianying_export = None;
+    if project.score_plan.is_some() {
+        let key = super::model::compute_score_source_key(project);
+        if let Some(ref mut sp) = project.score_plan {
+            sp.source_key = key;
+        }
+    }
     Ok(())
 }
 
-fn ripple_timed_items<T>(
+pub(super) fn ripple_timed_items<T>(
     items: &[T],
     del_start: u64,
     del_end: u64,
@@ -2230,5 +2306,209 @@ mod tests {
         assert_eq!(n1_after_redo.resolved_by_draft_id.as_deref(), Some(draft_id.as_str()));
         let n2_after_redo = proj.review_notes.iter().find(|n| n.note_id == "n2").unwrap();
         assert_eq!(n2_after_redo.comment, "后续新增意见");
+    }
+
+    #[test]
+    fn upsert_subtitle_preserves_existing_speaker_attribution() {
+        let mut proj = sample_project();
+        proj.subtitles = vec![SubtitleCue {
+            cue_id: "cue_1".into(),
+            start_ms: 500,
+            end_ms: 1_500,
+            text: "原句".into(),
+            role: "dialogue".into(),
+            speaker: Some("秦承玄".into()),
+            typo_hint: None,
+        }];
+        let base_rev = proj.revision;
+        let draft_id = propose_draft(
+            &mut proj,
+            base_rev,
+            "test",
+            "tester",
+            "更新字幕文本",
+            vec![EditOp::UpsertSubtitle {
+                cue_id: Some("cue_1".into()),
+                start_ms: 520,
+                end_ms: 1_560,
+                text: "改句".into(),
+                role: Some("dialogue".into()),
+            }],
+        )
+        .unwrap()
+        .draft_id;
+        apply_draft(&mut proj, &draft_id, Some(base_rev)).unwrap();
+        assert_eq!(proj.subtitles[0].text, "改句");
+        assert_eq!(proj.subtitles[0].speaker.as_deref(), Some("秦承玄"));
+    }
+
+    #[test]
+    fn delete_range_ripples_last_analysis_speech_and_classification_and_clears_last_render() {
+        use crate::editor_core::model::{AnalysisSummary, AudioSceneClassification, RenderReport};
+        let mut proj = sample_project();
+        proj.tracks[0].clips[0].duration_ms = 6_000;
+        proj.last_analysis = Some(AnalysisSummary {
+            analyzed_at: "2026-12-31T00:00:00Z".into(),
+            non_silent_spans: vec![(2_500, 5_000)],
+            speech_spans: Some(vec![(3_000, 4_500)]),
+            audio_classification: Some(AudioSceneClassification {
+                original_music_spans: vec![(2_200, 5_500)],
+                action_sfx_spans: vec![(3_500, 3_900)],
+                system_broadcast_spans: vec![(4_800, 5_200)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        proj.last_render = Some(RenderReport {
+            output_path: "/tmp/old.mp4".into(),
+            decoded_duration_ms: 6_000,
+            width: 1080,
+            height: 1920,
+            integrated_lufs: Some(-16.0),
+            true_peak_dbtp: Some(-1.0),
+            encoder_used: "libx264".into(),
+            audit_passed: true,
+            mono_phase_warnings: vec![],
+            quiet_hf_hiss_p10_dbfs: None,
+            hf_hiss_warning: None,
+            music_audit: None,
+            rendered_revision: Some(proj.revision),
+        });
+        let base_rev = proj.revision;
+        let draft_id = propose_draft(
+            &mut proj,
+            base_rev,
+            "test",
+            "tester",
+            "删除开头 2s",
+            vec![EditOp::DeleteRange {
+                start_ms: 0,
+                end_ms: 2_000,
+                reason: "片头废帧".into(),
+                force_speech_cut: false,
+            }],
+        )
+        .unwrap()
+        .draft_id;
+        apply_draft(&mut proj, &draft_id, Some(base_rev)).unwrap();
+        let an = proj.last_analysis.as_ref().unwrap();
+        assert_eq!(an.speech_spans.as_deref(), Some(&[(1_000, 2_500)][..]));
+        let cls = an.audio_classification.as_ref().unwrap();
+        assert_eq!(cls.original_music_spans, vec![(200, 3_500)]);
+        assert_eq!(cls.action_sfx_spans, vec![(1_500, 1_900)]);
+        assert_eq!(cls.system_broadcast_spans, vec![(2_800, 3_200)]);
+        assert!(proj.last_render.is_none());
+    }
+
+    #[test]
+    fn rpc_clip_reorder_paste_remove_sync_linked_items_and_invalidate_caches() {
+        use crate::editor_core::model::{append_media_to_project, AnalysisSummary, AudioClip, MediaAsset, OverlayItem, RenderReport, TimelineMarker};
+        use crate::editor_core::rpc::execute_on_loaded_project;
+        use serde_json::json;
+
+        let mut proj = sample_project();
+        proj.tracks[0].clips[0].duration_ms = 3_000;
+        append_media_to_project(
+            &mut proj,
+            vec![MediaAsset {
+                media_id: "m2".into(),
+                path: "/tmp/second.mp4".into(),
+                duration_ms: 4_000,
+                width: 1080,
+                height: 1920,
+                fps: 30.0,
+                has_audio: true,
+                size_bytes: 1024,
+                sha256_prefix: "m2".into(),
+                preview: None,
+            }],
+        )
+        .unwrap();
+        let c0 = proj.tracks[0].clips[0].clip_id.clone();
+        proj.subtitles = vec![
+            SubtitleCue { cue_id: "s0".into(), start_ms: 500, end_ms: 1_500, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { cue_id: "s1".into(), start_ms: 3_500, end_ms: 4_500, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+        ];
+        proj.overlays = vec![OverlayItem {
+            overlay_id: "ov0".into(),
+            slot_type: "character_intro".into(),
+            start_ms: 200,
+            end_ms: 1_200,
+            text: "角色甲".into(),
+            anchor: crate::editor_core::model::NineGridAnchor::MiddleLeft,
+            design: None,
+            style_preset: "classic".into(),
+            fg_color: "#ffffff".into(),
+            bg_color: "#00000088".into(),
+        }];
+        proj.audio_clips = vec![AudioClip {
+            clip_id: "dub0".into(),
+            track_id: "a2".into(),
+            label: "配音0".into(),
+            path: "/tmp/d.mp3".into(),
+            start_ms: 600,
+            duration_ms: 900,
+            source_in_ms: 0,
+            source_duration_ms: 900,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: None,
+            waveform_peaks: vec![],
+        }];
+        proj.markers = vec![TimelineMarker {
+            marker_id: "mk0".into(),
+            at_ms: 1_000,
+            label: "关键点".into(),
+            color: "#ffcc00".into(),
+        }];
+        proj.last_analysis = Some(AnalysisSummary { analyzed_at: "t".into(), ..Default::default() });
+        proj.last_render = Some(RenderReport {
+            output_path: "/tmp/old.mp4".into(),
+            decoded_duration_ms: 7_000,
+            width: 1080,
+            height: 1920,
+            integrated_lufs: Some(-16.0),
+            true_peak_dbtp: Some(-1.0),
+            encoder_used: "libx264".into(),
+            audit_passed: true,
+            mono_phase_warnings: vec![],
+            quiet_hf_hiss_p10_dbfs: None,
+            hf_hiss_warning: None,
+            music_audit: None,
+            rendered_revision: Some(proj.revision),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sync.hmproj.json");
+
+        // 1. Reorder c0 (0..3000) to index 1 (4000..7000)
+        execute_on_loaded_project("clip.reorder", &json!({"clip_id": c0, "target_index": 1}), &mut proj, &path).unwrap();
+        let s0 = proj.subtitles.iter().find(|s| s.cue_id == "s0").unwrap();
+        let s1 = proj.subtitles.iter().find(|s| s.cue_id == "s1").unwrap();
+        assert_eq!((s0.start_ms, s0.end_ms), (4_500, 5_500));
+        assert_eq!((s1.start_ms, s1.end_ms), (500, 1_500));
+        assert_eq!((proj.overlays[0].start_ms, proj.overlays[0].end_ms), (4_200, 5_200));
+        assert_eq!(proj.audio_clips[0].start_ms, 4_600);
+        assert_eq!(proj.markers[0].at_ms, 5_000);
+        assert!(proj.last_analysis.is_none() && proj.last_render.is_none());
+
+        // 2. Paste clip 0 (c1, 0..4000) after index 0 -> shifts c0 items from 4000+ to 8000+
+        let c1 = proj.tracks[0].clips[0].clip_id.clone();
+        let pasted = execute_on_loaded_project("clip.paste", &json!({"kind": "video", "clip_id": c1}), &mut proj, &path).unwrap();
+        let pasted_id = pasted["clip_id"].as_str().unwrap().to_string();
+        assert_eq!(proj.subtitles.iter().find(|s| s.cue_id == "s0").unwrap().start_ms, 8_500);
+        assert_eq!(proj.markers[0].at_ms, 9_000);
+
+        // 3. Remove pasted clip (4000..8000) -> ripples c0 items back to 4500..5500 & 5000
+        execute_on_loaded_project("clip.remove", &json!({"clip_id": pasted_id}), &mut proj, &path).unwrap();
+        assert_eq!(proj.subtitles.iter().find(|s| s.cue_id == "s0").unwrap().start_ms, 4_500);
+        assert_eq!(proj.markers[0].at_ms, 5_000);
     }
 }

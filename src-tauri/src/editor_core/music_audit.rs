@@ -886,12 +886,18 @@ fn verify_rendered_mp4_music(
         let b_start = clip.start_ms / 250;
         let b_end = (clip.start_ms + dur).div_ceil(250);
         let mut mp4_seg_dbs = Vec::new();
+        let mut mp4_non_speech_dbs = Vec::new();
         for b in b_start..b_end {
             if let Some(&db) = bin_map.get(&b) {
                 mp4_seg_dbs.push(db);
+                let bt = b * 250;
+                if !projected_speech.iter().any(|&(a, e)| bt + 250 > a && bt < e) {
+                    mp4_non_speech_dbs.push(db);
+                }
             }
         }
         let seg_mean_db = mean_opt(&mp4_seg_dbs).unwrap_or(-96.0);
+        let non_speech_mean_db = mean_opt(&mp4_non_speech_dbs);
         let eff_gain = (clip.volume * a3_track_vol * clip_mean_envelope_gain(clip)).clamp(0.0, 5.0);
 
         let src_path = Path::new(&clip.path);
@@ -906,7 +912,20 @@ fn verify_rendered_mp4_music(
                 let src_bins = compute_energy_bins_250ms(&src_pcm, 0, eff_gain.max(0.01));
                 let src_dbs: Vec<f64> = src_bins.iter().map(|(_, db)| *db).collect();
                 let sm = mean_opt(&src_dbs).unwrap_or(-96.0);
-                let corr = normalized_energy_correlation(&mp4_seg_dbs, &src_dbs);
+                let corr_src: Vec<f64> = if (clip.speed - 1.0).abs() > 0.01 && !src_dbs.is_empty() {
+                    (0..mp4_seg_dbs.len())
+                        .map(|i| {
+                            let idx = ((i as f64) * clip.speed)
+                                .round()
+                                .clamp(0.0, (src_dbs.len() - 1) as f64)
+                                as usize;
+                            src_dbs[idx]
+                        })
+                        .collect()
+                } else {
+                    src_dbs
+                };
+                let corr = normalized_energy_correlation(&mp4_seg_dbs, &corr_src);
                 (Some(sm), Some(round3(corr)))
             } else {
                 (None, None)
@@ -916,7 +935,12 @@ fn verify_rendered_mp4_music(
         };
 
         let expected_bgm_db = src_mean_db.unwrap_or(-32.0);
-        let seg_audible = eff_gain >= 0.04 && seg_mean_db > -46.0 && expected_bgm_db > -44.0;
+        let mp4_level_ok = if mp4_non_speech_dbs.len() >= 2 {
+            non_speech_mean_db.unwrap_or(-96.0) > -46.0
+        } else {
+            seg_mean_db > -46.0
+        };
+        let seg_audible = eff_gain >= 0.04 && mp4_level_ok && expected_bgm_db > -44.0;
         if seg_audible {
             audible_segments += 1;
             audible_spans.push((clip.start_ms, clip.start_ms + dur));
@@ -928,6 +952,7 @@ fn verify_rendered_mp4_music(
             "end_ms": clip.start_ms + dur,
             "effective_gain": round3(eff_gain),
             "mp4_mean_dbfs": seg_mean_db,
+            "mp4_non_speech_mean_dbfs": non_speech_mean_db,
             "expected_bgm_dbfs": src_mean_db,
             "energy_correlation": energy_corr,
             "audible": seg_audible
@@ -1159,6 +1184,24 @@ pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Pa
     })
 }
 
+fn fresh_last_render_path(project: &ProjectFile) -> Option<PathBuf> {
+    let report = project.last_render.as_ref()?;
+    let path = PathBuf::from(&report.output_path);
+    if !path.is_file() {
+        return None;
+    }
+    if let Some(rev) = report.rendered_revision {
+        return (rev == project.revision).then_some(path);
+    }
+    let updated_at_ms = chrono::DateTime::parse_from_rfc3339(&project.updated_at)
+        .ok()
+        .map(|dt| dt.timestamp_millis().max(0) as u64);
+    match (file_stamp(&path).0, updated_at_ms) {
+        (Some(mtime), Some(upd)) if mtime.saturating_add(3_000) >= upd => Some(path),
+        _ => None,
+    }
+}
+
 /// 生成供多模态 Agent 实听的混音切片 MP3 并写入试听凭据。
 pub fn render_mix_audition_mp3(
     tools: &FfmpegTools,
@@ -1180,26 +1223,10 @@ pub fn render_mix_audition_mp3(
         fs::create_dir_all(parent)
             .map_err(|e| EditorError::io_error(format!("创建混音试听目录失败: {e}")))?;
     }
-    // 仅当显式指定 video_path，或 last_render 文件 mtime 不早于工程 updated_at 时才切片成片 MP4，防止拿过期旧成片盖新 revision 章
-    let updated_at_ms = chrono::DateTime::parse_from_rfc3339(&project.updated_at)
-        .ok()
-        .map(|dt| dt.timestamp_millis().max(0) as u64);
     let resolved_video = video_path
         .map(Path::to_path_buf)
         .filter(|p| p.is_file())
-        .or_else(|| {
-            project
-                .last_render
-                .as_ref()
-                .map(|r| PathBuf::from(&r.output_path))
-                .filter(|p| {
-                    p.is_file()
-                        && match (file_stamp(p).0, updated_at_ms) {
-                            (Some(mtime), Some(upd)) => mtime >= upd,
-                            _ => false,
-                        }
-                })
-        });
+        .or_else(|| fresh_last_render_path(project));
 
     let source_kind;
     if let Some(ref vp) = resolved_video {
@@ -1226,7 +1253,7 @@ pub fn render_mix_audition_mp3(
             .iter()
             .filter(|c| c.track_id == "a3" && !c.muted && c.duration_ms > 0 && c.volume > 0.001)
             .collect();
-        let duck = Ducking::for_export(project, tools).ok();
+        let duck = Ducking::analyze(project, tools).ok();
         let dlg_pcm = decode_source_dialogue_pcm_16k(tools, project, total_ms);
         let bgm_pcm = synthesize_a3_pcm_16k(tools, &active_a3, a3_vol, duck.as_ref(), total_ms);
         let mut bgm_f32: Vec<f32> = bgm_pcm.iter().map(|&s| s as f32 / 32768.0).collect();
@@ -1533,21 +1560,53 @@ pub fn audit_project_with_options(
     };
     let ducking_active = project.audio_mix.music_duck && (!speech_spans.is_empty() || !system_spans.is_empty());
 
-    // 如提供了导出 MP4 路径（或非预览且允许沿用最近导出文件），实测验证成片音轨
+    // 如提供了导出 MP4 路径（或非预览且允许沿用最近有效导出文件），实测验证成片音轨
     let resolved_video = video_path.map(Path::to_path_buf).or_else(|| {
         if opts.is_preview || opts.ignore_last_render {
             None
         } else {
-            project
-                .last_render
-                .as_ref()
-                .map(|r| std::path::PathBuf::from(&r.output_path))
-                .filter(|p| p.is_file())
+            fresh_last_render_path(project)
         }
     });
     let mp4_verification = match (tools, resolved_video.as_deref()) {
         (Some(t), Some(vp)) => verify_rendered_mp4_music(t, project, vp, &active_a3, &speech_spans, a3_vol),
         _ => None,
+    };
+
+    // 在触发异常 1/2/4 之前先合成真实 A3 PCM 并逐 500ms 窗判定真实可听区间（含 Ducking + gain_points + a3_vol）
+    let utterance_spans = {
+        let raw = super::automix::dialogue_focus_spans(project);
+        if raw.is_empty() {
+            speech_spans.clone()
+        } else {
+            raw
+        }
+    };
+    let synth_bgm_pcm = if !a3_muted && a3_vol > 0.001 && !active_a3.is_empty() {
+        tools.map(|ff| synthesize_a3_pcm_16k(ff, &active_a3, a3_vol, duck_opt.as_ref(), total_ms))
+    } else {
+        None
+    };
+    let (audible_bgm_ms, audible_coverage_ratio) = if let Some(ref bgm_pcm) = synth_bgm_pcm {
+        if !bgm_pcm.is_empty() {
+            const W: usize = 8000; // 500ms @ 16kHz
+            let mut spans = Vec::new();
+            for (wi, chunk) in bgm_pcm.chunks(W).enumerate() {
+                let sum_sq: f64 = chunk.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+                let db = 10.0 * (sum_sq / chunk.len().max(1) as f64 + 1e-10).log10();
+                if db > -44.0 {
+                    let s = (wi as u64) * 500;
+                    spans.push((s, (s + 500).min(total_ms)));
+                }
+            }
+            let ms: u64 = merge_intervals(spans).iter().map(|(a, b)| b - a).sum();
+            let cov = if total_ms > 0 { round3(ms as f64 / total_ms as f64) } else { 0.0 };
+            (ms, cov)
+        } else {
+            (audible_bgm_ms, audible_coverage_ratio)
+        }
+    } else {
+        (audible_bgm_ms, audible_coverage_ratio)
     };
 
     // 8 类异常触发器
@@ -1616,42 +1675,6 @@ pub fn audit_project_with_options(
             format!("存在连续 {max_consec_high_conflict_unscored} 个强冲突/高悬念/反转场景完全缺少情绪配乐"),
         ));
     }
-
-    // 提前合成真实 A3 PCM 并逐 500ms 窗判定真实可听区间（含 Ducking + gain_points + a3_vol）
-    let utterance_spans = {
-        let raw = super::automix::dialogue_focus_spans(project);
-        if raw.is_empty() {
-            speech_spans.clone()
-        } else {
-            raw
-        }
-    };
-    let synth_bgm_pcm = if !a3_muted && a3_vol > 0.001 && !active_a3.is_empty() {
-        tools.map(|ff| synthesize_a3_pcm_16k(ff, &active_a3, a3_vol, duck_opt.as_ref(), total_ms))
-    } else {
-        None
-    };
-    let (audible_bgm_ms, audible_coverage_ratio) = if let Some(ref bgm_pcm) = synth_bgm_pcm {
-        if !bgm_pcm.is_empty() {
-            const W: usize = 8000; // 500ms @ 16kHz
-            let mut spans = Vec::new();
-            for (wi, chunk) in bgm_pcm.chunks(W).enumerate() {
-                let sum_sq: f64 = chunk.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
-                let db = 10.0 * (sum_sq / chunk.len().max(1) as f64 + 1e-10).log10();
-                if db > -44.0 {
-                    let s = (wi as u64) * 500;
-                    spans.push((s, (s + 500).min(total_ms)));
-                }
-            }
-            let ms: u64 = merge_intervals(spans).iter().map(|(a, b)| b - a).sum();
-            let cov = if total_ms > 0 { round3(ms as f64 / total_ms as f64) } else { 0.0 };
-            (ms, cov)
-        } else {
-            (audible_bgm_ms, audible_coverage_ratio)
-        }
-    } else {
-        (audible_bgm_ms, audible_coverage_ratio)
-    };
 
     // 异常 4：音乐轨存在但最终成片听不到（含可听覆盖率低于目标下限与非对白 BGM 窗过低）
     if !active_a3.is_empty() {
@@ -2273,5 +2296,149 @@ mod tests {
             "expected BGM_PUMPING_BURSTS, got flags={flags:?}"
         );
         assert!(metrics["bgm_pumping_burst_count"].as_u64().unwrap_or(0) >= 3);
+    }
+
+    #[test]
+    fn audit_uses_real_pcm_audible_coverage_for_coverage_below_target() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let silent_wav = dir.path().join("silent.wav");
+        let st = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=10",
+            ])
+            .arg(&silent_wav)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let mut p = make_test_project(10_000);
+        p.audio_mix.bgm_volume = 0.8;
+        p.audio_clips.push(AudioClip {
+            clip_id: "s1".into(),
+            track_id: "a3".into(),
+            label: "静音假配乐".into(),
+            path: silent_wav.display().to_string(),
+            start_ms: 0,
+            duration_ms: 8_500,
+            source_in_ms: 0,
+            source_duration_ms: 10_000,
+            speed: 1.0,
+            volume: 0.9,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: Some("local_story_match".into()),
+            stem_origin: Some("dramatic_bgm:suspense".into()),
+            waveform_peaks: vec![],
+        });
+        let report = audit_project(&p, Some(&tools), None, Some("standard"));
+        assert_eq!(report["passed"], false, "silent A3 PCM must fail audit: {report}");
+        assert_eq!(report["audible_bgm_coverage_ratio"], 0.0);
+        let codes: Vec<&str> = report["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&"COVERAGE_BELOW_TARGET"),
+            "expected COVERAGE_BELOW_TARGET from real PCM, got {codes:?}"
+        );
+    }
+
+    #[test]
+    fn fresh_last_render_path_checks_rendered_revision_and_rejects_stale_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("out.mp4");
+        fs::write(&mp4, b"dummy").unwrap();
+        let mut p = make_test_project(10_000);
+        p.revision = 5;
+        p.updated_at = "2099-01-01T00:00:00Z".into();
+        p.last_render = Some(super::super::model::RenderReport {
+            output_path: mp4.display().to_string(),
+            decoded_duration_ms: 10_000,
+            width: 854,
+            height: 480,
+            integrated_lufs: Some(-16.0),
+            true_peak_dbtp: Some(-1.2),
+            encoder_used: "libx264".into(),
+            audit_passed: true,
+            mono_phase_warnings: vec![],
+            quiet_hf_hiss_p10_dbfs: None,
+            hf_hiss_warning: None,
+            music_audit: None,
+            rendered_revision: Some(5),
+        });
+        assert_eq!(fresh_last_render_path(&p).as_deref(), Some(mp4.as_path()));
+        p.revision = 6;
+        assert!(fresh_last_render_path(&p).is_none());
+    }
+
+    #[test]
+    fn verify_rendered_mp4_music_flags_missing_bgm_on_non_speech_bins() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src_bgm = dir.path().join("bgm.wav");
+        let out_mp4 = dir.path().join("no_bgm_in_mix.mp4");
+        let st1 = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=16000:duration=6",
+            ])
+            .arg(&src_bgm)
+            .status()
+            .unwrap();
+        assert!(st1.success());
+        let st2 = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=160x90:r=24:d=6",
+                "-f", "lavfi", "-i", "aevalsrc='if(lt(t,2),0.5*sin(2*PI*440*t),0)':s=48000:d=6",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-ar", "48000", "-shortest",
+            ])
+            .arg(&out_mp4)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+
+        let p = make_test_project(6_000);
+        let clip = AudioClip {
+            clip_id: "b1".into(),
+            track_id: "a3".into(),
+            label: "应有配乐".into(),
+            path: src_bgm.display().to_string(),
+            start_ms: 0,
+            duration_ms: 6_000,
+            source_in_ms: 0,
+            source_duration_ms: 6_000,
+            speed: 1.0,
+            volume: 0.8,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: vec![],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: Some("dramatic_bgm:suspense".into()),
+            waveform_peaks: vec![],
+        };
+        let res = verify_rendered_mp4_music(&tools, &p, &out_mp4, &[&clip], &[(0, 2_000)], 0.8)
+            .expect("verification result");
+        assert_eq!(res["bgm_audible_segment_count"], 0, "res={res}");
+        assert_eq!(res["bgm_detected_in_mp4"], false, "res={res}");
     }
 }

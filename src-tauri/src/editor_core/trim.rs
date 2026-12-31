@@ -94,6 +94,18 @@ impl Ripple {
             analysis
                 .non_silent_spans
                 .retain_mut(|(start, end)| self.range(start, end));
+            if let Some(ref mut speech) = analysis.speech_spans {
+                speech.retain_mut(|(start, end)| self.range(start, end));
+            }
+            if let Some(ref mut cls) = analysis.audio_classification {
+                for spans in [
+                    &mut cls.original_music_spans,
+                    &mut cls.action_sfx_spans,
+                    &mut cls.system_broadcast_spans,
+                ] {
+                    spans.retain_mut(|(start, end)| self.range(start, end));
+                }
+            }
             analysis
                 .shots
                 .retain_mut(|s| self.range(&mut s.start_ms, &mut s.end_ms));

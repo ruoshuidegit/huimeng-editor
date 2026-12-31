@@ -1770,6 +1770,8 @@ pub struct RenderReport {
     pub hf_hiss_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music_audit: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

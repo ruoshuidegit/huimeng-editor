@@ -202,6 +202,129 @@ impl Clock<'_> {
         clip.duration_ms = duration;
         Ok(())
     }
+
+    fn slice_separated_clip(&self, project_id: &str, clip: AudioClip) -> Vec<AudioClip> {
+        let clip_start = clip.start_ms;
+        let clip_end = clip.end_ms();
+        if clip_end <= clip_start {
+            return Vec::new();
+        }
+        let mut raw_pieces: Vec<(u64, u64, u64, u64)> = Vec::new();
+        let mut cursor = clip_start;
+        for part in &self.0 {
+            if part.end <= cursor {
+                continue;
+            }
+            if part.start >= clip_end {
+                break;
+            }
+            if part.start > cursor {
+                let ge = part.start.min(clip_end);
+                let os = self.at(cursor);
+                let oe = self.at(ge);
+                if oe > os {
+                    raw_pieces.push((cursor, ge, os, oe));
+                }
+            }
+            let s = part.start.max(cursor);
+            let e = part.end.min(clip_end);
+            if part.duration > 0 && e > s {
+                let os = part.at(s);
+                let oe = part.at(e);
+                if oe > os {
+                    raw_pieces.push((s, e, os, oe));
+                }
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < clip_end {
+            let os = self.at(cursor);
+            let oe = self.at(clip_end);
+            if oe > os {
+                raw_pieces.push((cursor, clip_end, os, oe));
+            }
+        }
+        let mut merged: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(raw_pieces.len());
+        for (s, e, os, oe) in raw_pieces {
+            if let Some(last) = merged.last_mut() {
+                let r1 = (last.1 - last.0) as f64 / (last.3 - last.2).max(1) as f64;
+                let r2 = (e - s) as f64 / (oe - os).max(1) as f64;
+                if s == last.1 && os == last.3 && (r1 - r2).abs() < 1e-3 {
+                    last.1 = e;
+                    last.3 = oe;
+                    continue;
+                }
+            }
+            merged.push((s, e, os, oe));
+        }
+        let total = merged.len();
+        let mut out = Vec::with_capacity(total);
+        for (pi, (in_s, in_e, out_s, out_e)) in merged.into_iter().enumerate() {
+            let mut dur = out_e.saturating_sub(out_s);
+            if dur == 0 {
+                continue;
+            }
+            let src_adv = ((in_s - clip_start) as f64 * clip.speed).round() as u64;
+            let new_src_in = clip.source_in_ms.saturating_add(src_adv);
+            let piece_speed = (clip.speed * (in_e - in_s) as f64 / dur as f64).clamp(0.25, 4.0);
+            if clip.source_duration_ms > 0 {
+                let max_avail = ((clip.source_duration_ms.saturating_sub(new_src_in)) as f64
+                    / piece_speed)
+                    .round() as u64;
+                if max_avail == 0 {
+                    continue;
+                }
+                dur = dur.min(max_avail);
+            }
+            let mut next = clip.clone();
+            if pi > 0 {
+                next.clip_id = stable_uuid(
+                    project_id,
+                    &format!("sep:{}:{}:{}", clip.clip_id, in_s, in_e),
+                );
+            }
+            let rel_s = in_s - clip_start;
+            let rel_e = in_e - clip_start;
+            let map_local = |ms: u64| {
+                self.at(clip_start.saturating_add(ms))
+                    .saturating_sub(out_s)
+                    .min(dur)
+            };
+            next.fade_in_ms = if pi == 0 {
+                map_local(clip.fade_in_ms).min(dur / 2)
+            } else {
+                10.min(dur / 2)
+            };
+            next.fade_out_ms = if pi + 1 == total {
+                dur.saturating_sub(map_local(clip.duration_ms.saturating_sub(clip.fade_out_ms)))
+                    .min(dur.saturating_sub(next.fade_in_ms))
+            } else {
+                10.min(dur.saturating_sub(next.fade_in_ms))
+            };
+            next.gain_points.retain_mut(|pt| {
+                if pt.time_ms < rel_s || pt.time_ms > rel_e {
+                    return false;
+                }
+                pt.time_ms = map_local(pt.time_ms);
+                true
+            });
+            next.gain_points.sort_by_key(|pt| pt.time_ms);
+            next.gain_points.dedup_by(|a, b| {
+                if a.time_ms == b.time_ms {
+                    b.level = a.level;
+                    true
+                } else {
+                    false
+                }
+            });
+            next.start_ms = out_s;
+            next.duration_ms = dur;
+            next.source_in_ms = new_src_in;
+            next.speed = piece_speed;
+            out.push(next);
+        }
+        out
+    }
 }
 
 fn make_piece(
@@ -558,6 +681,18 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         {
             clock.dub(&mut clip, a2_locked)?;
             kept_audio.push(clip);
+        } else if clip.stem_origin.as_deref() == Some("separated")
+            && matches!(clip.track_id.as_str(), "a2" | "a4" | "a5" | "a6")
+        {
+            let tid_locked = project
+                .audio_tracks
+                .iter()
+                .any(|t| t.track_id == clip.track_id && t.locked);
+            if tid_locked || clip.locked {
+                kept_audio.push(clip);
+            } else {
+                kept_audio.extend(clock.slice_separated_clip(&project.project_id, clip));
+            }
         } else if clip.track_id == "a2" {
             if a2_locked || clip.locked {
                 kept_audio.push(clip);
@@ -1472,7 +1607,7 @@ mod tests {
         apply(&mut p, &agg_plan).unwrap();
         assert_eq!(p.total_duration_ms(), 4000);
         let kept_sep = p.audio_clips.iter().find(|c| c.clip_id == "sep_a2").unwrap();
-        assert_eq!((kept_sep.start_ms, kept_sep.duration_ms), (0, 4000));
+        assert_eq!((kept_sep.start_ms, kept_sep.duration_ms, kept_sep.source_in_ms), (0, 4000, 4000));
 
         // 真实未静音配音仍报 SPEECH_PROTECTED
         let mut p_real = init_project_from_media_list(None, vec![asset("one"), asset("two")]).unwrap();
@@ -1564,5 +1699,46 @@ mod tests {
         let ctx = p.script_context.as_ref().unwrap();
         assert_eq!(ctx.scenes[0].cue_id, None);
         assert_eq!(ctx.scenes[1].cue_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn separated_a2_and_a5_split_with_exact_source_in_across_interior_removal() {
+        let mut a = asset("one");
+        a.duration_ms = 8_000;
+        let mut p = init_project_from_media_list(None, vec![a]).unwrap();
+        p.tracks[0].clips[0].start_ms = 0;
+        p.tracks[0].clips[0].duration_ms = 8_000;
+        let mk_sep = |id: &str, tid: &str| {
+            let mut c = audio(tid);
+            c.clip_id = id.into();
+            c.start_ms = 0;
+            c.duration_ms = 8_000;
+            c.source_in_ms = 0;
+            c.source_duration_ms = 8_000;
+            c.stem_origin = Some("separated".into());
+            c
+        };
+        p.audio_clips = vec![mk_sep("sep_a2", "a2"), mk_sep("sep_a5", "a5")];
+        let plan = SmartPlan {
+            trim_aggressiveness: "aggressive".into(),
+            before_ms: 8_000,
+            duration_ms: 6_000,
+            removals: vec![Removal {
+                start_ms: 2_000,
+                end_ms: 4_000,
+                reason: "删除中间无声段".into(),
+            }],
+            decisions: vec![clip("clip_1", 0, 2_000), clip("clip_1", 4_000, 8_000)],
+            ..Default::default()
+        };
+        apply(&mut p, &plan).unwrap();
+        for tid in ["a2", "a5"] {
+            let mut pieces: Vec<_> = p.audio_clips.iter().filter(|c| c.track_id == tid).collect();
+            pieces.sort_by_key(|c| c.start_ms);
+            assert_eq!(pieces.len(), 2, "track {tid} must split into 2 pieces: {pieces:?}");
+            assert_eq!((pieces[0].start_ms, pieces[0].duration_ms, pieces[0].source_in_ms), (0, 2_000, 0));
+            assert_eq!((pieces[1].start_ms, pieces[1].duration_ms, pieces[1].source_in_ms), (2_000, 4_000, 4_000));
+            assert_ne!(pieces[0].clip_id, pieces[1].clip_id);
+        }
     }
 }

@@ -29,15 +29,11 @@ fn voice_regions(pcm: &[i16]) -> Result<Vec<Span>, EditorError> {
     }
     let mut frame_db: Vec<f64> = Vec::with_capacity(frames.len());
     let mut frame_zcr: Vec<f64> = Vec::with_capacity(frames.len());
-    let mut active_db: Vec<f64> = Vec::new();
     for frame in &frames {
         let sum_sq: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
         let rms = (sum_sq / frame.len() as f64).sqrt() / 32768.0;
         let db = 20.0 * rms.max(1e-6).log10();
         frame_db.push(db);
-        if db > -65.0 {
-            active_db.push(db);
-        }
         let mut crossings = 0usize;
         for w in frame.windows(2) {
             if (w[0] >= 0) != (w[1] >= 0) {
@@ -45,30 +41,6 @@ fn voice_regions(pcm: &[i16]) -> Result<Vec<Span>, EditorError> {
             }
         }
         frame_zcr.push(crossings as f64 / frame.len().max(1) as f64);
-    }
-    active_db.sort_by(|a, b| a.total_cmp(b));
-    let (p25_db, p50_db, p75_db) = if active_db.len() >= 10 {
-        let p25 = active_db[active_db.len() / 4];
-        let p50 = active_db[active_db.len() / 2];
-        let p75 = active_db[(active_db.len() * 3) / 4];
-        (p25, p50, p75)
-    } else {
-        (-65.0, -65.0, -65.0)
-    };
-
-    // 计算 2 秒滑窗局地底噪（p25），区分持续雨声/引擎底噪与前景人声起伏。
-    let mut local_floor = vec![p25_db; frames.len()];
-    if frames.len() >= 50 {
-        let half = 50usize; // +/- 1.0s
-        let mut scratch = Vec::with_capacity(101);
-        for (i, out) in local_floor.iter_mut().enumerate() {
-            let lo = i.saturating_sub(half);
-            let hi = (i + half + 1).min(frames.len());
-            scratch.clear();
-            scratch.extend_from_slice(&frame_db[lo..hi]);
-            scratch.sort_by(|a, b| a.total_cmp(b));
-            *out = scratch[scratch.len() / 4];
-        }
     }
 
     let mut vad = Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::VeryAggressive);
@@ -78,6 +50,56 @@ fn voice_regions(pcm: &[i16]) -> Result<Vec<Span>, EditorError> {
             vad.is_voice_segment(frame)
                 .map_err(|_| EditorError::io_error("本机人声检测失败"))?,
         );
+    }
+
+    let mut all_db_clamped: Vec<f64> = frame_db.iter().map(|&d| d.max(-65.0)).collect();
+    all_db_clamped.sort_by(|a, b| a.total_cmp(b));
+    let p10_all = all_db_clamped[all_db_clamped.len() / 10];
+    let p25_all = all_db_clamped[all_db_clamped.len() / 4];
+    let p50_all = all_db_clamped[all_db_clamped.len() / 2];
+    let p75_all = all_db_clamped[(all_db_clamped.len() * 3) / 4];
+
+    let mut non_vad_db: Vec<f64> = frame_db
+        .iter()
+        .zip(&vad_hits)
+        .filter(|(_, &hit)| !hit)
+        .map(|(&d, _)| d.max(-65.0))
+        .collect();
+    non_vad_db.sort_by(|a, b| a.total_cmp(b));
+    let floor_db = if non_vad_db.len() >= 10 {
+        non_vad_db[non_vad_db.len() / 3]
+    } else if p25_all > -38.0 && (p75_all - p25_all) < 7.0 {
+        p25_all
+    } else {
+        p10_all.min(-42.0)
+    };
+
+    // 计算 ±2 秒滑窗局地底噪（优先非 VAD 帧），区分持续雨声/引擎底噪与前景人声起伏。
+    let mut local_floor = vec![floor_db; frames.len()];
+    if frames.len() >= 50 {
+        let half = 100usize; // +/- 2.0s
+        let mut non_vad_win = Vec::with_capacity(201);
+        let mut all_win = Vec::with_capacity(201);
+        for (i, out) in local_floor.iter_mut().enumerate() {
+            let lo = i.saturating_sub(half);
+            let hi = (i + half + 1).min(frames.len());
+            non_vad_win.clear();
+            all_win.clear();
+            for j in lo..hi {
+                let d = frame_db[j].max(-65.0);
+                all_win.push(d);
+                if !vad_hits[j] {
+                    non_vad_win.push(d);
+                }
+            }
+            if non_vad_win.len() >= 6 {
+                non_vad_win.sort_by(|a, b| a.total_cmp(b));
+                *out = non_vad_win[non_vad_win.len() / 3];
+            } else {
+                all_win.sort_by(|a, b| a.total_cmp(b));
+                *out = all_win[all_win.len() / 10];
+            }
+        }
     }
 
     let build_spans = |gate_db: f64, min_local_snr: f64, reject_rain_zcr: bool| -> Vec<Span> {
@@ -103,16 +125,17 @@ fn voice_regions(pcm: &[i16]) -> Result<Vec<Span>, EditorError> {
         spans
     };
 
-    let mut spans = build_spans((-34.0_f64).max(p25_db + 5.5), 2.5, true);
-    if frames.len() >= 250 {
+    let mut spans = build_spans((-34.0_f64).max(floor_db + 5.5), 2.5, true);
+    let elevated_ambient_floor = floor_db > -40.0 || (p25_all > -38.0 && (p75_all - p25_all) < 9.0);
+    if frames.len() >= 250 && elevated_ambient_floor {
         let total_ms = (frames.len() as u64) * 20;
         let voiced_ms: u64 = spans.iter().map(|(a, b)| b - a).sum();
         if (voiced_ms as f64) > (total_ms as f64) * 0.62 {
             // 持续雨声/引擎/风雪强底噪场景下抬高前景信噪比门限，防止整段配乐被压死。
-            spans = build_spans((-26.0_f64).max(p50_db + 3.5), 4.5, true);
+            spans = build_spans((-26.0_f64).max(p50_all + 3.5), 4.5, true);
             let voiced2: u64 = spans.iter().map(|(a, b)| b - a).sum();
             if (voiced2 as f64) > (total_ms as f64) * 0.68 {
-                spans = build_spans((-22.0_f64).max(p75_db + 1.5), 6.0, true);
+                spans = build_spans((-22.0_f64).max(p75_all + 1.5), 6.0, true);
             }
         }
     }
@@ -346,7 +369,6 @@ pub(super) fn scan_voice_and_energy_50ms(
     }
     let mut voice_spans = Vec::new();
     let mut energy_50ms = Vec::new();
-    let mut active_db = Vec::new();
     for off in (0..dur).step_by(300_000) {
         let len = (dur - off).min(300_000);
         let pcm = decode_clip_pcm_16k(tools, path, start + off, len);
@@ -366,14 +388,20 @@ pub(super) fn scan_voice_and_energy_50ms(
             let rms = (sum_sq / chunk.len() as f64).sqrt() / 32768.0;
             let db = 20.0 * rms.max(1e-6).log10();
             energy_50ms.push((off + (idx as u64) * 50, db));
-            if db > -65.0 {
-                active_db.push(db);
-            }
         }
     }
-    active_db.sort_by(|a, b| a.total_cmp(b));
-    let noise_floor_db = if active_db.len() >= 4 {
-        active_db[active_db.len() / 4]
+    let mut non_voice_db: Vec<f64> = energy_50ms
+        .iter()
+        .filter(|&&(t, _)| !voice_spans.iter().any(|&(a, b)| t < b && t + 50 > a))
+        .map(|&(_, db)| db.max(-65.0))
+        .collect();
+    let mut all_db: Vec<f64> = energy_50ms.iter().map(|&(_, db)| db.max(-65.0)).collect();
+    non_voice_db.sort_by(|a, b| a.total_cmp(b));
+    all_db.sort_by(|a, b| a.total_cmp(b));
+    let noise_floor_db = if non_voice_db.len() >= 4 {
+        non_voice_db[non_voice_db.len() / 4]
+    } else if all_db.len() >= 4 {
+        all_db[all_db.len() / 10].min(-45.0)
     } else {
         -55.0
     };
@@ -1083,10 +1111,58 @@ mod tests {
             .1;
         assert!(quiet_db < -50.0, "expected silence at 200ms, got {quiet_db}");
         assert!(loud_db > -20.0, "expected tone at 1400ms, got {loud_db}");
-        assert!(profile.noise_floor_db.is_finite());
+        assert!(
+            profile.noise_floor_db <= -55.0,
+            "expected digital-silence floor <= -55 dBFS, got {}",
+            profile.noise_floor_db
+        );
+        assert!(
+            profile.voice_spans.len() >= 2,
+            "expected both tone bursts detected without floor lock-on, got {:?}",
+            profile.voice_spans
+        );
         // Raw voice_spans are never bridged across a 1.5s gap.
         for pair in profile.voice_spans.windows(2) {
             assert!(pair[1].0 > pair[0].1);
         }
+    }
+
+    #[test]
+    fn voice_regions_detects_clean_and_dense_dialogue_over_digital_silence() {
+        let make_signal = |dur_ms: usize, bursts: &[(usize, usize)]| -> Vec<i16> {
+            let sr = 16_000usize;
+            let mut pcm = vec![0i16; dur_ms * sr / 1000];
+            for &(bs, be) in bursts {
+                let s = bs * sr / 1000;
+                let e = (be * sr / 1000).min(pcm.len());
+                for (idx, sample) in pcm[s..e].iter_mut().enumerate() {
+                    let t = (s + idx) as f64 / sr as f64;
+                    let sig = 0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+                    *sample = (sig * 32767.0).clamp(-32767.0, 32767.0) as i16;
+                }
+            }
+            pcm
+        };
+
+        // (a) Sparse clean bursts over exact digital silence must not lock noise floor onto speech.
+        let sparse = make_signal(5_000, &[(800, 1_800), (3_000, 4_100)]);
+        let sparse_spans = voice_regions(&sparse).unwrap();
+        let sparse_ms: u64 = sparse_spans.iter().map(|(a, b)| b - a).sum();
+        assert!(
+            sparse_ms >= 1_600,
+            "clean sparse dialogue lost to floor lock-on: {sparse_spans:?}"
+        );
+
+        // (b) Dense clean dialogue (~72% voiced over digital silence) must not trigger ambient escalation.
+        let dense = make_signal(
+            6_000,
+            &[(100, 1_600), (1_900, 3_400), (3_700, 5_000)],
+        );
+        let dense_spans = voice_regions(&dense).unwrap();
+        let dense_ms: u64 = dense_spans.iter().map(|(a, b)| b - a).sum();
+        assert!(
+            dense_ms >= 3_600,
+            "dense clean dialogue wiped out by ambient escalation: {dense_spans:?} ({dense_ms}ms)"
+        );
     }
 }

@@ -125,12 +125,19 @@ const DELIVERY_PREFIXES: &[&str] = &[
 ];
 
 fn strip_delivery_prefix(raw: &str) -> (Option<&'static str>, &str) {
+    strip_delivery_prefix_inner(raw, true)
+}
+
+fn strip_delivery_prefix_inner(raw: &str, allow_colon: bool) -> (Option<&'static str>, &str) {
     let trimmed = raw.trim_start();
     for &tag in DELIVERY_PREFIXES {
         if let Some(rest) = trimmed.strip_prefix(tag) {
             if let Some(first) = rest.chars().next() {
                 if first.is_whitespace() {
                     return (Some(tag), rest.trim_start());
+                }
+                if allow_colon && (first == ':' || first == '：') {
+                    return (Some(tag), rest[first.len_utf8()..].trim_start());
                 }
             }
         }
@@ -293,40 +300,136 @@ fn infer_role(kind_hint: Option<&str>, raw_text: &str) -> &'static str {
     }
 }
 
+fn strip_balanced_square_brackets(input: &str) -> String {
+    let mut s = input.to_string();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(s.len());
+        let mut changed = false;
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            let closer = match c {
+                '【' => Some('】'),
+                '[' => Some(']'),
+                _ => None,
+            };
+            if let Some(end_ch) = closer {
+                let mut found = false;
+                let mut buf = String::new();
+                buf.push(c);
+                for inner in chars.by_ref() {
+                    buf.push(inner);
+                    if inner == end_ch {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    changed = true;
+                } else {
+                    out.push_str(&buf);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        s = out;
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn find_depth_zero_colon(s: &str) -> Option<(usize, usize)> {
+    let mut depth_paren = 0usize;
+    let mut depth_square = 0usize;
+    let mut depth_lentic = 0usize;
+    let mut depth_tortoise = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '（' => depth_paren += 1,
+            ')' | '）' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_square += 1,
+            ']' => depth_square = depth_square.saturating_sub(1),
+            '【' => depth_lentic += 1,
+            '】' => depth_lentic = depth_lentic.saturating_sub(1),
+            '〔' => depth_tortoise += 1,
+            '〕' => depth_tortoise = depth_tortoise.saturating_sub(1),
+            ':' | '：'
+                if depth_paren == 0
+                    && depth_square == 0
+                    && depth_lentic == 0
+                    && depth_tortoise == 0 =>
+            {
+                return Some((i, c.len_utf8()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_speaker_prefix(raw: &str, strip_role_tags: bool) -> (&str, Option<String>) {
-    let (_, trimmed) = strip_delivery_prefix(raw);
-    let trimmed = trimmed.trim();
-    let sep_pos = trimmed
-        .char_indices()
-        .find(|(_, c)| *c == '：' || *c == ':')
-        .map(|(i, c)| (i, c.len_utf8()));
-    let Some((idx, sep_len)) = sep_pos else {
-        return (trimmed, None);
-    };
-    let prefix = trimmed[..idx].trim();
-    let rest = trimmed[idx + sep_len..].trim();
-    let p_chars = prefix.chars().count();
-    let bad = prefix.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '，' | '。' | '！' | '？' | '；' | '、' | '〔' | '〕' | '【' | '】' | '[' | ']'
-            )
-    });
-    if p_chars == 0 || p_chars > 12 || rest.is_empty() || bad {
-        return (trimmed, None);
-    }
-    if is_role_prefix_keyword(prefix) {
-        return if strip_role_tags {
-            (rest, None)
-        } else {
-            (trimmed, None)
+    let mut cur = raw.trim();
+    for _ in 0..3 {
+        let (d_tag, after_d) = strip_delivery_prefix_inner(cur, strip_role_tags);
+        if d_tag.is_some() {
+            cur = after_d.trim();
+            continue;
+        }
+        let Some((idx, sep_len)) = find_depth_zero_colon(cur) else {
+            return (cur, None);
         };
+        let prefix = cur[..idx].trim();
+        let rest = cur[idx + sep_len..].trim();
+        if rest.is_empty() || prefix.chars().count() > 24 {
+            return (cur, None);
+        }
+        let (no_stage, _) = strip_stage_brackets(prefix);
+        let clean_prefix_owned = strip_balanced_square_brackets(&no_stage);
+        let clean_prefix = clean_prefix_owned.trim();
+        if clean_prefix.is_empty() {
+            if strip_role_tags {
+                cur = rest;
+                continue;
+            }
+            return (cur, None);
+        }
+        let p_chars = clean_prefix.chars().count();
+        let bad = clean_prefix.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '；'
+                        | '、'
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                        | '〔'
+                        | '〕'
+                        | '【'
+                        | '】'
+                        | '['
+                        | ']'
+                )
+        });
+        if p_chars == 0 || p_chars > 12 || bad {
+            return (cur, None);
+        }
+        if is_role_prefix_keyword(clean_prefix) {
+            if strip_role_tags {
+                cur = rest;
+                continue;
+            }
+            return (cur, None);
+        }
+        return (rest, Some(clean_prefix.to_string()));
     }
-    if prefix.contains(['（', '）', '(', ')']) {
-        return (trimmed, None);
-    }
-    (rest, Some(prefix.to_string()))
+    (cur, None)
 }
 
 fn strip_trailing_subtitle_period(text: &str) -> String {
@@ -393,7 +496,7 @@ fn detect_tail_black_start_ms(
 /// 清洗台词文本，返回 `(正文, role, speaker)`。
 pub fn clean_dialogue_text(raw: &str) -> (String, &'static str, Option<String>) {
     let role = infer_role(None, raw);
-    let (without_speaker, speaker) = strip_speaker_prefix(raw, false);
+    let (without_speaker, speaker) = strip_speaker_prefix(raw, true);
     let (stripped, removed) = strip_stage_brackets(without_speaker);
     let text = strip_trailing_subtitle_period(&collapse_spaces_and_punct(&stripped, removed));
     (text, role, speaker)
@@ -987,6 +1090,44 @@ pub fn parse_drafts_or_subtitle_cues_json(raw: &str) -> Result<DraftCueBundle, E
 }
 
 /// 将分镜台词 bundle 按片段顺序/draft_id 投影到工程时间轴并可选执行 VAD 声学对齐。
+/// 当对话字幕未携带说话人且覆盖它的主轨片段仅登记了唯一角色时，自动回填说话人。
+pub(crate) fn backfill_single_clip_speakers(project: &ProjectFile, cues: &mut [SubtitleCue]) {
+    let Some(track) = project.primary_video_track() else {
+        return;
+    };
+    for cue in cues.iter_mut() {
+        if cue.speaker.is_some() || cue.role != "dialogue" {
+            continue;
+        }
+        let best_clip = track
+            .clips
+            .iter()
+            .filter_map(|c| {
+                let s = c.start_ms.max(cue.start_ms);
+                let e = c.end_ms().min(cue.end_ms);
+                (e > s).then_some((e - s, c))
+            })
+            .max_by_key(|(ov, _)| *ov)
+            .map(|(_, c)| c);
+        let Some(speakers) = best_clip
+            .and_then(|c| c.cloud_ref.as_ref())
+            .map(|r| &r.speakers)
+        else {
+            continue;
+        };
+        let mut unique: Vec<&str> = Vec::new();
+        for name in speakers {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !unique.contains(&trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.len() == 1 {
+            cue.speaker = Some(unique[0].to_string());
+        }
+    }
+}
+
 /// 返回 `(cues, vad_aligned_count, planned_count)`。
 pub fn project_draft_cues_to_project(
     project: &ProjectFile,
@@ -1136,7 +1277,7 @@ pub fn project_draft_cues_to_project(
                     {
                         prev.end_ms = mid;
                         cue.start_ms = mid;
-                    } else if cue.end_ms > prev.end_ms {
+                    } else {
                         cue.start_ms = prev.end_ms;
                     }
                 }
@@ -1146,6 +1287,7 @@ pub fn project_draft_cues_to_project(
             dedup.push(cue);
         }
     }
+    backfill_single_clip_speakers(project, &mut dedup);
     (dedup, vad_count, planned_count)
 }
 
@@ -1463,5 +1605,51 @@ mod tests {
             cloud_episode_subtitle_paths(&HuimengAuthKind::None, 42),
             None
         );
+    }
+
+    #[test]
+    fn strip_speaker_handles_parenthetical_chained_role_and_colon_inside_brackets() {
+        let cases = [
+            ("高照（冷笑）：你们凭什么……", "你们凭什么……", Some("高照"), "dialogue"),
+            ("高照〔低声〕：先稳住", "先稳住", Some("高照"), "dialogue"),
+            ("（画外）高照：快走！", "快走！", Some("高照"), "dialogue"),
+            ("内心独白：高照：先稳住。", "先稳住", Some("高照"), "monologue"),
+            ("（注：别提这事）先稳住", "先稳住", None, "dialogue"),
+            ("旁白：风雪交加。", "风雪交加", None, "narration"),
+            ("【画外】：高照：快撤！", "快撤！", Some("高照"), "dialogue"),
+        ];
+        for (raw, exp_text, exp_spk, exp_role) in cases {
+            let (text, role, spk) = clean_dialogue_text(raw);
+            assert_eq!(text, exp_text, "raw={raw}");
+            assert_eq!(spk.as_deref(), exp_spk, "raw={raw}");
+            assert_eq!(role, exp_role, "raw={raw}");
+        }
+
+        // Single-speaker clip backfill & nested short overlap dedup
+        let mut p = init_project_from_media(
+            None,
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "/nonexistent.mp4".into(),
+                duration_ms: 8_000,
+                width: 854,
+                height: 480,
+                fps: 24.0,
+                has_audio: false,
+                size_bytes: 0,
+                sha256_prefix: "a".into(),
+                preview: None,
+            },
+        );
+        p.tracks[0].clips[0].cloud_ref = Some(CloudClipRef {
+            draft_id: "d1".into(),
+            speakers: vec!["秦承玄".into(), "秦承玄".into()],
+            ..Default::default()
+        });
+        let raw = r#"{"items":[{"draft_id":"d1","duration_ms":8000,"cues":[{"start_ms":1000,"end_ms":3000,"text":"孤知道了","role":"dialogue","source":"planned"},{"start_ms":1010,"end_ms":1090,"text":"孤","role":"dialogue","source":"planned"}]}]}"#;
+        let bundle = parse_drafts_or_subtitle_cues_json(raw).unwrap();
+        let (cues, _, _) = project_draft_cues_to_project(&p, &bundle, None, false, &[]);
+        assert_eq!(cues.len(), 1, "nested short overlap must be dropped: {cues:?}");
+        assert_eq!(cues[0].speaker.as_deref(), Some("秦承玄"));
     }
 }

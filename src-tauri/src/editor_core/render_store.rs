@@ -230,6 +230,7 @@ pub fn export(
     result.verify()?;
     let mut report = result.report;
     report.output_path = output.display().to_string();
+    report.rendered_revision = Some(project.revision);
     project.last_render = Some(report.clone());
     project.touch();
     Ok(report)

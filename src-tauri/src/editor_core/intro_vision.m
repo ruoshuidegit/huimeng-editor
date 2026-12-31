@@ -33,7 +33,7 @@ int32_t hm_intro_observations(const uint8_t *pixels, int32_t width, int32_t heig
             int32_t count = 0;
             for (VNRequest *request in requests) {
                 for (VNDetectedObjectObservation *r in request.results) {
-                    if (count >= cap) return -1;
+                    if (count >= cap) return count;
                     CGRect b = r.boundingBox;
                     out[count++] = (HMObservation){CGRectGetMinX(b), 1.0 - CGRectGetMaxY(b),
                         CGRectGetWidth(b), CGRectGetHeight(b), r.confidence, request == words};
