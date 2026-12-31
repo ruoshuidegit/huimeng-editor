@@ -32,6 +32,8 @@ import StyleGallery from "./StyleGallery";
 import { AvSync } from "./AvSync";
 import { packs, type StyleChoice } from "./TimelineStyle";
 import CloudPullModal from "./CloudPullModal";
+import LocalMusicLibraryPage from "./LocalMusicLibraryPage";
+import type { LocalLibraryStatus } from "./localLibraryModel";
 import {
   formatServerHost,
   PLATFORM_WEBSITE_URL,
@@ -41,10 +43,11 @@ import {
 } from "./cloudPullModel";
 import "./ProjectHub.css";
 
-type HubSection = "styles" | "home" | "tools" | "projects" | "archive" | "dubbing";
+type HubSection = "styles" | "home" | "music" | "tools" | "projects" | "archive" | "dubbing";
 const navPaths = {
   home: "M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z",
   styles: "m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5",
+  music: "M9 17V6l11-3v12M9 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM9 10l11-3",
   tools: "M4 7h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1ZM8 7V4h8v3M3 12h18M9 12v2m6-2v2",
   projects: "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm0 4h18",
   archive: "M3 4h18v16H3ZM3 9h18M9 4 6 9m9-5-3 5m9-5-3 5m-7 3 4 2.5-4 2.5Z",
@@ -102,6 +105,7 @@ export interface ProjectHubProps {
   onOpenAgentModal: () => void;
   onCloudPullComplete: (result: CloudPullResult) => void;
   onCloudAuthChange?: (next: CloudAuthStatus) => void;
+  onLibraryMutated?: () => void;
   deepLinkTarget?: DeepLinkTargetState | null;
   deepLinkOpenSeq?: number;
   onProjectsUpdated: (next: ProjectSummary[]) => void;
@@ -132,13 +136,20 @@ export default function ProjectHub({
   onOpenAgentModal,
   onCloudPullComplete,
   onCloudAuthChange,
+  onLibraryMutated,
   deepLinkTarget,
   deepLinkOpenSeq,
   onProjectsUpdated,
   onNotifyOk,
   onNotifyError,
 }: ProjectHubProps) {
-  const [section, setSection] = useState<HubSection>(() => new URLSearchParams(window.location.search).get("section") === "styles" ? "styles" : "home");
+  const [section, setSection] = useState<HubSection>(() => {
+    const requested = new URLSearchParams(window.location.search).get("section");
+    if (requested === "styles" || requested === "music") return requested;
+    return "home";
+  });
+  const [libraryStatus, setLibraryStatus] = useState<LocalLibraryStatus | null>(null);
+  const [libraryStatusLoading, setLibraryStatusLoading] = useState<boolean>(false);
   const [filter, setFilter] = useState<ProjectFilter>("all");
   const [sortBy, setSortBy] = useState<ProjectSort>("modified");
   const [viewStyle, setViewStyle] = useState<ViewStyle>("grid");
@@ -182,6 +193,21 @@ export default function ProjectHub({
     lastDeepLinkOpenSeqRef.current = deepLinkOpenSeq;
     setCloudModalOpen(true);
   }, [deepLinkOpenSeq]);
+  useEffect(() => {
+    let active = true;
+    setLibraryStatusLoading(true);
+    invoke<LocalLibraryStatus>("editor_library_status")
+      .then((res) => {
+        if (active) setLibraryStatus(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLibraryStatusLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [section === "music"]);
   const authVersionRef = useRef<number>(0);
 
   function handleCloudAuthChange(next: CloudAuthStatus) {
@@ -1035,6 +1061,7 @@ export default function ProjectHub({
               [
                 ["home", "首页"],
                 ["styles", "剪辑样式库", packs.length],
+                ["music", "本地配乐库", libraryStatus?.total_music],
                 ["tools", "小工具箱", MINI_TOOL_REGISTRY.length],
                 ["projects", "本地工程", projects.length],
                 ["archive", "归档素材", recentVideos.length],
@@ -1139,6 +1166,18 @@ export default function ProjectHub({
       {/* RIGHT CONTENT CANVAS */}
       <main key={section} className={"hm-hub-main" + (section === "styles" ? " is-gallery" : "")}>
         {section === "styles" && <StyleGallery onUse={onStartWithStyle} busy={!!busyTask} />}
+        {section === "music" && (
+          <LocalMusicLibraryPage
+            mediaBaseUrl={mediaBaseUrl}
+            mediaToken={mediaToken}
+            status={libraryStatus}
+            loadingStatus={libraryStatusLoading}
+            onStatusChange={setLibraryStatus}
+            onLibraryMutated={onLibraryMutated}
+            onNotifyOk={onNotifyOk}
+            onNotifyError={onNotifyError}
+          />
+        )}
         {section === "home" && (
           <>
             <section className="hm-hub-hero" aria-label="开始创作">

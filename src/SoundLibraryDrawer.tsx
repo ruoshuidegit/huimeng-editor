@@ -2,6 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./EditorIcon";
 import { buildMediaUrl, formatClock, publicErr, registerMediaHandle } from "./editorTools";
+import {
+  formatBackfillSummary,
+  formatVocalClassLabel,
+  previewSeekMsForEntry,
+  VOCAL_FILTER_OPTIONS,
+  type LocalLibraryBackfillResponse,
+  type LocalLibrarySearchResponse,
+  type LocalLibraryStatus,
+  type LocalSoundEntry,
+  type LocalVocalFilter,
+} from "./localLibraryModel";
 import type { EditorActionResult } from "./LocalEditor";
 import "./SoundLibraryDrawer.css";
 
@@ -48,26 +59,6 @@ interface SoundLibraryDrawerProps {
   onError: (msg: string) => void;
 }
 
-interface LocalSoundEntry {
-  bank_id: number;
-  path: string;
-  title: string;
-  vocal_class: "instrumental" | "vocal_foreign_or_hum" | "vocal_chinese" | string;
-  paired_bank_id?: number | null;
-  duration_ms: number;
-  active_start_ms: number;
-  chorus_entry_ms: number;
-  bpm?: number | null;
-  mood_tags: string[];
-  era?: string | null;
-  is_managed_ai?: boolean;
-}
-
-interface LocalLibrarySearchResponse {
-  count: number;
-  items: LocalSoundEntry[];
-}
-
 export function SoundLibraryDrawer({
   mediaBaseUrl,
   mediaToken,
@@ -81,8 +72,10 @@ export function SoundLibraryDrawer({
   onError,
 }: SoundLibraryDrawerProps) {
   const [sourceTab, setSourceTab] = useState<"local" | "cloud">("local");
-  const [localFilter, setLocalFilter] = useState<"all" | "instrumental" | "vocal" | "vocal_chinese" | "vocal_foreign">("all");
+  const [localFilter, setLocalFilter] = useState<LocalVocalFilter>("all");
   const [localItems, setLocalItems] = useState<LocalSoundEntry[]>([]);
+  const [libStatus, setLibStatus] = useState<LocalLibraryStatus | null>(null);
+  const [libBusy, setLibBusy] = useState(false);
   const [kind, setKind] = useState<"all" | "bgm" | "sfx">("all");
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<CloudSoundLibraryItem[]>([]);
@@ -97,10 +90,14 @@ export function SoundLibraryDrawer({
   const [backfilling, setBackfilling] = useState(false);
   const [backfillNote, setBackfillNote] = useState("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const localSearchSeqRef = useRef(0);
 
   const stopPreview = useCallback(() => {
     const el = audioRef.current;
     if (el) {
+      el.onloadedmetadata = null;
+      el.onended = null;
+      el.onerror = null;
       el.pause();
       el.removeAttribute("src");
       el.load();
@@ -110,19 +107,34 @@ export function SoundLibraryDrawer({
 
   useEffect(() => stopPreview, [stopPreview]);
 
-  const loadLocal = useCallback(async (q: string, vf: "all" | "instrumental" | "vocal" | "vocal_chinese" | "vocal_foreign") => {
+  useEffect(() => {
+    let alive = true;
+    invoke<LocalLibraryStatus>("editor_library_status")
+      .then((res) => {
+        if (alive) setLibStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [refreshKey]);
+
+  const loadLocal = useCallback(async (q: string, vf: LocalVocalFilter) => {
+    const seq = ++localSearchSeqRef.current;
     setLoading(true);
     setErrorText("");
     try {
       const res = await invoke<LocalLibrarySearchResponse>("editor_library_search", {
         params: { query: q.trim(), vocal_filter: vf, limit: 40 },
       });
+      if (seq !== localSearchSeqRef.current) return;
       setLocalItems(Array.isArray(res.items) ? res.items : []);
     } catch (err) {
+      if (seq !== localSearchSeqRef.current) return;
       setErrorText(publicErr(err, "读取本地曲库失败，请先挂载本地曲库目录"));
       setLocalItems([]);
     } finally {
-      setLoading(false);
+      if (seq === localSearchSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -185,10 +197,7 @@ export function SoundLibraryDrawer({
         const src = buildMediaUrl(mediaBaseUrl, mediaToken, entry.path);
         const el = audioRef.current ?? new Audio();
         audioRef.current = el;
-        const seekMs =
-          entry.vocal_class !== "instrumental" && entry.chorus_entry_ms > 0
-            ? entry.chorus_entry_ms
-            : entry.active_start_ms;
+        const seekMs = previewSeekMsForEntry(entry);
         // 先绑定事件再赋值 src，避免本地快速缓存触发同步 metadata 后漏掉跳转
         el.onloadedmetadata = () => {
           if (seekMs > 0) {
@@ -253,9 +262,10 @@ export function SoundLibraryDrawer({
       if (previewingId === rid) stopPreview();
       setRemovingId(rid);
       try {
-        await invoke("editor_library_configure", {
+        const next = await invoke<LocalLibraryStatus>("editor_library_configure", {
           params: { action: "remove_managed_entry", bank_id: entry.bank_id },
         });
+        setLibStatus(next);
         setConfirmRemoveId(null);
         await loadLocal(search, localFilter);
         onLibraryMutated?.();
@@ -268,31 +278,53 @@ export function SoundLibraryDrawer({
     [disabled, loadLocal, localFilter, onError, onLibraryMutated, previewingId, removingId, search, stopPreview],
   );
 
+  const handleMountFolder = useCallback(async () => {
+    if (libBusy) return;
+    setLibBusy(true);
+    try {
+      const next = await invoke<LocalLibraryStatus | null>("editor_library_pick_and_add_root", {
+        policy: "auto_and_manual",
+      });
+      if (!next) return;
+      setLibStatus(next);
+      await loadLocal(search, localFilter);
+      onLibraryMutated?.();
+    } catch (err) {
+      onError(publicErr(err, "挂载本地曲库目录失败"));
+    } finally {
+      setLibBusy(false);
+    }
+  }, [libBusy, loadLocal, localFilter, onError, onLibraryMutated, search]);
+
+  const handleRescan = useCallback(async () => {
+    if (libBusy) return;
+    setLibBusy(true);
+    try {
+      const next = await invoke<LocalLibraryStatus>("editor_library_configure", {
+        params: { action: "rescan" },
+      });
+      setLibStatus(next);
+      await loadLocal(search, localFilter);
+      onLibraryMutated?.();
+    } catch (err) {
+      onError(publicErr(err, "重新扫描本地曲库失败"));
+    } finally {
+      setLibBusy(false);
+    }
+  }, [libBusy, loadLocal, localFilter, onError, onLibraryMutated, search]);
+
   const handleBackfillAi = useCallback(async () => {
     if (backfilling) return;
     setBackfilling(true);
     setBackfillNote("");
     try {
-      const res = await invoke<{
-        backfill?: {
-          scanned_done_receipts: number;
-          newly_archived_count: number;
-          already_archived_count: number;
-          skipped_short_count: number;
-          skipped_removed_count?: number;
-          failed_count?: number;
-        };
-      }>("editor_library_configure", {
+      const res = await invoke<LocalLibraryBackfillResponse>("editor_library_configure", {
         params: { action: "backfill_ai" },
       });
+      setLibStatus(res);
       const b = res?.backfill;
       if (b) {
-        const extraShort = b.skipped_short_count ? `，跳过短曲 ${b.skipped_short_count} 首` : "";
-        const extraRemoved = b.skipped_removed_count ? `，跳过已删 ${b.skipped_removed_count} 首` : "";
-        const extraFail = b.failed_count ? `，失败 ${b.failed_count} 首` : "";
-        setBackfillNote(
-          `已扫描 ${b.scanned_done_receipts} 条：新入库 ${b.newly_archived_count} 首，已在库 ${b.already_archived_count} 首${extraShort}${extraRemoved}${extraFail}`,
-        );
+        setBackfillNote(formatBackfillSummary(b));
         if (b.newly_archived_count > 0) {
           onLibraryMutated?.();
         }
@@ -419,36 +451,57 @@ export function SoundLibraryDrawer({
       </div>
 
       {sourceTab === "local" ? (
-        <div className="hm-sound-lib__filters" role="group" aria-label="人声类型筛选">
-          {(
-            [
-              ["all", "全部音乐"],
-              ["instrumental", "纯器乐 BGM"],
-              ["vocal", "歌曲 / 插曲"],
-              ["vocal_chinese", "华语歌曲"],
-              ["vocal_foreign", "外语/哼唱"],
-            ] as const
-          ).map(([val, label]) => (
+        <>
+          <div className="hm-sound-lib__status">
+            <span className="hm-sound-lib__status-text">
+              {libStatus
+                ? `纯配乐 ${libStatus.instrumental_count} · 歌曲 ${libStatus.vocal_cn_count + libStatus.vocal_foreign_count}${
+                    (libStatus.managed_ai_count ?? 0) > 0 ? ` · AI沉淀 ${libStatus.managed_ai_count}` : ""
+                  } · 目录 ${libStatus.roots.length}`
+                : "只读零拷贝索引，自动剔除音效与 <15s 短音"}
+            </span>
+            <div className="hm-sound-lib__status-actions">
+              <button
+                type="button"
+                className="hm-sound-lib__chip"
+                disabled={libBusy || backfilling}
+                onClick={() => void handleMountFolder()}
+              >
+                ＋ 挂载目录
+              </button>
+              <button
+                type="button"
+                className="hm-sound-lib__chip"
+                disabled={libBusy || backfilling}
+                onClick={() => void handleRescan()}
+              >
+                {libBusy ? "扫描中…" : "重扫"}
+              </button>
+            </div>
+          </div>
+          <div className="hm-sound-lib__filters" role="group" aria-label="人声类型筛选">
+            {VOCAL_FILTER_OPTIONS.map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                className={`hm-sound-lib__chip${localFilter === val ? " is-active" : ""}`}
+                aria-pressed={localFilter === val}
+                onClick={() => setLocalFilter(val)}
+              >
+                {label}
+              </button>
+            ))}
             <button
-              key={val}
               type="button"
-              className={`hm-sound-lib__chip${localFilter === val ? " is-active" : ""}`}
-              aria-pressed={localFilter === val}
-              onClick={() => setLocalFilter(val)}
+              className="hm-sound-lib__chip"
+              disabled={backfilling || loading || libBusy}
+              title="扫描历史在线配乐并归档 ≥15s 原始母带至本地曲库（M4A）"
+              onClick={() => void handleBackfillAi()}
             >
-              {label}
+              {backfilling ? "归档中…" : "补齐历史AI"}
             </button>
-          ))}
-          <button
-            type="button"
-            className="hm-sound-lib__chip"
-            disabled={backfilling || loading}
-            title="扫描历史在线配乐并归档 ≥15s 原始母带至本地曲库（M4A）"
-            onClick={() => void handleBackfillAi()}
-          >
-            {backfilling ? "归档中…" : "补齐历史AI"}
-          </button>
-        </div>
+          </div>
+        </>
       ) : (
         <div className="hm-sound-lib__filters" role="group" aria-label="音频类型筛选">
           {(
@@ -477,7 +530,7 @@ export function SoundLibraryDrawer({
           <input
             type="text"
             placeholder={sourceTab === "local" ? "搜索情绪/剧名/乐器（支持“不要电音”）" : "搜索氛围、乐器或音效"}
-            aria-label="搜索音效库"
+            aria-label={sourceTab === "local" ? "搜索本地曲库" : "搜索云端音效库"}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => {
@@ -509,15 +562,25 @@ export function SoundLibraryDrawer({
           <p className="hm-muted-note">正在检索本地曲库…</p>
         ) : localItems.length === 0 ? (
           <div className="hm-sound-lib__empty">
-            <p>暂无匹配的本地音乐。请先在“配乐”面板挂载本地曲库目录（自动剔除音效目录与 &lt;15s 短音）。</p>
-            <button
-              type="button"
-              className="hm-btn hm-btn-sm"
-              disabled={backfilling}
-              onClick={() => void handleBackfillAi()}
-            >
-              {backfilling ? "正在补齐…" : "补齐历史AI"}
-            </button>
+            <p>暂无匹配的本地音乐。可直接挂载本地曲库目录（自动剔除音效目录与 &lt;15s 短音），或补齐历史 AI 配乐。</p>
+            <div className="hm-sound-lib__filters">
+              <button
+                type="button"
+                className="hm-btn hm-btn-primary hm-btn-sm"
+                disabled={libBusy || backfilling}
+                onClick={() => void handleMountFolder()}
+              >
+                ＋ 挂载目录
+              </button>
+              <button
+                type="button"
+                className="hm-btn hm-btn-sm"
+                disabled={backfilling || libBusy}
+                onClick={() => void handleBackfillAi()}
+              >
+                {backfilling ? "正在补齐…" : "补齐历史AI"}
+              </button>
+            </div>
           </div>
         ) : (
           <ul className="hm-sound-lib__list">
@@ -543,11 +606,7 @@ export function SoundLibraryDrawer({
                     <strong className="hm-ellipsis" title={entry.path}>{entry.title}</strong>
                     <span className="hm-sound-lib__sub">
                       <i className="hm-sound-lib__tag">
-                        {entry.vocal_class === "vocal_chinese"
-                          ? "中文歌"
-                          : entry.vocal_class === "vocal_foreign_or_hum"
-                            ? "外语/吟唱"
-                            : "纯BGM"}
+                        {formatVocalClassLabel(entry.vocal_class)}
                       </i>
                       {entry.is_managed_ai ? <i className="hm-sound-lib__tag is-ai">AI生成</i> : null}
                       {entry.paired_bank_id != null ? <span>有伴奏</span> : null}

@@ -4,6 +4,12 @@ import { formatDurationShort, publicErr } from "./editorTools";
 import type { AudioMixSettings, ProjectFile } from "./LocalEditor";
 import { musicDensityNames, type MusicDensity } from "./scriptProfile";
 import { Icon } from "./EditorIcon";
+import {
+  formatBackfillSummary,
+  type LibraryRootSummary,
+  type LocalLibraryBackfillResponse,
+  type LocalLibraryStatus,
+} from "./localLibraryModel";
 
 type Span = [number, number];
 interface Ducking {
@@ -37,23 +43,6 @@ interface MusicAuditSummary {
   passed?: boolean;
   anomalies?: { code: string; severity: string; message: string }[];
   micro_flags?: MicroFlag[];
-}
-interface LibraryRootSummary {
-  path: string;
-  enabled: boolean;
-  policy: "auto_and_manual" | "highlight_and_manual_only";
-  label: string;
-}
-interface LocalLibraryStatus {
-  roots: LibraryRootSummary[];
-  total_music: number;
-  instrumental_count: number;
-  vocal_cn_count: number;
-  vocal_foreign_count: number;
-  paired_song_count: number;
-  excluded_sfx_count: number;
-  offline_count: number;
-  managed_ai_count?: number;
 }
 interface Plan {
   project_id: string;
@@ -334,18 +323,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
     setLibBusy(true);
     setBackfillMsg("");
     try {
-      const next = await invoke<
-        LocalLibraryStatus & {
-          backfill?: {
-            scanned_done_receipts: number;
-            newly_archived_count: number;
-            already_archived_count: number;
-            skipped_short_count: number;
-            skipped_removed_count?: number;
-            failed_count?: number;
-          };
-        }
-      >("editor_library_configure", {
+      const next = await invoke<LocalLibraryBackfillResponse>("editor_library_configure", {
         params: { action: "backfill_ai" },
       });
       setLibStatus(next);
@@ -353,12 +331,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       onLibraryMutated?.();
       const b = next.backfill;
       if (b) {
-        const extraShort = b.skipped_short_count ? `，跳过短曲 ${b.skipped_short_count} 首` : "";
-        const extraRemoved = b.skipped_removed_count ? `，跳过已删 ${b.skipped_removed_count} 首` : "";
-        const extraFail = b.failed_count ? `，失败 ${b.failed_count} 首` : "";
-        setBackfillMsg(
-          `已扫描 ${b.scanned_done_receipts} 条记录：新入库 ${b.newly_archived_count} 首，已在库 ${b.already_archived_count} 首${extraShort}${extraRemoved}${extraFail}`,
-        );
+        setBackfillMsg(formatBackfillSummary(b));
       }
     } catch (err) {
       setBackfillMsg(publicErr(err, "补齐历史 AI 配乐失败"));

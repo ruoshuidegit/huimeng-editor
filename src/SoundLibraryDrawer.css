@@ -10,6 +10,31 @@
   flex-wrap: wrap;
 }
 
+.hm-sound-lib__status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.08));
+  background: var(--tint-1, rgba(255, 255, 255, 0.03));
+}
+
+.hm-sound-lib__status-text {
+  font-size: 11px;
+  color: var(--text-secondary, #9ea8b8);
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-sound-lib__status-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
 .hm-sound-lib__chip {
   border: 1px solid var(--border-color, #2a303c);
   background: var(--tint-1, rgba(255, 255, 255, 0.04));

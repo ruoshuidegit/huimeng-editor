@@ -4168,6 +4168,10 @@ export default function LocalEditor() {
             );
           }}
           onCloudAuthChange={() => void refreshScoreStatus()}
+          onLibraryMutated={() => {
+            setLibraryRefreshKey((n) => n + 1);
+            music.retry();
+          }}
           deepLinkTarget={deepLinkTarget}
           deepLinkOpenSeq={deepLinkOpenSeq}
           onProjectsUpdated={setProjects}
@@ -4657,7 +4661,7 @@ export default function LocalEditor() {
           {(leftTab === "audio" || leftTab === "tools") && (
             <div className="hm-dock-subbar">
               <div className="hm-nav-subpills" role="group" aria-label={leftTab === "audio" ? "音频工具" : "剪辑工具"}>
-                {(leftTab === "audio" ? ["配乐", "音效库", "混音", "分离"] : ["节拍", "提取", "结构", "导出"]).map((page) => (
+                {(leftTab === "audio" ? ["配乐", "曲库", "混音", "分离"] : ["节拍", "提取", "结构", "导出"]).map((page) => (
                   <button key={page} type="button" aria-pressed={page === (leftTab === "audio" ? audioPage : toolPage)}
                     onClick={() => leftTab === "audio" ? setAudioPage(page) : setToolPage(page)}>{page}</button>
                 ))}
@@ -4746,7 +4750,7 @@ export default function LocalEditor() {
 
             {leftTab === "audio" && (
               <div className="hm-pane-stack">
-                {audioPage === "音效库" && (
+                {audioPage === "曲库" && (
                   <SoundLibraryDrawer
                     mediaBaseUrl={bootstrap?.media_base_url}
                     mediaToken={bootstrap?.media_token}
