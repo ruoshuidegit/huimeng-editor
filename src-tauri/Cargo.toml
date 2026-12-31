@@ -3,7 +3,7 @@ members = ["crates/hm-security-core"]
 
 [package]
 name = "huimeng-editor"
-version = "0.5.2"
+version = "0.5.3"
 description = "Huimeng standalone local auto-editor desktop client"
 authors = ["ruoshui"]
 edition = "2021"
