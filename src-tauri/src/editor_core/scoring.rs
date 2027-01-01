@@ -261,6 +261,10 @@ pub struct MusicGuardrails {
     pub action_demelodize: String,
     pub dense_dialogue_no_pop_drums: String,
     pub anti_fragment_rule: String,
+    #[serde(default)]
+    pub narrative_tone_priority: String,
+    #[serde(default)]
+    pub ending_hook_policy: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

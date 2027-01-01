@@ -85,20 +85,45 @@ impl MusicDensity {
             Self::Dense => (0.80, 0.95),
             Self::Adaptive => {
                 let genre_text = ctx
-                    .map(|c| format!("{} {} {}", c.edit_genre, c.genre, c.tone).to_lowercase())
+                    .map(|c| {
+                        format!("{} {} {} {}", c.edit_genre, c.genre, c.era, c.tone).to_lowercase()
+                    })
                     .unwrap_or_default();
-                if ["suspense", "action", "悬疑", "惊悚", "恐怖", "动作", "规则", "爽剧", "犯罪"]
+                // 92部爆款短剧实测覆盖率分档：
+                // 甜宠/言情/豪门救赎 > 古装/权谋/动作/史诗 > 轻喜/年代 > 悬疑/惊悚/民俗(留20%+呼吸) > 都市快对白
+                if ["甜宠", "言情", "恋爱", "豪门", "治愈", "救赎", "萌宝", "romance", "sweet"]
                     .iter()
                     .any(|k| genre_text.contains(k))
                 {
-                    (0.65, 0.85)
-                } else if ["comedy", "喜剧", "搞笑", "轻喜"]
+                    (0.70, 0.90)
+                } else if [
+                    "古装", "古风", "权谋", "仙侠", "武侠", "宫廷", "宫斗", "动作", "史诗",
+                    "action", "guofeng", "epic",
+                ]
+                .iter()
+                .any(|k| genre_text.contains(k))
+                {
+                    (0.60, 0.82)
+                } else if [
+                    "suspense", "悬疑", "惊悚", "恐怖", "民俗", "规则", "怪谈", "犯罪", "推理",
+                    "刑侦",
+                ]
+                .iter()
+                .any(|k| genre_text.contains(k))
+                {
+                    (0.48, 0.72)
+                } else if ["喜剧", "轻喜", "搞笑", "诙谐", "年代", "乡村", "家庭", "comedy"]
                     .iter()
                     .any(|k| genre_text.contains(k))
                 {
-                    (0.55, 0.78)
+                    (0.52, 0.75)
+                } else if ["逆袭", "商战", "职场", "打脸", "都市", "现代", "urban", "modern"]
+                    .iter()
+                    .any(|k| genre_text.contains(k))
+                {
+                    (0.45, 0.68)
                 } else {
-                    (0.50, 0.75)
+                    (0.52, 0.75)
                 }
             }
         }
@@ -335,6 +360,21 @@ pub fn assess_silence_justification(
         "只留脚步声",
         "呼吸",
         "突然停掉",
+        // 92部爆款短剧实测物理音效切歌/留白触发器：
+        "碎瓷",
+        "捏碎",
+        "关门闷响",
+        "摔盆",
+        "砸椅",
+        "拍桌",
+        "踹门",
+        "拔刀",
+        "出鞘",
+        "顿地",
+        "闪白",
+        "骤停",
+        "心跳重低音",
+        "真空留白",
     ];
 
     let has_mix_excuse = MIX_EXCUSES.iter().any(|k| combined.contains(k));
@@ -451,6 +491,37 @@ pub fn dramatic_function_for(profile_id: &str, text: &str, is_ending: bool) -> &
         "resolve" => "热血",
         _ => "日常",
     }
+}
+
+fn is_light_comedy_or_satire_tone(p: &ProjectFile) -> bool {
+    let ctx_text = p
+        .script_context
+        .as_ref()
+        .map(|c| format!("{} {} {} {}", c.edit_genre, c.genre, c.tone, c.style).to_lowercase())
+        .unwrap_or_default();
+    let combined = format!("{ctx_text} {}", p.name.to_lowercase());
+    let is_light = p
+        .script_context
+        .as_ref()
+        .is_some_and(|c| c.edit_genre == "comedy")
+        || [
+            "轻喜", "喜剧", "搞笑", "诙谐", "俏皮", "沙雕", "年代爽剧", "反差打脸", "comedy",
+        ]
+        .iter()
+        .any(|k| combined.contains(k));
+    let is_dark_genre = ["惊悚", "恐怖", "规则怪谈", "凶案", "悬疑惊悚", "暗黑", "虐恋"]
+        .iter()
+        .any(|k| combined.contains(k));
+    is_light && !is_dark_genre
+}
+
+fn has_genuine_tragedy_cue(text: &str) -> bool {
+    [
+        "死亡", "丧母", "丧父", "去世", "抢救", "诀别", "葬礼", "灵堂", "血案", "殉职", "绝症",
+        "病危", "祭奠", "遗书", "殉情", "阴阳两隔",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
 }
 
 pub fn infer_scene_emotion_profile(
@@ -587,6 +658,33 @@ pub fn infer_scene_emotion_profile(
         }
     }
 
+    // 叙事基调优先于单句词面（92部短剧及 19 集直审规则）：
+    // 轻喜/反差打脸剧即使出现争吵斥责字眼，非真实生死悲剧不得误切入悲情苦情或压抑对峙。
+    if is_light_comedy_or_satire_tone(p) && !has_genuine_tragedy_cue(&text) {
+        let has_lethal = ["杀意", "持刀", "亮刀", "灭口", "暗算", "血案", "致命", "刺杀"]
+            .iter()
+            .any(|k| text.contains(k));
+        if !has_lethal {
+            if ["打脸", "反转", "反杀", "装傻", "护短", "吃瘪", "揭穿", "亮明身份"]
+                .iter()
+                .any(|k| text.contains(k))
+            {
+                boost("reversal", 12);
+                boost("lively", 10);
+            } else {
+                boost("lively", 12);
+            }
+        }
+        if let Some(idx) = profiles.iter().position(|sp| sp.id == "lament") {
+            weights[idx] = 0;
+        }
+        if !has_lethal {
+            if let Some(idx) = profiles.iter().position(|sp| sp.id == "standoff") {
+                weights[idx] /= 3;
+            }
+        }
+    }
+
     let best_idx = weights
         .iter()
         .enumerate()
@@ -705,6 +803,7 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
     // 无剧本时沿用素材模式；这里不读取任何剧本文本。
     let mut weights = vec![0u32; profiles.len()];
     let mut evidence = vec![];
+    let mut window_text = String::new();
     let mut emphasis = 0;
     let mut line_count = 0;
     let mut add = |raw: &str, weight: u32| {
@@ -718,6 +817,8 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
         .iter()
         .filter(|s| s.start_ms < end && s.end_ms > start)
     {
+        window_text.push(' ');
+        window_text.push_str(&cue.text);
         line_count += 1;
         let punct = cue.text.contains(['！', '!']);
         if punct {
@@ -782,6 +883,31 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
     }
     if emphasis >= 2 && line_count >= 3 {
         add("激动", 1);
+    }
+    if is_light_comedy_or_satire_tone(p) && !has_genuine_tragedy_cue(&window_text) {
+        if let Some(idx) = profiles.iter().position(|sp| sp.id == "lament") {
+            weights[idx] = 0;
+        }
+        let has_lethal = ["杀意", "持刀", "亮刀", "灭口", "暗算", "血案", "致命", "刺杀"]
+            .iter()
+            .any(|k| window_text.contains(k));
+        if !has_lethal {
+            if let Some(idx) = profiles.iter().position(|sp| sp.id == "standoff") {
+                if weights[idx] > 0 {
+                    weights[idx] /= 3;
+                    if ["打脸", "反转", "反杀", "装傻", "护短", "吃瘪", "揭穿", "亮明身份"]
+                        .iter()
+                        .any(|k| window_text.contains(k))
+                    {
+                        if let Some(r_idx) = profiles.iter().position(|sp| sp.id == "reversal") {
+                            weights[r_idx] += 8;
+                        }
+                    } else if let Some(l_idx) = profiles.iter().position(|sp| sp.id == "lively") {
+                        weights[l_idx] += 8;
+                    }
+                }
+            }
+        }
     }
     if weights.iter().all(|v| *v == 0) {
         for (i, profile) in profiles.iter().enumerate() {
@@ -873,7 +999,9 @@ pub fn infer_era_hint(p: &ProjectFile, script: Option<&ScriptContext>) -> Option
         "娘娘", "公公", "朕旨", "宗门", "炼丹",
     ];
     const PERIOD_KW: &[&str] = &[
-        "年代", "民国", "乡村", "谍战", "军阀", "八零", "七零", "九零", "知青", "大帅", "督军",
+        "年代", "民国", "乡村", "农村", "谍战", "军阀", "八零", "七零", "九零", "知青", "大帅",
+        "督军", "大院", "生产队", "公社", "供销社", "粮票", "彩礼", "赶海", "林场", "北大荒",
+        "军婚", "村口", "乡土",
     ];
     const MODERN_KW: &[&str] = &[
         "现代", "都市", "总裁", "豪门", "霸总", "科幻", "机甲", "校园", "异能", "公路",
@@ -1377,11 +1505,20 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
         //   绝不擅自删除剧本原本明确指定了情绪配乐的非 silence 场次！
         if calc_cov(&items) > max_cov && items.len() >= 3 {
             let allow_trim_explicit = density == MusicDensity::Restrained || ctx.is_none();
+            let item_count = items.len();
             let mut candidates: Vec<(usize, u32)> = items
                 .iter()
                 .enumerate()
-                .filter(|(_, (s, _, is_diegetic))| {
+                .filter(|(i, (s, v, is_diegetic))| {
+                    // 92部短剧集尾钩子保护（古装末3秒46.5%/41.1%末帧带乐）：
+                    // 非 Restrained 模式下，保护非呼吸留白的集尾情绪段不被顺手裁成空静音。
+                    let protect_ending_hook = density != MusicDensity::Restrained
+                        && *i + 1 == item_count
+                        && s.end_ms >= total.saturating_sub(2_000)
+                        && s.intensity_ref >= 35
+                        && *v != SilenceVerdict::OptionalBreath;
                     !*is_diegetic
+                        && !protect_ending_hook
                         && s.profile.id != "silence"
                         && s.music_end_ms > s.music_start_ms
                         && !s.silence_reason.starts_with("剧本显式")
@@ -1458,10 +1595,11 @@ pub fn plan_episode_scenes(p: &ProjectFile, density: MusicDensity) -> Vec<Planne
     out
 }
 
-/// 将内部配乐切换边界对齐至附近真实画面切点（±1,250 ms），避免切在字幕句中或导致过短乐段。
+/// 将内部配乐切换边界对齐至附近真实画面切点（±1,250 ms），避免切在字幕句中或导致过短乐段；
+/// 同时将局部留白起止点对齐至 ±500 ms 内不切字幕的画面硬切点。
 fn snap_scene_boundaries_to_visual_cuts(p: &ProjectFile, scenes: &mut [PlannedEpisodeScene]) {
     let total = p.total_duration_ms();
-    if scenes.len() < 2 || total == 0 {
+    if scenes.is_empty() || total == 0 {
         return;
     }
     let mut visual_cuts: BTreeSet<u64> = BTreeSet::new();
@@ -1526,6 +1664,53 @@ fn snap_scene_boundaries_to_visual_cuts(p: &ProjectFile, scenes: &mut [PlannedEp
             } else {
                 scenes[i + 1].music_start_ms =
                     (cut + scenes[i + 1].local_silence_head_ms).min(scenes[i + 1].end_ms);
+            }
+        }
+    }
+
+    // 92部短剧切点对齐律（±0.5s）：局部 head/tail 留白形成的内部进出乐点也对齐至附近非句中画面硬切点
+    for sc in scenes.iter_mut() {
+        if sc.sound_role == SoundRole::DiegeticMusic
+            || sc.profile.id == "silence"
+            || sc.music_end_ms <= sc.music_start_ms
+            || sc.silence_reason.starts_with("剧本显式")
+        {
+            continue;
+        }
+        if sc.local_silence_head_ms > 0 && sc.music_start_ms > sc.start_ms {
+            let target = sc.music_start_ms;
+            if let Some(cut) = visual_cuts
+                .iter()
+                .copied()
+                .filter(|&cut| target.abs_diff(cut) <= 500)
+                .filter(|&cut| cut >= sc.start_ms + 500 && sc.music_end_ms >= cut + 2_000)
+                .filter(|&cut| {
+                    !p.subtitles
+                        .iter()
+                        .any(|sub| sub.start_ms + 120 < cut && cut + 120 < sub.end_ms)
+                })
+                .min_by_key(|&cut| target.abs_diff(cut))
+            {
+                sc.music_start_ms = cut;
+                sc.local_silence_head_ms = cut.saturating_sub(sc.start_ms);
+            }
+        }
+        if sc.local_silence_tail_ms > 0 && sc.music_end_ms < sc.end_ms {
+            let target = sc.music_end_ms;
+            if let Some(cut) = visual_cuts
+                .iter()
+                .copied()
+                .filter(|&cut| target.abs_diff(cut) <= 500)
+                .filter(|&cut| cut >= sc.music_start_ms + 2_000 && sc.end_ms >= cut + 500)
+                .filter(|&cut| {
+                    !p.subtitles
+                        .iter()
+                        .any(|sub| sub.start_ms + 120 < cut && cut + 120 < sub.end_ms)
+                })
+                .min_by_key(|&cut| target.abs_diff(cut))
+            {
+                sc.music_end_ms = cut;
+                sc.local_silence_tail_ms = sc.end_ms.saturating_sub(cut);
             }
         }
     }
@@ -2577,9 +2762,13 @@ fn detect_scene_impact_offset_ms(p: &ProjectFile, scene: &PlannedEpisodeScene) -
     for m in &p.markers {
         if m.at_ms >= lo && m.at_ms <= hi {
             let lbl = m.label.as_str();
-            if ["高潮", "反转", "爆发", "爆点", "冲击", "震惊", "?!", "？！", "！？", "!"]
-                .iter()
-                .any(|k| lbl.contains(k))
+            if [
+                "高潮", "反转", "爆发", "爆点", "冲击", "震惊", "?!", "？！", "！？", "!",
+                "碎瓷", "捏碎", "拍桌", "踹门", "拔刀", "出鞘", "摔盆", "砸椅", "闪白",
+                "打脸", "揭穿", "亮相",
+            ]
+            .iter()
+            .any(|k| lbl.contains(k))
             {
                 return Some(m.at_ms - scene.music_start_ms);
             }
@@ -2763,6 +2952,7 @@ fn choose_diverse_routed(
             .iter()
             .any(|x| x.era.as_deref() == Some("guzhuang") || looks_like_ancient_track_name(&x.name));
         let has_modern_tracks = pool.iter().any(|x| x.era.as_deref() == Some("modern"));
+        let has_period_tracks = pool.iter().any(|x| x.era.as_deref() == Some("period"));
         let has_cjk_name = t.name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
         let has_modern_inst = t.instruments.iter().any(|ins| ins == "电子" || ins == "爵士");
         let era_penalty = match era_hint {
@@ -2793,6 +2983,7 @@ fn choose_diverse_routed(
             {
                 8.0
             }
+            Some("period") if has_period_tracks && t.era.as_deref() == Some("period") => -0.95,
             _ => 0.0,
         };
 
@@ -5120,5 +5311,282 @@ mod tests {
         )
         .unwrap();
         assert_eq!(standoff_idx, 2);
+    }
+
+    #[test]
+    fn adaptive_coverage_band_matches_92_drama_genre_hierarchy() {
+        let mk_ctx = |edit_genre: &str, genre: &str, era: &str| ScriptContext {
+            edit_genre: edit_genre.into(),
+            genre: genre.into(),
+            era: era.into(),
+            ..Default::default()
+        };
+        let sweet = MusicDensity::Adaptive.coverage_band(Some(&mk_ctx("romance", "豪门甜宠", "现代")));
+        let costume = MusicDensity::Adaptive.coverage_band(Some(&mk_ctx("drama", "古装权谋", "古代")));
+        let comedy = MusicDensity::Adaptive.coverage_band(Some(&mk_ctx("comedy", "年代轻喜", "八零年代")));
+        let suspense = MusicDensity::Adaptive.coverage_band(Some(&mk_ctx("suspense", "民俗悬疑", "现代")));
+        let urban = MusicDensity::Adaptive.coverage_band(Some(&mk_ctx("drama", "都市逆袭商战", "现代")));
+
+        assert_eq!(sweet, (0.70, 0.90));
+        assert_eq!(costume, (0.60, 0.82));
+        assert_eq!(comedy, (0.52, 0.75));
+        assert_eq!(suspense, (0.48, 0.72));
+        assert_eq!(urban, (0.45, 0.68));
+        assert!(sweet.0 > costume.0 && costume.0 > suspense.0 && suspense.0 > urban.0);
+    }
+
+    #[test]
+    fn light_comedy_narrative_tone_prevents_scolding_lines_from_hijacking_to_lament() {
+        let mut p = project();
+        p.name = "八零年代爽剧_反差打脸".into();
+        p.script_context = Some(ScriptContext {
+            edit_genre: "comedy".into(),
+            genre: "现代轻喜反差打脸".into(),
+            tone: "诙谐俏皮".into(),
+            ..Default::default()
+        });
+        let scolding_scene = ScriptScene {
+            title: "婆婆刁难被反将一军".into(),
+            mood: "委屈吵架".into(),
+            position: 0,
+            cue_id: None,
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: "假装委屈装傻，当众打脸吃瘪".into(),
+                music_profile: "silence".into(),
+                ..Default::default()
+            }),
+        };
+        let inf = infer_scene_emotion_profile(&p, &scolding_scene, 0, 12_000);
+        assert_ne!(inf.profile.id, "lament");
+        assert!(
+            matches!(inf.profile.id, "lively" | "reversal"),
+            "expected lively/reversal for comedy slap scene, got {}",
+            inf.profile.id
+        );
+
+        // 无 direction 的 raw infer 同样不让轻喜剧吵架词误落 lament
+        p.subtitles.push(SubtitleCue {
+            cue_id: "c1".into(),
+            start_ms: 0,
+            end_ms: 5_000,
+            text: "你逼我？可怜委屈极了，滚出去！".into(),
+            role: "dialogue".into(),
+            speaker: None,
+            typo_hint: None,
+        });
+        let raw_mood = infer(&p, 0, 5_000);
+        assert_ne!(raw_mood.profile.id, "lament");
+
+        // 真实生死悲剧仍正常允许切入 lament
+        let tragedy_scene = ScriptScene {
+            title: "母亲病危诀别".into(),
+            mood: "悲伤崩溃".into(),
+            position: 0,
+            cue_id: None,
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: "抢救无效去世，灵堂哭别".into(),
+                music_profile: "silence".into(),
+                ..Default::default()
+            }),
+        };
+        let trag_inf = infer_scene_emotion_profile(&p, &tragedy_scene, 0, 12_000);
+        assert_eq!(trag_inf.profile.id, "lament");
+    }
+
+    #[test]
+    fn physical_sfx_triggers_localized_pause_impact_and_500ms_visual_cut_snap() {
+        let sc = ScriptScene {
+            title: "大堂摔杯".into(),
+            mood: "紧张".into(),
+            position: 0,
+            cue_id: None,
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: "碎瓷落地的瞬间骤停切入反转".into(),
+                music_profile: "silence".into(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            assess_silence_justification(&sc, sc.direction.as_ref()),
+            SilenceVerdict::LocalizedPause
+        );
+
+        let mut p = project();
+        p.tracks[0].clips[0].duration_ms = 20_000;
+        p.markers.push(TimelineMarker {
+            marker_id: "m1".into(),
+            label: "拍桌拔刀".into(),
+            at_ms: 8_500,
+            color: "#fff".into(),
+        });
+        let planned = PlannedEpisodeScene {
+            start_ms: 0,
+            end_ms: 20_000,
+            music_start_ms: 0,
+            music_end_ms: 17_000,
+            title: "拔刀".into(),
+            feeling: "紧张".into(),
+            profile: scoring_profiles().iter().find(|sp| sp.id == "standoff").unwrap(),
+            dramatic_function: "压迫",
+            intensity_ref: 75,
+            sound_role: SoundRole::DramaticBgm,
+            silence_kind: "keep_ambient",
+            silence_reason: "按「标准短剧配乐」密度留出局部尾段呼吸 3.0s".into(),
+            evidence: String::new(),
+            original_was_silence: false,
+            rectified: false,
+            local_silence_tail_ms: 3_000,
+            local_silence_head_ms: 0,
+        };
+        assert_eq!(detect_scene_impact_offset_ms(&p, &planned), Some(8_500));
+
+        // 局部尾段留白在 17_000ms，附近 16_700ms（±500ms内）有画面硬切 -> 应吸附至 16_700ms
+        p.last_analysis = Some(AnalysisSummary {
+            shots: vec![
+                ShotSegment {
+                    shot_index: 0,
+                    start_ms: 0,
+                    end_ms: 16_700,
+                    duration_ms: 16_700,
+                    mid_ms: 8_350,
+                },
+                ShotSegment {
+                    shot_index: 1,
+                    start_ms: 16_700,
+                    end_ms: 20_000,
+                    duration_ms: 3_300,
+                    mid_ms: 18_350,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut scenes = vec![planned];
+        snap_scene_boundaries_to_visual_cuts(&p, &mut scenes);
+        assert_eq!(scenes[0].music_end_ms, 16_700);
+        assert_eq!(scenes[0].local_silence_tail_ms, 3_300);
+    }
+
+    #[test]
+    fn period_era_detection_and_affinity_bonus_prefer_period_tracks() {
+        let mut p = project();
+        p.name = "七零赶海供销社军婚大院".into();
+        assert_eq!(infer_era_hint(&p, None), Some("period"));
+
+        let profiles = scoring_profiles();
+        let quiet = profiles.iter().find(|sp| sp.id == "quiet").unwrap();
+        let sc = PlannedEpisodeScene {
+            start_ms: 0,
+            end_ms: 24_000,
+            music_start_ms: 0,
+            music_end_ms: 24_000,
+            title: "院口重逢".into(),
+            feeling: "温暖".into(),
+            profile: quiet,
+            dramatic_function: "温情",
+            intensity_ref: 45,
+            sound_role: SoundRole::DramaticBgm,
+            silence_kind: "duck_bgm",
+            silence_reason: String::new(),
+            evidence: String::new(),
+            original_was_silence: false,
+            rectified: false,
+            local_silence_tail_ms: 0,
+            local_silence_head_ms: 0,
+        };
+        let mut t_neutral = mk_track("温柔钢琴曲", 92.0, 0.45);
+        t_neutral.era = None;
+        t_neutral.mood_tags = vec!["quiet".into()];
+
+        let mut t_period = mk_track("年代温柔口琴", 92.0, 0.45);
+        t_period.era = Some("period".into());
+        t_period.mood_tags = vec!["quiet".into()];
+
+        let pool = vec![t_neutral, t_period];
+        let used = HashMap::new();
+        let counts = HashMap::new();
+        let cool = HashSet::new();
+        let (idx, _, _) = choose_diverse_routed(
+            &pool,
+            None,
+            &sc,
+            24_000,
+            None,
+            &used,
+            &counts,
+            VocalPolicy::InstrumentalOnly,
+            SongWindowKind::StandardScene,
+            0.2,
+            &cool,
+            None,
+            Some("period"),
+        )
+        .unwrap();
+        assert_eq!(idx, 1, "period drama should prefer period-tagged track via affinity bonus");
+    }
+
+    #[test]
+    fn ending_hook_scene_is_protected_from_coverage_trimming() {
+        let mut p = init_project_from_media(
+            Some("古装权谋测试".into()),
+            MediaAsset {
+                media_id: "v".into(),
+                path: "ep.mp4".into(),
+                duration_ms: 100_000,
+                width: 1080,
+                height: 1920,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "endhook".into(),
+                preview: None,
+            },
+        );
+        let mk_sc = |pos, title: &str, mood: &str, beat: &str| ScriptScene {
+            title: title.into(),
+            mood: mood.into(),
+            position: pos,
+            cue_id: None,
+            scene_position: None,
+            location: None,
+            time_of_day: None,
+            direction: Some(SceneDirection {
+                beat: beat.into(),
+                intent: title.into(),
+                pace: "natural".into(),
+                edit_hint: "保留原声".into(),
+                preserve_pause: false,
+                music_profile: "silence".into(),
+                intensity: 0,
+                music_reason: "保留原声".into(),
+                ..Default::default()
+            }),
+        };
+        p.script_context = Some(ScriptContext {
+            edit_genre: "drama".into(),
+            genre: "古装权谋".into(),
+            era: "古代".into(),
+            scenes: vec![
+                mk_sc(0, "日常寒暄", "平淡", "大殿等候"),
+                mk_sc(2500, "过渡议事", "紧张", "权臣互相试探"),
+                mk_sc(5000, "密信对峙", "压迫", "冷宫质问逼迫"),
+                mk_sc(7500, "大殿尾声", "坚定", "女主抬眼立誓，皇上冷冷注视"),
+            ],
+            ..Default::default()
+        });
+        let plan = plan_episode_scenes(&p, MusicDensity::Adaptive);
+        let last = plan.last().unwrap();
+        assert_ne!(
+            last.profile.id, "silence",
+            "ending hook scene in costume drama must not be trimmed to silence"
+        );
     }
 }

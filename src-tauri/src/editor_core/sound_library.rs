@@ -582,33 +582,36 @@ fn taxonomy() -> &'static TaxonomyPatterns {
             low_int: re(r"(?i)(?:弱版|舒缓|安静|柔和|平静|轻柔|慢版|轻缓|空灵|小甜曲)"),
             era_guzhuang: re(r"(?i)(?:古装|古风|国风|古代|王朝|大乾|大雍|大秦|秦代|赵高|皇上|朕|殿下|王爷|丞相|奴才|将军|末将|陛下|太后|皇后|御书房|仙侠|修仙|武侠|宫廷|宫斗|宅斗|江湖|朝堂|墨雨云间|卿卿日常|莲花楼|琅琊榜|庆余年|延禧攻略|骊歌行|将夜|海上牧云记|一念关山|绝代双骄|步步惊心|古相思曲|媚者无疆|大奉打更人|春闺梦里人|大梦归离|仙剑|凤凰于飞|宫女扶摇录|天降锦鲤旺全家|珍馐记)"),
             era_modern: re(r"(?i)(?:现代|都市|职场|总裁|豪门|霸总|科幻|机甲|校园|异能|公路|国道|规则怪谈|医院|警察|手机|微信|外卖|高铁|汽车|教授|宿舍|同学|公司|老板|科技|赛博|电子|电音|electronic|edm|synth|dubstep|techno|cyberpunk|hiphop|hip[\s_-]*hop|trap|竞赛音乐|激烈竞争|竞技|电竞|体育|运动会|广告|宣传片|企业宣传|狂飙|人民警察|漂白|杀人依赖|非自然死亡|顶楼|不会恋爱的我们|西红柿首富|红果)"),
-            era_period: re(r"(?i)(?:年代|民国|谍战|乡村|农村|田园|渔村|伪装者|追风者|父母爱情|大山的荣耀|八零|九零|七零)"),
+            era_period: re(r"(?i)(?:年代|民国|谍战|乡村|农村|田园|渔村|伪装者|追风者|父母爱情|大山的荣耀|八零|九零|七零|知青|大院|军婚|生产队|公社|供销社|粮票|赶海|林场|北大荒|村口)"),
             moods: vec![
-                ("reversal", re(r"(?i)(?:反转|逆转|打脸|高能|破局|惊变|震惊|揭穿|装逼|装x|爽剧|爽感|出场|神武|护国|帅|reversal|reveal|drop|epic)")),
-                ("suspense", re(r"(?i)(?:悬疑|悬念|潜伏|阴谋|诡秘|迷雾|推理|谜团|暗藏|怀疑|不安|惊悚|恐怖|阴森|诡异|鬼魅|宅斗|宫斗|陷害|悬疑篇|mystery|suspense|thriller|horror|eerie|noir)")),
+                ("reversal", re(r"(?i)(?:反转|逆转|打脸|护短|高能|破局|惊变|震惊|揭穿|装逼|装x|爽剧|爽感|出场|神武|护国|帅|reversal|reveal|drop|epic)")),
+                ("suspense", re(r"(?i)(?:悬疑|悬念|潜伏|阴谋|诡秘|迷雾|推理|谜团|暗藏|怀疑|不安|惊悚|恐怖|阴森|诡异|鬼魅|宅斗|宫斗|陷害|非遗|民俗|悬疑篇|mystery|suspense|thriller|horror|eerie|noir)")),
                 ("vigilance", re(r"(?i)(?:紧张|紧绷|紧迫|小心翼翼|警惕|戒备|担心|焦虑|压抑|危机前夕|tension|tense|anxious|vigilance|urgent)")),
-                ("standoff", re(r"(?i)(?:对峙|压迫感?|对抗|冲突|僵持|狭路相逢|暗涌|警告|冷峻|黑帮|犯罪|权谋|局势|standoff|oppressive|dark|drone|ominous)")),
+                ("standoff", re(r"(?i)(?:对峙|压迫感?|对抗|冲突|僵持|狭路相逢|暗涌|警告|冷峻|黑帮|犯罪|权谋|局势|冷宫|standoff|oppressive|dark|drone|ominous)")),
                 ("chase", re(r"(?i)(?:追逐|追击|奔跑|逃亡|疾驰|战斗碰撞|打斗|激战|动作|刺杀|战斗|高燃|快节奏|强节奏|男频强节奏|chase|action|combat|battle|fight|escape|pursuit)")),
                 ("ambush", re(r"(?i)(?:危急|危机加剧|危机|突袭|爆发|惊险|午夜惊雷|危险|险情|抢险|灾难|ambush|danger|crisis|disaster)")),
                 ("lament", re(r"(?i)(?:悲伤|悲情|悲凉|悲痛|伤感|虐恋|囚爱|苦情|催泪|孤独|失落|心痛|离别|遗憾|眼泪|死亡|虐|宿命|sad|lament|sorrow|tragic|melancho|tear|farewell)")),
                 ("resolve", re(r"(?i)(?:宿命感?|坚定|决心|不屈|励志|希望|奋进|积极|成长|梦想|逆袭|东山再起|重生|希望|resolve|hope|inspir|uplift|motivat)")),
-                ("quiet", re(r"(?i)(?:温柔|温情|温暖|温馨|亲情|家庭|回忆|治愈|抒情|安静|舒缓|平静|宁静|小甜曲|甜宠|亲密暧昧|暧昧|甜蜜|浪漫|恋爱|心动|初恋|女频甜蜜|warm|tender|romance|romantic|love|calm|gentle|soft|serene|peaceful|memories|piano)")),
+                ("quiet", re(r"(?i)(?:温柔|温情|温暖|温馨|亲情|家庭|回忆|治愈|救赎|守护|抒情|安静|舒缓|平静|宁静|小甜曲|甜宠|亲密暧昧|暧昧|甜蜜|浪漫|恋爱|心动|初恋|女频甜蜜|warm|tender|romance|romantic|love|calm|gentle|soft|serene|peaceful|memories|piano)")),
                 ("daily", re(r"(?i)(?:日常|生活|轻松|平淡|悠闲|闲适|叙事|通用|中性|田园|daily|neutral|casual|slice|pastoral)")),
-                ("lively", re(r"(?i)(?:轻快|欢快|明快|活泼|欢乐|开心|喜悦|丰收|庆功|庆祝|诙谐|搞笑|喜剧|轻喜|幽默|俏皮|调皮|滑稽|反差|宴会|吃肉肉|巴洛克谐谑|happy|lively|comedy|funny|playful|cheerful|quirky|pizzicato|upbeat)")),
+                ("lively", re(r"(?i)(?:轻快|欢快|明快|活泼|欢乐|开心|喜悦|丰收|庆功|庆祝|诙谐|搞笑|喜剧|轻喜|幽默|俏皮|调皮|滑稽|反差|装傻|萌宝|宴会|吃肉肉|巴洛克谐谑|happy|lively|comedy|funny|playful|cheerful|quirky|pizzicato|upbeat)")),
                 ("epic", re(r"(?i)(?:史诗|大气|恢弘|壮阔|磅礴|宏大|传奇|觉醒|修仙|仙界|奇迹|奇幻|奇遇|空灵|玄幻|梦幻|出场|神武|护国|大圣|浪淘沙|epic|heroic|cinematic|majestic|fantasy|ethereal|magical)")),
             ],
             instruments: vec![
                 ("钢琴", re(r"(?i)(?:钢琴|piano)")),
-                ("弦乐", re(r"(?i)(?:弦乐|低弦|弦群|弦组|小提琴|大提琴|提琴|strings|violin|\bcello\b)")),
+                ("弦乐", re(r"(?i)(?:弦乐|低弦|弦群|弦组|小提琴|大提琴|提琴|拨弦|strings|violin|\bcello\b|pizzicato)")),
                 ("管弦乐", re(r"(?i)(?:管弦|交响|orchestr|symphon)")),
+                ("铜管", re(r"(?i)(?:铜管|圆号|小号|长号|brass|horn|trumpet)")),
+                ("竖琴", re(r"(?i)(?:竖琴|harp)")),
+                ("手风琴", re(r"(?i)(?:手风琴|accordion)")),
                 ("古筝", re(r"(?i)(?:古筝|筝曲|guzheng)")),
                 ("古琴", re(r"(?i)(?:古琴|琴箫|guqin)")),
                 ("琵琶", re(r"(?i)(?:琵琶|pipa)")),
-                ("笛箫", re(r"(?i)(?:笛|箫|flute|dizi)")),
+                ("笛箫", re(r"(?i)(?:长笛|笛|箫|flute|dizi)")),
                 ("二胡", re(r"(?i)(?:二胡|中胡|低胡|erhu)")),
                 ("唢呐", re(r"(?i)(?:唢呐|suona)")),
                 ("口琴", re(r"(?i)(?:口琴|harmonica)")),
-                ("吉他", re(r"(?i)(?:吉他|吉它|guitar)")),
+                ("吉他", re(r"(?i)(?:木吉他|吉他|吉它|曼陀林|guitar|mandolin)")),
                 ("鼓点", re(r"(?i)(?:战鼓|鼓点|鼓声|大鼓|重鼓|堂鼓|定音鼓|革鼓|打击乐|drum|percussion)")),
                 ("电子", re(r"(?i)(?:电子|电音|合成器|赛博|synth|electronic|edm)")),
                 ("爵士", re(r"(?i)(?:爵士|jazz)")),
@@ -714,9 +717,12 @@ fn extract_tags(text: &str) -> (Vec<String>, Option<String>, Option<String>, Vec
             moods.push((*id).to_string());
         }
     }
+    // 复合伞目录名“现代都市年代”同时含“现代都市”与“年代”：仅当曲名或子目录另含明确年代/民国/乡村特征时才归 period，
+    // 否则让现代都市纯配乐正常归入 modern（修复 900+ 首都市配乐被误标为 period 的问题）。
+    let period_text = text.replace("现代都市年代", "现代都市");
     let era = if t.era_guzhuang.is_match(text) {
         Some("guzhuang".to_string())
-    } else if t.era_period.is_match(text) {
+    } else if t.era_period.is_match(&period_text) {
         Some("period".to_string())
     } else if t.era_modern.is_match(text) {
         Some("modern".to_string())
@@ -3808,5 +3814,44 @@ mod tests {
             })
             .collect();
         assert_eq!(refine_active_start_20ms(&pcm_immediate, 0, -15.0, 400), 0);
+    }
+
+    #[test]
+    fn compound_modern_period_umbrella_folder_classifies_modern_vs_period_accurately() {
+        let (_, era_modern, _, _, _, _) =
+            extract_tags("02_现代都市年代_纯配乐 01_悬疑潜伏 [漂白] 胡小鸥 - 促");
+        assert_eq!(era_modern.as_deref(), Some("modern"));
+
+        let (_, era_period_show, _, _, _, _) =
+            extract_tags("02_现代都市年代_纯配乐 01_悬疑潜伏 [伪装者] 孟可 - 急促");
+        assert_eq!(era_period_show.as_deref(), Some("period"));
+
+        let (_, era_period_rural, _, _, _, _) =
+            extract_tags("02_现代都市年代_纯配乐 07_温情甜宠 八零知青大院口琴");
+        assert_eq!(era_period_rural.as_deref(), Some("period"));
+
+        let (moods, era_gz, _, insts, _, _) =
+            extract_tags("05_92部爆款提取_纯配乐 01_古装仙侠_纯配乐 09_史诗大气_觉醒决心 战鼓铜管弦乐长笛");
+        assert_eq!(era_gz.as_deref(), Some("guzhuang"));
+        assert!(moods.iter().any(|m| m == "epic"));
+        assert!(insts.iter().any(|i| i == "鼓点"));
+        assert!(insts.iter().any(|i| i == "铜管"));
+        assert!(insts.iter().any(|i| i == "弦乐"));
+        assert!(insts.iter().any(|i| i == "笛箫"));
+    }
+
+    #[test]
+    fn extracted_92_drama_pure_ost_paths_classify_cleanly_as_instrumental_music() {
+        let folders = vec![
+            "05_92部爆款提取_纯配乐".to_string(),
+            "02_现代都市_纯配乐".to_string(),
+            "07_温情甜宠".to_string(),
+        ];
+        let stem = "微光暖忆_钢琴柔和弦乐";
+        assert_eq!(classify_asset_kind(stem, &folders), AssetKind::Music);
+        assert_eq!(
+            classify_vocal_from_text(stem, &folders, false, LibraryRootPolicy::AutoAndManual),
+            VocalClass::Instrumental
+        );
     }
 }
