@@ -2,11 +2,11 @@
   width: min(860px, calc(100vw - 40px));
   max-height: min(680px, calc(100vh - 48px));
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 16px;
-  background: var(--hm-surface, #16171d);
-  color: #edf0f7;
-  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl, 16px);
+  background: var(--overlay-bg);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
 
@@ -15,7 +15,7 @@
 }
 
 .hm-cloud-dialog::backdrop {
-  background: rgba(6, 8, 13, 0.72);
+  background: var(--dialog-backdrop);
   backdrop-filter: blur(6px);
   overflow: hidden;
   overscroll-behavior: contain;
@@ -151,8 +151,8 @@
 }
 
 .hm-cloud-tab.is-active {
-  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.25));
-  color: #ffffff;
+  background: var(--hm-accent-soft);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -283,10 +283,13 @@
 .hm-cloud-scroll {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .hm-cloud-proj-item {
@@ -308,8 +311,8 @@
 }
 
 .hm-cloud-proj-item.is-active {
-  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.2));
-  border-color: var(--hm-accent-border, rgba(139, 124, 246, 0.5));
+  background: var(--hm-accent-soft);
+  border-color: var(--hm-accent-border);
 }
 
 .hm-cloud-proj-name {
@@ -358,7 +361,7 @@
 }
 
 .hm-cloud-ep-left input[type="checkbox"] {
-  accent-color: #14b8a6;
+  accent-color: var(--primary-color);
   width: 15px;
   height: 15px;
   flex-shrink: 0;
@@ -481,8 +484,8 @@
 }
 
 .hm-cloud-seg button.is-active {
-  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.25));
-  color: #ffffff;
+  background: var(--hm-accent-soft);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -526,7 +529,7 @@
 .hm-cloud-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #14b8a6, #38bdf8);
+  background: var(--hm-cta-bg);
   transition: width 160ms ease;
 }
 
@@ -567,8 +570,8 @@
   border: 0;
   border-radius: 9px;
   padding: 9px 18px;
-  background: var(--hm-cta-bg, linear-gradient(135deg, #14b8a6, #0ea5e9));
-  color: #061318;
+  background: var(--hm-cta-bg);
+  color: var(--hm-on-accent);
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
@@ -611,13 +614,16 @@
   flex-direction: column;
   gap: 14px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .hm-cloud-sec-card {
   padding: 14px 16px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--hairline);
+  background: var(--elevated-bg);
 }
 
 .hm-cloud-sec-head {
@@ -658,9 +664,27 @@
 
 .hm-cloud-table-wrap {
   overflow: auto;
+  overscroll-behavior: contain;
   max-inline-size: 100%;
   max-block-size: 260px;
   container-type: inline-size;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+@supports not (scrollbar-color: auto) {
+  .hm-cloud-scroll,
+  .hm-cloud-security-body,
+  .hm-cloud-table-wrap { scrollbar-width: auto; }
+  .hm-cloud-scroll::-webkit-scrollbar,
+  .hm-cloud-security-body::-webkit-scrollbar,
+  .hm-cloud-table-wrap::-webkit-scrollbar { width: 7px; height: 7px; }
+  .hm-cloud-scroll::-webkit-scrollbar-thumb,
+  .hm-cloud-security-body::-webkit-scrollbar-thumb,
+  .hm-cloud-table-wrap::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 999px; }
+  .hm-cloud-scroll::-webkit-scrollbar-track,
+  .hm-cloud-security-body::-webkit-scrollbar-track,
+  .hm-cloud-table-wrap::-webkit-scrollbar-track { background: transparent; }
 }
 
 .hm-cloud-device-table {
@@ -673,12 +697,12 @@
 .hm-cloud-device-table thead th {
   position: sticky;
   inset-block-start: 0;
-  background: #1b1d25;
-  color: #94a3b8;
+  background: var(--panel-bg);
+  color: var(--text-secondary);
   font-weight: 600;
   text-align: left;
   padding: 8px 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom: 1px solid var(--hairline);
 }
 
 .hm-cloud-device-table tbody th,

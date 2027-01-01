@@ -74,6 +74,7 @@ contract = {
     ],
     "shortcuts": {
         "playPause": "Space",
+        "reviewRegion": "Shift+N",
         "undo": "Mod+Z",
         "redo": ["Mod+Shift+Z", "Ctrl+Y"],
         "split": ["S", "B"],

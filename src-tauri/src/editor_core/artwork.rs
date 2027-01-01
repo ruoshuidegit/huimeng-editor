@@ -121,6 +121,7 @@ struct Lines<'a> {
     size: f32,
     gap: f32,
     width: f32,
+    truncated:bool,
 }
 
 fn fit(
@@ -133,8 +134,8 @@ fn fit(
 ) -> Result<Lines<'static>, EditorError> {
     let face = font(token)?;
     let space = space.max(32.);
-    let natural = measure(text, &face, px, gap);
-    let low = (px * 0.73).round().max(15.);
+    let natural=text.lines().map(|line|measure_with_fallback(line,&face,px,gap)).fold(0.,f32::max);
+    let low = (px * 0.73).round().max(15.).min(px);
     let mut size = px;
     if natural > space {
         let n = if measure(text, &face, low, gap) <= space {
@@ -146,12 +147,22 @@ fn fit(
     }
     let mut lines = Vec::new();
     let mut rest = text.trim();
+    let mut truncated=false;
     while !rest.is_empty() && lines.len() < rows {
+        if let Some((head,tail))=rest.split_once('\n'){
+            if measure_with_fallback(head,&face,size,gap)<=space{
+                if lines.len()+1==rows{
+                    lines.push(format!("{}…",head.trim_end()));truncated=true;break
+                }
+                lines.push(head.trim_end().into());rest=tail.trim_start();continue
+            }
+        }
         if measure(rest, &face, size, gap) <= space {
             lines.push(rest.to_string());
             break;
         }
         let last = lines.len() + 1 == rows;
+        truncated|=last;
         let suffix = if last { "…" } else { "" };
         let mut count = 0;
         let mut available = space - measure(suffix, &face, size, gap);
@@ -181,7 +192,7 @@ fn fit(
         face,
         size,
         gap,
-        width,
+        width,truncated,
     })
 }
 
@@ -199,6 +210,7 @@ struct Art<'a> {
     height: f32,
     zoom: f32,
     canvas: Canvas,
+    outline:Option<f32>,shadow:Option<f32>,truncated:bool,
 }
 
 impl<'a> Art<'a> {
@@ -217,7 +229,7 @@ impl<'a> Art<'a> {
             width: max_w,
             height: 0.,
             zoom: 1.,
-            canvas: Canvas::new(0, 0, CLEAR),
+            canvas: Canvas::new(0, 0, CLEAR),outline:None,shadow:None,truncated:false,
         }
     }
     fn begin(&mut self, w: f32, h: f32, backing: bool) {
@@ -234,13 +246,24 @@ impl<'a> Art<'a> {
             return;
         }
         let bg = rgb(&self.cfg.palette.bg_color);
-        let cyber = self.theme == "cyber_slash";
-        let density = self.cfg.palette.bg_alpha * if cyber { 173. } else { 128. };
+        let (divisor, base_density) = match self.theme {
+            "ink_seal" => (0.79, 128.),
+            "talisman_seal" => (0.79, 152.),
+            "jade_cloud" => (0.79, 112.),
+            "cyber_slash" => (0.23, 173.),
+            "hazard_stripe" => (0.23, 166.),
+            "gilded_crest" | "hud_bracket" => (0.42, 152.),
+            "petal_ribbon" => (0.78, 116.),
+            "comic_burst" => (0.38, 158.),
+            "cinema_hairline" => (0.85, 92.),
+            _ => (0.79, 128.),
+        };
+        let density = self.cfg.palette.bg_alpha * base_density;
         for (i, pix) in self.canvas.data.chunks_exact_mut(4).enumerate() {
             let x = (i as u32 % nw) as f32 * 2. / (nw - 1) as f32 - 1.;
             let y = (i as u32 / nw) as f32 * 2. / (nh - 1) as f32 - 1.;
             let dist = match self.theme {
-                "ink_seal" => {
+                "ink_seal" | "talisman_seal" | "jade_cloud" => {
                     let (a, b) = if nw >= nh { (x, y) } else { (y, x) };
                     let jitter = (b * 94.).sin() * (b * 153. + a * 3.).cos();
                     (a.powi(4) + (b * (1. + 0.05 * jitter)).powi(4))
@@ -248,10 +271,14 @@ impl<'a> Art<'a> {
                         .sqrt()
                         + 0.028 * jitter
                 }
-                "cyber_slash" => ((x + 0.12 * y).abs() / 0.86).max((y + 0.08 * x).abs() / 0.90),
+                "cyber_slash" | "hazard_stripe" => {
+                    ((x + 0.12 * y).abs() / 0.86).max((y + 0.08 * x).abs() / 0.90)
+                }
+                "gilded_crest" | "hud_bracket" => (x.powi(6) + y.powi(6)).powf(1. / 6.),
+                "petal_ribbon" => (x * x + y * y).sqrt(),
                 _ => (x.powi(4) + y.powi(4)).sqrt().sqrt(),
             };
-            let k = ((1. - dist) / if cyber { 0.23 } else { 0.79 }).clamp(0., 1.);
+            let k = ((1. - dist) / divisor).clamp(0., 1.);
             pix.copy_from_slice(&[
                 bg.r,
                 bg.g,
@@ -346,6 +373,143 @@ impl<'a> Art<'a> {
                     }
                 }
             }
+            "petal_ribbon" => {
+                self.line((x - 16., y), (x - r * 1.15, y), alpha(self.trim, 190), 1.0);
+                self.line((x + r * 1.15, y), (x + 16., y), alpha(self.trim, 190), 1.0);
+                for (dx, dy) in [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)] {
+                    self.poly(
+                        &[
+                            (x, y),
+                            (
+                                x + r * (dx * 0.65 - dy * 0.34),
+                                y + r * (dy * 0.65 + dx * 0.34),
+                            ),
+                            (x + r * 1.18 * dx, y + r * 1.18 * dy),
+                            (
+                                x + r * (dx * 0.65 + dy * 0.34),
+                                y + r * (dy * 0.65 - dx * 0.34),
+                            ),
+                        ],
+                        self.trim,
+                    );
+                }
+                let ir = r * 0.42;
+                self.poly(
+                    &[(x - ir, y), (x, y - ir), (x + ir, y), (x, y + ir)],
+                    self.accent,
+                );
+            }
+            "gilded_crest" => {
+                self.line((x - 18., y), (x - r * 1.1, y), alpha(self.trim, 210), 1.1);
+                self.line((x + r * 1.1, y), (x + 18., y), alpha(self.trim, 210), 1.1);
+                for (a, b) in [
+                    ((x - r, y), (x, y - r)),
+                    ((x, y - r), (x + r, y)),
+                    ((x + r, y), (x, y + r)),
+                    ((x, y + r), (x - r, y)),
+                ] {
+                    self.line(a, b, self.trim, 1.3);
+                }
+                let ir = r * 0.52;
+                self.poly(
+                    &[(x - ir, y), (x, y - ir), (x + ir, y), (x, y + ir)],
+                    self.accent,
+                );
+            }
+            "jade_cloud" => {
+                let d = r * 0.9;
+                for (a, b) in [
+                    ((x - d, y), (x, y - d)),
+                    ((x, y - d), (x + d, y)),
+                    ((x + d, y), (x, y + d)),
+                    ((x, y + d), (x - d, y)),
+                ] {
+                    self.line(a, b, self.trim, 1.2);
+                }
+                for side in [-1., 1.] {
+                    let p0 = (x + side * r * 1.0, y);
+                    let p1 = (x + side * r * 1.75, y);
+                    let p2 = (x + side * r * 1.75, y - r * 0.55);
+                    let p3 = (x + side * r * 1.25, y - r * 0.55);
+                    self.line(p0, p1, self.trim, 1.0);
+                    self.line(p1, p2, self.trim, 1.0);
+                    self.line(p2, p3, self.trim, 1.0);
+                }
+                let ir = r * 0.38;
+                self.poly(
+                    &[(x - ir, y), (x, y - ir), (x + ir, y), (x, y + ir)],
+                    self.accent,
+                );
+            }
+            "talisman_seal" => {
+                let h = r * 1.15;
+                self.line((x - 4., y - h), (x - 4., y + h), self.trim, 1.1);
+                self.line((x + 4., y - h), (x + 4., y + h), self.trim, 1.1);
+                self.line((x - 6., y - h), (x + 6., y - h), self.trim, 1.2);
+                self.line((x - 6., y + h), (x + 6., y + h), self.trim, 1.2);
+                let ir = r * 0.48;
+                self.poly(
+                    &[(x - ir, y), (x, y - ir), (x + ir, y), (x, y + ir)],
+                    self.accent,
+                );
+            }
+            "hud_bracket" => {
+                self.line((x - r * 0.75, y), (x + r * 0.75, y), self.accent, 1.3);
+                self.line((x, y - r * 0.75), (x, y + r * 0.75), self.accent, 1.3);
+                for side in [-1., 1.] {
+                    let bx = x + side * r * 1.5;
+                    self.line((bx - side * 3., y - r), (bx, y - r), self.trim, 1.2);
+                    self.line((bx, y - r), (bx, y + r), self.trim, 1.2);
+                    self.line((bx, y + r), (bx - side * 3., y + r), self.trim, 1.2);
+                }
+            }
+            "hazard_stripe" => {
+                for (dx, c) in [(-8., self.accent), (0., self.trim), (8., self.accent)] {
+                    let ux = x + dx;
+                    self.poly(
+                        &[
+                            (ux - 5.5, y + r),
+                            (ux - 0.5, y - r),
+                            (ux + 5.5, y - r),
+                            (ux + 0.5, y + r),
+                        ],
+                        c,
+                    );
+                }
+            }
+            "comic_burst" => {
+                let pts: Vec<(f32, f32)> = (0..16)
+                    .map(|i| {
+                        let ang = i as f32 * std::f32::consts::PI / 8.0;
+                        let rad = r * if i % 2 == 0 { 1.38 } else { 0.58 };
+                        (x + ang.cos() * rad, y + ang.sin() * rad)
+                    })
+                    .collect();
+                self.poly(&pts, self.trim);
+                let ir = r * 0.52;
+                let inner = ir * 0.28;
+                self.poly(
+                    &[
+                        (x - ir, y),
+                        (x - inner, y - inner),
+                        (x, y - ir),
+                        (x + inner, y - inner),
+                        (x + ir, y),
+                        (x + inner, y + inner),
+                        (x, y + ir),
+                        (x - inner, y + inner),
+                    ],
+                    self.accent,
+                );
+            }
+            "cinema_hairline" => {
+                self.line((x - 14., y), (x + 14., y), alpha(self.trim, 200), 1.0);
+                let ir = r * 0.4;
+                self.poly(
+                    &[(x - ir, y), (x, y - ir), (x + ir, y), (x, y + ir)],
+                    self.accent,
+                );
+            }
             _ => {
                 for i in [-r, r] {
                     for j in [-r, r] {
@@ -383,6 +547,66 @@ impl<'a> Art<'a> {
                 self.line((l, y), (r, y), alpha(self.trim, 170), 1.);
                 self.line((l, y), (l + (r - l) * 0.24, y), self.accent, 3.);
             }
+            "petal_ribbon" => {
+                let mid = (l + r) / 2.;
+                self.line((l, y), (r, y), alpha(self.trim, 200), 1.0);
+                self.poly(
+                    &[(l + 8., y), (mid, y - 1.5), (r - 8., y), (mid, y + 1.5)],
+                    self.trim,
+                );
+                for ex in [l, r] {
+                    self.poly(
+                        &[(ex - 3., y), (ex, y - 3.), (ex + 3., y), (ex, y + 3.)],
+                        self.accent,
+                    );
+                }
+            }
+            "gilded_crest" => {
+                self.line((l, y), (r, y), self.trim, 1.3);
+                self.line((l, y + 3.5), (r, y + 3.5), alpha(self.accent, 175), 0.8);
+                self.line((l, y), (l + (r - l) * 0.18, y), self.accent, 2.4);
+            }
+            "jade_cloud" => {
+                let mid = (l + r) / 2.;
+                self.poly(&[(l, y), (mid, y - 1.4), (r, y), (mid, y + 1.4)], self.trim);
+                let span = (r - l) * 0.16;
+                self.line((mid - span, y), (mid + span, y), alpha(self.accent, 195), 2.0);
+            }
+            "talisman_seal" => {
+                self.line((l, y), (r, y), alpha(self.trim, 165), 1.0);
+                let seg_l = l + (r - l) * 0.08;
+                let seg_r = l + (r - l) * 0.28;
+                self.line((seg_l, y), (seg_r, y), self.accent, 2.8);
+                self.line((r - 6., y - 3.5), (r - 6., y + 3.5), self.trim, 1.2);
+                self.line((r - 2., y - 3.5), (r - 2., y + 3.5), self.trim, 1.2);
+            }
+            "hud_bracket" => {
+                self.line((l, y), (r, y), alpha(self.trim, 175), 1.0);
+                self.line((l, y), (l + (r - l) * 0.18, y), self.accent, 3.0);
+                for frac in [0.35, 0.62, 0.88] {
+                    let tx = l + (r - l) * frac;
+                    self.line((tx, y - 3.), (tx, y + 2.5), self.accent, 1.2);
+                }
+            }
+            "hazard_stripe" => {
+                let cut = l + (r - l) * 0.28;
+                self.poly(
+                    &[(l, y + 2.5), (l + 4., y - 2.5), (cut + 4., y - 2.5), (cut, y + 2.5)],
+                    self.accent,
+                );
+                self.line((cut + 5., y), (r - 4., y), self.trim, 1.4);
+                self.poly(
+                    &[(r - 6., y + 2.), (r - 2., y - 2.), (r, y - 2.), (r - 4., y + 2.)],
+                    self.trim,
+                );
+            }
+            "comic_burst" => {
+                self.line((l, y + 1.), (r, y + 1.), self.accent, 3.0);
+                self.line((l, y - 0.8), (r, y - 0.8), self.trim, 1.4);
+            }
+            "cinema_hairline" => {
+                self.line((l, y), (r, y), alpha(self.trim, 165), 0.9);
+            }
             _ => {
                 self.poly(
                     &[(l, y - 1.1), (r, y), (l, y + 1.1)],
@@ -415,6 +639,7 @@ impl<'a> Art<'a> {
         let px = lines.size * z;
         let slant = hero && self.theme == "cyber_slash";
         for (n, line) in lines.lines.iter().enumerate() {
+            self.truncated|=lines.truncated;
             let mut pen = 0.;
             let mut glyphs = vec![];
             for ch in line.chars() {
@@ -446,7 +671,7 @@ impl<'a> Art<'a> {
                     0.
                 };
             let y0 = (y + n as f32 * (lines.size + spacing)) * z - (top + bottom) / 2.;
-            let radius = (px * subtitle.map_or(0.026, |s| s.outline_width / 54.))
+            let radius = (px * subtitle.map_or(self.outline.map_or(0.026,|v|v/54.), |s| s.outline_width / 54.))
                 .round()
                 .max(1.) as i32;
             let edge = if let Some(spec) = subtitle {
@@ -484,6 +709,7 @@ impl<'a> Art<'a> {
             }
             let mut outline = mask.clone();
             for (idx, &a) in mask.iter().enumerate() {
+                if subtitle.map_or(self.outline==Some(0.),|s|s.outline_width==0.){break}
                 if a == 0 {
                     continue;
                 }
@@ -508,8 +734,9 @@ impl<'a> Art<'a> {
             }
             let (ox, oy) = (x0.round() as i32 - pad, (y0 + top).round() as i32 - pad);
             let offset =
-                subtitle.map_or(radius * 2, |s| (px * s.shadow_depth / 54.).round() as i32);
+                subtitle.map_or(self.shadow.map_or(radius*2,|v|(px*v/54.).round()as i32), |s| (px * s.shadow_depth / 54.).round() as i32);
             for (idx, &a) in outline.iter().enumerate() {
+                if offset==0{break}
                 if a == 0 {
                     continue;
                 }
@@ -517,6 +744,18 @@ impl<'a> Art<'a> {
                 if slant {
                     self.canvas
                         .blend_pixel(u - radius, v + offset, alpha(self.accent, a));
+                } else if hero && self.theme == "comic_burst" {
+                    self.canvas.blend_pixel(
+                        u + radius * 2,
+                        v + radius * 2,
+                        alpha(self.accent, a),
+                    );
+                } else if hero && self.theme == "hud_bracket" {
+                    self.canvas.blend_pixel(
+                        u,
+                        v + radius,
+                        alpha(self.accent, (a as f32 * 0.65) as u8),
+                    );
                 } else {
                     self.canvas.blend_pixel(
                         u + if subtitle.is_some() { offset } else { 0 },
@@ -544,7 +783,16 @@ impl<'a> Art<'a> {
                 );
                 if mask[idx] > 0 {
                     let mut ink = color;
-                    if hero && matches!(self.theme, "ink_seal" | "vintage_frame") {
+                    if hero
+                        && matches!(
+                            self.theme,
+                            "ink_seal"
+                                | "vintage_frame"
+                                | "petal_ribbon"
+                                | "gilded_crest"
+                                | "jade_cloud"
+                        )
+                    {
                         let k = ((idx / w) as f32 / h as f32 - 0.32).max(0.);
                         let mix = |a: u8, b: u8| (a as f32 * (1. - k) + b as f32 * k).round() as u8;
                         ink = Rgba::new(
@@ -609,6 +857,7 @@ impl<'a> Art<'a> {
     fn vertical(&mut self, name: &str, detail: &str, badge: &str) -> Result<(), EditorError> {
         let mut name: Vec<_> = name.chars().take(9).collect();
         if name.len() > 8 {
+            self.truncated=true;
             name.truncate(7);
             name.push('…')
         }
@@ -626,6 +875,7 @@ impl<'a> Art<'a> {
                 .map(|v| v.to_vec())
                 .collect();
             if cols.len() > 3 {
+                self.truncated=true;
                 cols.truncate(3);
                 cols[2][8] = '…'
             }
@@ -650,7 +900,9 @@ impl<'a> Art<'a> {
         );
         let cx = self.width - 55.;
         if !badge.is_empty() {
-            if self.theme == "ink_seal" && badge.chars().count() <= 6 {
+            if matches!(self.theme, "ink_seal" | "talisman_seal" | "jade_cloud")
+                && badge.chars().count() <= 6
+            {
                 self.seal(cx, 18., badge)?;
             } else {
                 self.text(
@@ -720,6 +972,7 @@ impl<'a> Art<'a> {
     fn vertical_scene(&mut self, title: &str, detail: &str, time: &str) -> Result<(), EditorError> {
         let mut title: Vec<_> = title.chars().take(11).collect();
         if title.len() > 10 {
+            self.truncated=true;
             title.truncate(9);
             title.push('…');
         }
@@ -746,6 +999,7 @@ impl<'a> Art<'a> {
                 .map(|v| v.to_vec())
                 .collect();
             if cols.len() > 2 {
+                self.truncated=true;
                 cols.truncate(2);
                 if cols[1].len() >= 10 {
                     cols[1][9] = '…';
@@ -768,8 +1022,13 @@ impl<'a> Art<'a> {
         );
         let rule_x = 18.;
         let mid = self.height / 2.;
-        self.line((rule_x, 20.), (rule_x, mid - 12.), self.trim, 2.);
-        self.line((rule_x, mid + 12.), (rule_x, self.height - 20.), self.trim, 2.);
+        let rule_color = if self.theme == "talisman_seal" {
+            self.accent
+        } else {
+            self.trim
+        };
+        self.line((rule_x, 20.), (rule_x, mid - 12.), rule_color, 2.);
+        self.line((rule_x, mid + 12.), (rule_x, self.height - 20.), rule_color, 2.);
         self.flourish(rule_x, mid, 5.);
         let cx = rule_x + 36.;
         let top = 24. + (block - title_h) / 2.;
@@ -828,7 +1087,16 @@ impl<'a> Art<'a> {
         badge: &str,
         time: &str,
     ) -> Result<(), EditorError> {
-        let left = if matches!(self.theme, "cyber_slash" | "dossier_stamp") {
+        let left = if matches!(
+            self.theme,
+            "cyber_slash"
+                | "dossier_stamp"
+                | "gilded_crest"
+                | "talisman_seal"
+                | "hud_bracket"
+                | "hazard_stripe"
+                | "comic_burst"
+        ) {
             36.
         } else {
             27.
@@ -890,6 +1158,59 @@ impl<'a> Art<'a> {
                 &[(9., base + 3.), (24., head), (30., head), (16., base + 3.)],
                 self.trim,
             );
+        } else if self.theme == "gilded_crest" {
+            self.line((left - 13., head + 2.), (left - 13., base - 2.), self.trim, 2.2);
+            self.line((left - 18., head + 2.), (left - 18., base - 2.), self.accent, 0.9);
+        } else if self.theme == "talisman_seal" {
+            self.line((left - 14., head + 2.), (left - 14., base - 2.), self.accent, 4.0);
+            self.line((left - 19., head + 2.), (left - 9., head + 2.), self.trim, 1.2);
+            self.line((left - 19., base - 2.), (left - 9., base - 2.), self.trim, 1.2);
+        } else if self.theme == "hud_bracket" {
+            self.line((left - 18., head + 10.), (left - 18., head), self.accent, 2.0);
+            self.line((left - 18., head), (left - 8., head), self.accent, 2.0);
+            self.line((left - 18., base - 10.), (left - 18., base), self.accent, 2.0);
+            self.line((left - 18., base), (left - 8., base), self.accent, 2.0);
+            self.line((left - 14., head + 14.), (left - 14., base - 14.), self.trim, 1.5);
+        } else if self.theme == "hazard_stripe" {
+            self.poly(
+                &[
+                    (left - 20., base + 2.),
+                    (left - 14., head),
+                    (left - 7., head),
+                    (left - 13., base + 2.),
+                ],
+                self.accent,
+            );
+            self.poly(
+                &[
+                    (left - 22., head + 11.),
+                    (left - 19., head),
+                    (left - 16., head),
+                    (left - 19., head + 11.),
+                ],
+                self.trim,
+            );
+        } else if self.theme == "comic_burst" {
+            self.line((left - 15., head + 3.), (left - 15., base - 1.), self.accent, 5.0);
+            self.poly(
+                &[
+                    (left - 20., head + 3.),
+                    (left - 15., head - 2.),
+                    (left - 10., head + 3.),
+                    (left - 15., head + 8.),
+                ],
+                self.trim,
+            );
+        } else if self.theme == "petal_ribbon" {
+            self.line((left - 11., head + 3.), (left - 11., base - 2.), self.accent, 2.0);
+            self.line((left - 15., head + 8.), (left - 15., base - 8.), self.trim, 1.0);
+        } else if self.theme == "cinema_hairline" {
+            self.line(
+                (left - 12., head + 2.),
+                (left - 12., base - 2.),
+                alpha(self.trim, 180),
+                1.2,
+            );
         }
         if !time.is_empty() {
             self.flourish(left + 12., 26. + clock.size / 2., 5.);
@@ -916,7 +1237,9 @@ impl<'a> Art<'a> {
         );
         if !badge.is_empty() {
             let x = left + title.width + 12.;
-            if self.theme == "ink_seal" && badge.chars().count() <= 2 {
+            if matches!(self.theme, "ink_seal" | "talisman_seal" | "jade_cloud")
+                && badge.chars().count() <= 2
+            {
                 self.seal(x + 23., base - 32., badge)?;
             } else {
                 self.line((x, base - mark.size - 4.), (x, base - 3.), self.trim, 1.);
@@ -933,7 +1256,12 @@ impl<'a> Art<'a> {
             }
         }
         self.rule(left, self.width - 20., base + 10.);
-        if time.is_empty() && !matches!(self.theme, "dossier_stamp" | "cyber_slash") {
+        if time.is_empty()
+            && !matches!(
+                self.theme,
+                "dossier_stamp" | "cyber_slash" | "hud_bracket" | "hazard_stripe" | "cinema_hairline"
+            )
+        {
             self.flourish(left + (title.width / 2.).min(72.), base + 10., 5.);
         }
         self.text(
@@ -1021,11 +1349,22 @@ impl<'a> Art<'a> {
         let r = (self.width * 0.39).min(span * if callout { 0.52 } else { 0.32 });
         if callout {
             self.rule(mid - r, mid + r, below + 11.);
-            if self.theme == "ink_seal" {
+            if matches!(
+                self.theme,
+                "ink_seal" | "jade_cloud" | "talisman_seal" | "gilded_crest"
+            ) {
                 for dx in [-r - 6., r + 6.] {
                     self.flourish(mid + dx, below + 11., 5.);
                 }
-            } else if matches!(self.theme, "glass_bar" | "vintage_frame") {
+            } else if matches!(
+                self.theme,
+                "glass_bar"
+                    | "vintage_frame"
+                    | "petal_ribbon"
+                    | "hud_bracket"
+                    | "comic_burst"
+                    | "cinema_hairline"
+            ) {
                 self.flourish(mid, below + 11., 6.);
             }
         } else {
@@ -1058,6 +1397,7 @@ impl<'a> Art<'a> {
 }
 
 pub struct Layer {
+    pub truncated:bool,
     pub image: Canvas,
     pub x: i32,
     pub y: i32,
@@ -1087,6 +1427,10 @@ pub fn card(
         };
     let max_h = h as f32 * if w < h { 0.54 } else { 0.66 };
     let mut art = Art::new(&cfg, scale, max_w.floor(), max_h.floor());
+    let local=ov.design.as_ref().map(|d|&d.theme_overrides);
+    let global=&frame.packaging.theme_overrides;
+    art.outline=local.and_then(|v|v.outline).or(global.outline);
+    art.shadow=local.and_then(|v|v.shadow).or(global.shadow);
     let field = |name: &str| {
         ov.design
             .as_ref()
@@ -1127,13 +1471,24 @@ pub fn card(
             .min(h as i32 - frame.clearance()? - image.height as i32)
             .max(0);
     }
-    let motion = Motion::for_card(
+    let mut motion = Motion::for_card(
         &cfg.animation_default,
         ov.anchor,
         ov.end_ms.saturating_sub(ov.start_ms),
         w.min(h),
     );
+    if motion.fade_in_ms>0.{
+        let cap=(ov.end_ms-ov.start_ms)as f64*0.28;
+        if let Some(t)=local.and_then(|v|v.enter_ms).or(global.enter_ms){motion.fade_in_ms=(t as f64).min(cap)}
+        if let Some(t)=local.and_then(|v|v.exit_ms).or(global.exit_ms){motion.fade_out_ms=(t as f64).min(cap)}
+        if local.is_some_and(|v|v.enter_ms.is_some()||v.exit_ms.is_some())||global.enter_ms.is_some()||global.exit_ms.is_some(){
+            let (l,r,t,b)=super::model::safe_zone_margins(w,h,&frame.platform_safe_zone);
+            motion.dx=motion.dx.clamp((l-x).min(0)as f64,(w as i32-r-x-image.width as i32).max(0)as f64);
+            motion.dy=motion.dy.clamp((t-y).min(0)as f64,(h as i32-b-y-image.height as i32).max(0)as f64);
+        }
+    }
     Ok(Layer {
+        truncated:art.truncated,
         image,
         x,
         y,
@@ -1148,7 +1503,7 @@ pub fn subtitle(
     cue: &SubtitleCue,
     spec: &SubtitleStyle,
 ) -> Result<Layer, EditorError> {
-    let (px, margin, _) = frame.metrics(spec);
+    let (px, margin, _) = frame.subtitle_metrics(spec,cue);
     let cfg = super::styles::config(&frame.packaging.pack_code)?;
     let display_text = frame.packaging.apply_subtitle_display(&cue.text);
     let face = font(&spec.font)?;
@@ -1156,7 +1511,7 @@ pub fn subtitle(
     let line = Lines {
         face,
         size: px,
-        lines: vec![display_text],
+        lines: vec![display_text],truncated:false,
         gap: 0.,
         width,
     };
@@ -1179,6 +1534,7 @@ pub fn subtitle(
     );
     let image = art.canvas.downsample_2x();
     Ok(Layer {
+        truncated:art.truncated,
         x: frame.width.saturating_sub(image.width) as i32 / 2,
         y: frame.height.saturating_sub(margin + image.height) as i32,
         image,
@@ -1208,6 +1564,7 @@ mod tests {
         design_char.fields.insert("subtitle".into(), "镇北王府嫡女 · 执掌暗卫".into());
         design_char.fields.insert("badge".into(), "领衔".into());
         let char_ov = OverlayItem {
+            word_anchor: None,
             overlay_id: "c1".into(),
             slot_type: "character_intro".into(),
             text: "沈清霜".into(),
@@ -1226,6 +1583,7 @@ mod tests {
         design_scene.fields.insert("time_label".into(), "三年前 · 冬夜".into());
         design_scene.fields.insert("subtitle".into(), "真相揭晓".into());
         let scene_ov = OverlayItem {
+            word_anchor: None,
             overlay_id: "s1".into(),
             slot_type: "plot_caption".into(),
             text: "镇北王府密室".into(),
@@ -1240,4 +1598,60 @@ mod tests {
         let scene_layer = card(&frame, &scene_ov, false).unwrap();
         assert!(scene_layer.image.height > scene_layer.image.width);
     }
+}
+
+/// 字幕预览和两种导出都使用同一拆页、替换和可信词高亮。文字不匹配时只显示普通字幕。
+pub fn subtitle_layers(frame:&Frame,cue:&SubtitleCue)->Result<Vec<Layer>,EditorError>{
+ let spec=frame.packaging.subtitle_for(&cue)?;
+ let mut display=cue.clone();
+ display.text=frame.packaging.apply_subtitle_display(&cue.text);
+ let mut neutral=frame.clone();
+ neutral.packaging.subtitle_display_replace_preset=None;
+ neutral.packaging.subtitle_display_replacements=None;
+ let mut out=Vec::new();
+ for line in super::styles::pages(&display,frame.metrics(&spec).2){
+    let base=subtitle(&neutral,&line,&spec)?;
+    let Some(color)=frame.packaging.cue_styles.get(&cue.cue_id).and_then(|v|v.emphasis_color.as_ref()).or(frame.packaging.theme_overrides.emphasis_color.as_ref())else{out.push(base);continue};
+    if line.words.is_empty()||line.words.len()>32||line.words.iter().any(|w|!w.trusted||w.text.is_empty()||w.start_ms>=w.end_ms||w.end_ms>line.end_ms)
+        ||line.words.windows(2).any(|w|w[0].end_ms>w[1].start_ms){
+        out.push(base);continue
+    }
+    // 标点可以没有发声时间，文字内容出现增删改或错序时不猜测高亮位置。
+    let mut rest=line.text.as_str();
+    let mut spans=vec![];
+    for w in &line.words{
+        let Some(at)=rest.find(w.text.as_str())else{break};
+        if rest[..at].chars().any(char::is_alphanumeric){break}
+        let start=line.text.len()-rest.len()+at;
+        spans.push((start,start+w.text.len()));
+        rest=&line.text[start+w.text.len()..];
+    }
+    if spans.len()!=line.words.len()||rest.chars().any(char::is_alphanumeric){out.push(base);continue}
+    let mut active=spec.clone();active.primary_color=color.clone();
+    let accent=subtitle(&neutral,&line,&active)?;
+    let face=font(&spec.font)?;
+    let (px,_,_)=frame.subtitle_metrics(&spec,&line);
+    let width=measure_with_fallback(&line.text,&face,px,0.).max(1.);
+    let left=(base.image.width as f32-width)/2.;
+    let mut cursor=line.start_ms;
+    let piece=|s,e,span:Option<(f32,f32)>|{
+        let mut image=Canvas{width:base.image.width,height:base.image.height,data:base.image.data.clone()};
+        if let Some((l,r))=span{
+            for (i,pixel) in image.data.chunks_exact_mut(4).enumerate(){
+                let x=(i%image.width as usize)as f32;
+                if x>=l&&x<r{pixel.copy_from_slice(&accent.image.data[i*4..i*4+4]);}
+            }
+        }
+        Layer{x:base.x,y:base.y,image,start_ms:s,end_ms:e,motion:Motion::default(),truncated:base.truncated}
+    };
+    for (word,(l,r)) in line.words.iter().zip(spans){
+        if cursor<word.start_ms{out.push(piece(cursor,word.start_ms,None))}
+        let pen=left+measure_with_fallback(&line.text[..l],&face,px,0.);
+        let right=left+measure_with_fallback(&line.text[..r],&face,px,0.);
+        out.push(piece(word.start_ms,word.end_ms,Some((pen,right))));
+        cursor=word.end_ms;
+    }
+    if cursor<line.end_ms{out.push(piece(cursor,line.end_ms,None))}
+ }
+ Ok(out)
 }

@@ -5,7 +5,7 @@ import type { ProjectFile, TrackClip } from "./LocalEditor";
 import type { OverlayItem } from "./TimelineStyle";
 import "./SmartPolish.css";
 
-export const polishNotice = "一键精剪将主轨已选画面的低清无声视频、字幕、镜头分析和已应用的剧本摘要、人物线索及相关场次发送至分析服务，消耗额度。原声本机分析，先出草案再确认。";
+export const polishNotice = "托管精剪按本次确认范围发送文字、时间信息及可选的画面与定妆图，消耗额度。原声不外发，先出草案再确认。";
 export function polishNoticeFor(localCodexEnabled: boolean): string {
   return localCodexEnabled
     ? "一键精剪通过本机 Codex 将主轨已选画面的低清无声视频、字幕、镜头分析和已应用的剧本摘要、人物线索及相关场次发送至已登录的服务，消耗额度。原声本机分析，先出草案再确认。"
@@ -46,6 +46,8 @@ const advancedModes = (Object.keys(modes) as Mode[]).filter(mode => !commonModes
 type Preset = keyof typeof presets;
 type Point = { position: number; speed: number };
 export type SpeedStrategy = {
+  data_scope?: "text" | "frames" | "frames_and_portraits";
+  boundary_policy?: "breath" | "compact" | "manual";
   mode: Mode;
   genre: keyof typeof genres;
   auto_intros: boolean;
@@ -61,7 +63,7 @@ export type SpeedStrategy = {
 export const initialSpeed: SpeedStrategy = {
   mode: "smart", genre: "auto", intensity: 50, preset: "natural",
   auto_intros: true, protect_dialogue: true, protect_landscape_speed: true, protect_manual: true, interpolate: true,
-  trim_aggressiveness: "conservative", exclude_clip_ids: [],
+  trim_aggressiveness: "conservative", exclude_clip_ids: [], data_scope:"frames", boundary_policy:"breath",
 };
 type Draft = ProjectFile["pending_drafts"][number];
 type Span = { start_ms: number; end_ms: number; reason: string };
@@ -70,6 +72,8 @@ type Decision = Span & {
   emotion: string; action: string; interpolated: boolean;
 };
 interface SmartPlan {
+  evidence?: { instance_id:string; clip_id:string; reason:string; purpose:string; confidence:number; alternative?:string; range:[number,number]; source_range?:[number,number]; verified:boolean }[];
+  gaps?: unknown[];
   story: string;
   mode: string;
   trim_aggressiveness?: TrimAggressiveness;
@@ -84,6 +88,15 @@ interface SmartPlan {
     output_end_ms: number;
     evidence: string;
     confidence: number;
+  }[];
+  pending_intro_reviews?: {
+    name: string;
+    status: string;
+    reason: string;
+    suggested_start_ms?: number | null;
+    suggested_end_ms?: number | null;
+    clip_id?: string | null;
+    presence_mode?: string | null;
   }[];
   scene_cards?: {
     item: OverlayItem;
@@ -261,6 +274,12 @@ export function SpeedSettings({ initial, clips, cast, introducedCharacters = [],
           <button type="button" aria-label="关闭策略设置" className="hm-icon-btn" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="hm-speed-content">
+          <label>托管分析范围 <select value={form.data_scope ?? "frames"} onChange={e=>change({data_scope:e.target.value as SpeedStrategy["data_scope"]})}>
+            <option value="text">仅文字与时间，画面待核</option><option value="frames">文字与抽样帧</option><option value="frames_and_portraits">文字、抽样帧与定妆图</option>
+          </select></label>
+          <label>剪点策略 <select value={form.boundary_policy ?? "breath"} onChange={e=>change({boundary_policy:e.target.value as SpeedStrategy["boundary_policy"]})}>
+            <option value="breath">保留呼吸</option><option value="compact">紧凑</option><option value="manual">手动保留</option>
+          </select></label>
           <div className="hm-speed-modes hm-speed-common" role="group" aria-label="常用策略">
             {commonModes.map(chooseMode)}
           </div>
@@ -477,6 +496,31 @@ export function SmartDraftDetail({
           </button>
         ))}
         <small>显示成片时间，点击可在剪前画面核对。</small>
+      </section>}
+      {!!plan.pending_intro_reviews?.length && <section className="hm-intro-review">
+        <strong>待复核人物登场卡 · {plan.pending_intro_reviews.length}</strong>
+        {plan.pending_intro_reviews.map((rev, idx) => (
+          <button
+            key={`${rev.name}-${idx}`}
+            type="button"
+            disabled={rev.suggested_start_ms == null}
+            title={rev.suggested_start_ms != null ? `跳转核对 ${rev.name}` : rev.reason}
+            onClick={() => {
+              if (rev.suggested_start_ms != null) seek(rev.suggested_start_ms);
+            }}
+          >
+            <span>
+              <b>{rev.name}</b>
+              <time>
+                {rev.suggested_start_ms != null
+                  ? `${formatClock(rev.suggested_start_ms)}${rev.suggested_end_ms != null ? ` – ${formatClock(rev.suggested_end_ms)}` : ""}`
+                  : "待定位"}
+              </time>
+            </span>
+            <small>{rev.reason}</small>
+          </button>
+        ))}
+        <small>未能从实际画面确认身份与首次清晰露脸时间，已避免自动误挂。</small>
       </section>}
       {!!plan.scene_cards?.length && <section className="hm-intro-review">
         <strong>场景介绍卡 · {plan.scene_cards.length}</strong>

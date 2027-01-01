@@ -111,6 +111,8 @@ pub struct Character {
     pub identity: String,
     pub badge: String,
     pub clue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_mode: Option<String>,
 }
 
 impl ScriptContext {
@@ -151,6 +153,12 @@ impl ScriptContext {
             || self.cast.iter().enumerate().any(|(i, role)| {
                 !self.characters.contains(&role.name)
                     || self.cast[..i].iter().any(|v| v.name == role.name)
+                    || role.presence_mode.as_deref().is_some_and(|pm| {
+                        !matches!(
+                            pm,
+                            "physical" | "flashback" | "voice_only" | "mention_only" | "text_only"
+                        )
+                    })
                     || [(&role.identity, 18), (&role.badge, 6), (&role.clue, 80)]
                         .iter()
                         .any(|(s, limit)| !s.is_empty() && !text(s, *limit))
@@ -1028,6 +1036,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1074,7 +1083,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             })
             .collect();
         p.tracks = vec![Track {
@@ -1142,6 +1151,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1174,7 +1184,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         };
         p.tracks = vec![Track {
             track_id: "v1".into(),
@@ -1237,6 +1247,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 100,
                 sha256_prefix: "abc".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1271,6 +1282,7 @@ mod tests {
     fn relink_cue_ids_preserves_anchors_across_subtitle_replacement_and_clears_orphans() {
         use crate::editor_core::model::SubtitleCue;
         let mk_sub = |id: &str, s: u64, e: u64, text: &str| SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: id.into(),
             start_ms: s,
             end_ms: e,

@@ -956,6 +956,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "deadbeef".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -965,6 +966,7 @@ mod tests {
         proj.audio_mix.music_release_ms = 500;
         proj.subtitles = vec![
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s1".into(),
                 start_ms: 1_000,
                 end_ms: 2_000,
@@ -974,6 +976,7 @@ mod tests {
                 typo_hint: None,
             },
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s2".into(),
                 start_ms: 7_000,
                 end_ms: 8_000,
@@ -984,6 +987,7 @@ mod tests {
             },
         ];
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "sep_v".into(),
             track_id: "a2".into(),
             label: "分离人声 (本地 MRX)".into(),
@@ -1028,6 +1032,7 @@ mod tests {
         assert!(curve.system_gain < curve.gain);
         assert!((curve.level(5_500) - curve.system_gain).abs() < 1e-6);
         let clip = AudioClip {
+            word_anchor: None,
             clip_id: "a3".into(),
             track_id: "a3".into(),
             label: "bgm".into(),

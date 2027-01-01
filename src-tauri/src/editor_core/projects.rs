@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::model::{
-    editor_data_root, load_project, now_iso, save_project_atomic, stable_uuid, EditorError,
+    editor_data_root, load_project, save_project_atomic, EditorError, ProjectFile,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,11 +105,14 @@ pub fn summarize_project(project_path: &Path) -> Result<ProjectSummary, EditorEr
         .filter(|c| c.track_id == "a3")
         .count();
 
-    let last_render_path = project
-        .last_render
-        .as_ref()
+    // “已导出”保留旧工程的历史入口。签收仍只使用重新核验过的产物。
+    let last_render_path = project.last_delivery.as_ref()
+        .filter(|r| r.project_id == project.project_id)
         .map(|r| r.output_path.clone())
-        .filter(|p| Path::new(p).is_file());
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| project.last_render.as_ref()
+            .filter(|r| Path::new(&r.output_path).is_file())
+            .map(|r| r.output_path.clone()));
     let last_jianying_dir = project
         .last_jianying_export
         .as_ref()
@@ -206,6 +209,101 @@ pub fn rename_project(project_path: &Path, new_name: &str) -> Result<ProjectSumm
     summarize_project(&clean_proj)
 }
 
+/// 外部原片仍共享。由工程管理的静帧、倒放、曲线片、分轨等跟随副本，避免再依赖原工程目录。
+fn duplicate_local_media(
+    p: &mut ProjectFile,
+    original: &Path,
+    stage: &Path,
+    final_dir: &Path,
+) -> Result<(), EditorError> {
+    use super::workspace as ws;
+    let home = original
+        .canonicalize()
+        .map_err(ws::io_error)?
+        .parent()
+        .ok_or_else(ws::conflict)?
+        .to_owned();
+    let mut copied = std::collections::BTreeMap::new();
+    let mut copy = |raw: &mut String, expected: Option<&str>| -> Result<(), EditorError> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let path = home.join(&*raw);
+        let src = match path.canonicalize() {
+            Ok(src) => src,
+            Err(_) if !path.starts_with(&home) => return Ok(()),
+            Err(e) => return Err(ws::io_error(e)),
+        };
+        if !src.starts_with(&home) {
+            return Ok(());
+        }
+        if let Some(existing) = copied.get(&src) {
+            raw.clone_from(existing);
+            return Ok(());
+        }
+        let sha = super::delivery::fingerprint(&src)?;
+        if expected.is_some_and(|v| v.len() == 64 && v != sha) {
+            return Err(ws::conflict());
+        }
+        let ext = src
+            .extension()
+            .and_then(|v| v.to_str())
+            .filter(|s| s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("media");
+        let rel = PathBuf::from("Media").join(format!("{sha}.{ext}"));
+        let tmp = stage.join(&rel);
+        ws::dir(tmp.parent().ok_or_else(ws::conflict)?)?;
+        if !tmp.exists() {
+            fs::copy(&src, &tmp).map_err(ws::io_error)?;
+        }
+        if super::delivery::fingerprint(&tmp)? != sha {
+            return Err(ws::conflict());
+        }
+        *raw = dunce::simplified(&final_dir.join(&rel))
+            .display()
+            .to_string();
+        copied.insert(src, raw.clone());
+        Ok(())
+    };
+    for m in &mut p.source_media {
+        copy(&mut m.path, Some(&m.sha256_prefix))?;
+        m.preview = None;
+    }
+    for origin in p.workspace.edits.picture.values_mut() {
+        if let Some(still) = origin.still.as_mut() {
+            let mut name = still.to_str().ok_or_else(ws::conflict)?.to_owned();
+            copy(&mut name, origin.still_sha256.as_deref())?;
+            *still = PathBuf::from(name);
+        }
+    }
+    for c in &mut p.audio_clips {
+        copy(&mut c.path, None)?;
+    }
+    for ch in &mut p.cloud_characters {
+        if let Some(v) = &mut ch.portrait_path {
+            copy(v, None)?;
+        }
+    }
+    if let Some(s) = p
+        .ending_preset
+        .as_mut()
+        .and_then(|v| v.ending_sfx_path.as_mut())
+    {
+        copy(s, None)?;
+    }
+    if let Some(plan) = &mut p.score_plan {
+        for cue in &mut plan.cues {
+            for v in [&mut cue.local_bed_path, &mut cue.local_music_path]
+                .into_iter()
+                .flatten()
+            {
+                copy(v, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn duplicate_project_in(
     root: &Path,
     project_path: &Path,
@@ -213,8 +311,7 @@ pub fn duplicate_project_in(
 ) -> Result<ProjectSummary, EditorError> {
     let clean_src = dunce::simplified(project_path).to_path_buf();
     let mut proj = load_project(&clean_src)?;
-    let stamp = now_iso();
-    let new_id = stable_uuid("proj_dup", &format!("{}:{}", proj.project_id, stamp));
+    let new_id = uuid::Uuid::new_v4().to_string();
     let resolved_name = new_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -222,10 +319,39 @@ pub fn duplicate_project_in(
         .unwrap_or_else(|| format!("{} 副本", proj.name));
 
     proj.project_id = new_id.clone();
+    proj.write_seq = Default::default();
+    // 副本保留人工锁、剧情事件、关联、词锚、派生来源和必需能力；清除原工程的写入归属与签收。
+    let old = std::mem::take(&mut proj.workspace);
+    proj.workspace.required = old.required;
+    proj.workspace.identities = old.identities;
+    proj.workspace.edits = old.edits;
+    proj.workspace.edits.reviewed = None;
+    proj.workspace.edits.decisions.clear();
+    proj.workspace.sound_style = old.sound_style;
+    proj.workspace.sound_style.series = None;
+    proj.workspace.guidance = old.guidance;
+    proj.workspace.versions = old.versions;
+    if super::sound_style::used(&proj) {
+        super::sound_style::mark(&mut proj);
+    }
+    if !proj.workspace.guidance.empty() {
+        super::words::mark_required(&mut proj);
+    }
+    if !proj.workspace.edits.empty() {
+        super::editorial::mark(&mut proj);
+    }
+    proj.cloud_binding = None;
+    proj.schema_version = super::model::SCHEMA_VERSION.into();
     proj.name = resolved_name;
     proj.revision = 1;
     proj.last_render = None;
+    proj.last_delivery = None;
     proj.last_jianying_export = None;
+    proj.last_nle_export = None;
+    proj.last_stems_export = None;
+    proj.last_clips_zip_export = None;
+    proj.last_polish_review = None;
+    proj.last_contact_sheets.clear();
     proj.pending_drafts.clear();
     proj.undo_stack.clear();
     proj.redo_stack.clear();
@@ -236,8 +362,25 @@ pub fn duplicate_project_in(
         sanitize_project_folder_prefix(&proj.name),
         &new_id[..8]
     );
-    let dst_path = root.join(folder_name).join("project.hmproj.json");
-    save_project_atomic(&dst_path, &proj)?;
+    super::workspace::dir(root)?;
+    let root = root.canonicalize().map_err(super::workspace::io_error)?;
+    let final_dir = root.join(folder_name);
+    let pending = tempfile::Builder::new()
+        .prefix(".hm-copy-")
+        .tempdir_in(&root)
+        .map_err(super::workspace::io_error)?;
+    let staged = pending.path().join("project.hmproj.json");
+    duplicate_local_media(&mut proj, &clean_src, pending.path(), &final_dir)?;
+    for v in &proj.workspace.versions {
+        super::review::copy_version(&clean_src, &staged, v)?;
+    }
+    save_project_atomic(&staged, &proj)?;
+    if final_dir.try_exists().map_err(super::workspace::io_error)? {
+        return Err(super::workspace::conflict());
+    }
+    fs::rename(pending.path(), &final_dir).map_err(super::workspace::io_error)?;
+    let _ = pending.keep();
+    let dst_path = final_dir.join("project.hmproj.json");
     summarize_project(&dst_path)
 }
 
@@ -328,10 +471,12 @@ mod tests {
                 has_audio: true,
                 size_bytes: 19,
                 sha256_prefix: "1234".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         p1.subtitles.push(crate::editor_core::model::SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 0,
             end_ms: 1500,
@@ -360,7 +505,9 @@ mod tests {
         let outside_dir = dir.path().join("outside");
         fs::create_dir_all(&outside_dir).unwrap();
         let outside_proj = outside_dir.join("project.hmproj.json");
-        save_project_atomic(&outside_proj, &p1).unwrap();
+        // 已有磁盘基准的快照不得作为新工程直接写入另一位置。
+        assert_eq!(save_project_atomic(&outside_proj, &p1).unwrap_err().code,"PROJECT_CHANGED");
+        fs::copy(&p1_path,&outside_proj).unwrap();
         let err = delete_project_in(&root, &outside_proj).unwrap_err();
         assert_eq!(err.code, "FORBIDDEN_PATH");
         assert!(outside_proj.is_file());

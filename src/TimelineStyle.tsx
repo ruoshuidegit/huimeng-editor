@@ -1,6 +1,8 @@
+import type { Word, WordAnchor } from "./TimedTools";
 import { useEffect, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import catalog from "./timelineStyles.json";
+import { Scene } from "./StyleScene";
 import { formatClock, publicErr } from "./editorTools";
 import "./StyleLibrary.css";
 
@@ -33,6 +35,7 @@ export const ANCHOR_GRID: Array<{ anchor: NineGridAnchor; code: string; label: s
 ];
 
 type Overrides = {
+  enter_ms?:number; exit_ms?:number; outline?:number; shadow?:number; emphasis_color?:string;
   primary_color?: string; secondary_color?: string; accent_color?: string;
   bg_color?: string; border_color?: string; bg_alpha?: number;
   title_font?: string; body_font?: string; scale?: number; orientation?: string;
@@ -40,6 +43,7 @@ type Overrides = {
 };
 
 export interface Packaging {
+  cue_styles?:Record<string,Overrides>; subtitle_outline?:number; subtitle_shadow?:number;
   pack_code: PackCode;
   theme_overrides: Overrides;
   subtitle_enabled: boolean;
@@ -61,6 +65,7 @@ type Design = {
   theme_overrides: Overrides;
 };
 export interface OverlayItem {
+  word_anchor?: WordAnchor;
   overlay_id: string;
   slot_type: Slot;
   text: string;
@@ -73,6 +78,8 @@ export interface OverlayItem {
   design?: Design;
 }
 export interface SubtitleCue {
+  words?: Word[];
+  avoid_margin_bp?: number;
   cue_id: string;
   start_ms: number;
   end_ms: number;
@@ -120,6 +127,54 @@ const samples: Record<PackCode, Record<Slot, string[]>> = {
     chapter_card: ["长风破夜", "一诺千钧 · 风云再起", "第六集"],
     callout_badge: ["底牌揭晓", "逆转全局"],
   },
+  sweet_romance: {
+    character_intro: ["苏晚意", "花艺主理人 · 邻家初恋", "女主"],
+    plot_caption: ["樱花巷口", "伞下重逢的那一刻", "春分 · 傍晚"],
+    chapter_card: ["微风知意", "心跳藏在晚霞里", "第七集"],
+    callout_badge: ["心动告白", "全糖预警"],
+  },
+  luxury_gold: {
+    character_intro: ["顾晏辞", "盛曜集团 · 执行总裁", "领衔"],
+    plot_caption: ["云顶宴会厅", "股权交割前夜", "今夜 · 22:00"],
+    chapter_card: ["金夜博弈", "棋局已定 · 胜者为王", "第八集"],
+    callout_badge: ["强势护妻", "全场哗然"],
+  },
+  xianxia_jade: {
+    character_intro: ["温知许", "清漪阁 · 掌门首徒", "剑修"],
+    plot_caption: ["烟雨青瓷坊", "初见山河灵脉", "上元 · 晓雾"],
+    chapter_card: ["云起清江", "一剑霜寒 · 浮生若梦", "第九集"],
+    callout_badge: ["灵脉觉醒", "万剑归宗"],
+  },
+  folk_occult: {
+    character_intro: ["谢九安", "守祠人 · 阴阳缝衣", "主演"],
+    plot_caption: ["荒村古祠", "红灯笼无风自摇", "子时 · 纸夜"],
+    chapter_card: ["灯下旧祟", "禁忌未解 · 莫回头看", "第十集"],
+    callout_badge: ["忌讳触发", "血印显现"],
+  },
+  scifi_hud: {
+    character_intro: ["林启航", "轨道站 · 首席领航员", "特派"],
+    plot_caption: ["近地观测舱", "异常信号接入终端", "星历 2149 · 04"],
+    chapter_card: ["零号协议", "指令已激活 · 倒计时", "第十一集"],
+    callout_badge: ["系统觉醒", "权限升级"],
+  },
+  wasteland_grit: {
+    character_intro: ["韩烈", "北境荒原 · 突击队长", "硬核"],
+    plot_caption: ["七号补给站", "沙暴逼近前最后十分钟", "灾变第 108 日"],
+    chapter_card: ["铁血余烬", "绝境求生 · 寸土不让", "第十二集"],
+    callout_badge: ["防线告急", "全员突围"],
+  },
+  variety_pop: {
+    character_intro: ["周小桃", "反差萌实习生 · 吐槽担当", "开心果"],
+    plot_caption: ["总裁办公室", "误把合同当成外卖单", "周一 · 09:01"],
+    chapter_card: ["乌龙大爆发", "今天的笑点归我承包", "第十三集"],
+    callout_badge: ["神级反转", "笑到打鸣"],
+  },
+  cinema_minimal: {
+    character_intro: ["许明远", "独立摄影师 · 纪实作者", "主演"],
+    plot_caption: ["北海岸线", "冬日退潮后的长镜头", "2026 年 · 冬"],
+    chapter_card: ["潮汐之间", "沉默本身就是答案", "第十四集"],
+    callout_badge: ["无声留白", "余韵未绝"],
+  },
 };
 
 export function sampleCard(code: PackCode, slot: Slot): OverlayItem {
@@ -149,7 +204,7 @@ function getArtwork(key: string) {
   let result = artworkCache.get(key);
   if (!result) {
     result = invoke<Layer[]>("editor_preview_style", JSON.parse(key));
-    if (artworkCache.size >= 48) artworkCache.delete(artworkCache.keys().next().value!);
+    if (artworkCache.size >= 128) artworkCache.delete(artworkCache.keys().next().value!);
     artworkCache.set(key, result);
     result.catch(() => artworkCache.delete(key));
   }
@@ -273,31 +328,76 @@ function ColorControls({ pack, value, onChange }: { pack: PackCode; value: Overr
 }
 
 function PackOptions() {
-  return <>{packs.map((p) => <option key={p.pack_code} value={p.pack_code}>{p.name}</option>)}</>;
+  return <>{packs.map((p) => <option key={p.pack_code} value={p.pack_code}>{p.name} · {p.category}</option>)}</>;
 }
 
-export function ThemeSettings({ frame, busy, save, subtitle = false }: {
+export function ThemeSettings({ frame, busy, save, subtitle = false, onOpenGallery }: {
   frame: Frame; busy: boolean; save: (settings: Packaging, zone: string) => void; subtitle?: boolean;
+  onOpenGallery?: () => void;
 }) {
   const [next, setNext] = useState(frame.packaging);
   const [zone, setZone] = useState(frame.platform_safe_zone);
+  const [themeQuery, setThemeQuery] = useState("");
   const config = catalog.packs[next.pack_code].config;
   const [role, setRole] = useState("dialogue");
   const ov = next.theme_overrides;
   const setOv = (theme_overrides: Overrides) => setNext({ ...next, theme_overrides });
   const preview = { ...frame, packaging: next, platform_safe_zone: zone };
-  const [show, setShow] = useState(subtitle);
+  const [show, setShow] = useState(true);
+  const filteredPacks = packs.filter((p) => {
+    const q = themeQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.name.toLowerCase().includes(q) ||
+      p.category.toLowerCase().includes(q) ||
+      p.pack_code.toLowerCase().includes(q) ||
+      (p.match_keywords || []).some((kw) => kw.toLowerCase().includes(q))
+    );
+  });
   return <div className="hs-settings">
     <button className="hs-toggle" type="button" onClick={() => setShow(!show)} aria-expanded={show}>
-      <span>{subtitle ? "字幕样式" : "工程主题"}</span><b>{catalog.packs[next.pack_code].name} {show ? "⌃" : "⌄"}</b>
+      <span>{subtitle ? "字幕样式" : `工程主题（${packs.length} 套）`}</span><b>{catalog.packs[next.pack_code].name} {show ? "⌃" : "⌄"}</b>
     </button>
     {show && <div className="hs-stack">
-      <label className="hm-field">套用至工程
-        <select value={next.pack_code} onChange={(e) => {
-          const code = e.target.value as PackCode;
-          setNext({ ...next, pack_code: code, theme_overrides: {} });
-        }}><PackOptions /></select>
-      </label>
+      {!subtitle ? <>
+        <div className="hs-row">
+          <input className="hs-filter-input" value={themeQuery} placeholder="搜索主题或题材" aria-label="搜索工程主题"
+            onChange={(e) => setThemeQuery(e.target.value)} />
+          {onOpenGallery && (
+            <button type="button" className="hm-link-btn" style={{ whiteSpace: "nowrap" }} onClick={onOpenGallery}>
+              大图浏览 {packs.length} 套
+            </button>
+          )}
+        </div>
+        <div className="hs-mini-grid" role="group" aria-label="选择工程主题">
+          {filteredPacks.map((p) => {
+            const pCode = p.pack_code as PackCode;
+            const active = next.pack_code === pCode;
+            return (
+              <button key={pCode} type="button" className="hs-mini-tile" aria-pressed={active} title={p.description}
+                onClick={() => setNext({ ...next, pack_code: pCode, theme_overrides: {} })}>
+                <span className="hs-mini-cover">
+                  <Scene code={pCode} small />
+                  <strong>{p.name}</strong>
+                </span>
+                <small>{p.category}</small>
+              </button>
+            );
+          })}
+          {filteredPacks.length === 0 && (
+            <button type="button" className="hm-link-btn hs-mini-empty" onClick={() => setThemeQuery("")}>
+              无匹配主题 · 清空
+            </button>
+          )}
+        </div>
+      </> : (
+        <label className="hm-field">套用至工程
+          <select value={next.pack_code} onChange={(e) => {
+            const code = e.target.value as PackCode;
+            setNext({ ...next, pack_code: code, theme_overrides: {} });
+          }}><PackOptions /></select>
+        </label>
+      )}
       <div className="hs-proof">
         <Artwork fit frame={preview} {...(subtitle ? { cue: sampleCue(role) } : { item: sampleCard(next.pack_code, "chapter_card") })} />
       </div>
@@ -389,6 +489,9 @@ export function OverlayForm({ frame, initial, time, duration, busy, save, remove
       <div className="hs-proof hs-card-proof">
         {item.text.trim() ? <Artwork fit frame={frame} item={item} /> : "输入主文案预览"}
       </div>
+      <div className="hs-row">{([["enter_ms","进入 ms"],["exit_ms","退出 ms"],["outline","描边"],["shadow","阴影"]] as const).map(([key,name])=>
+        <label className="hm-field" key={key}>{name}<input type="number" min={key.endsWith("ms")?1:0}
+          max={key.endsWith("ms")?2000:6} value={ov[key]??""} placeholder="主题" onChange={e=>update({...ov,[key]:e.target.value===""?undefined:e.target.valueAsNumber})}/></label>)}</div>
       <label className="hm-field">单卡主题
         <select value={d.pack_code || ""} onChange={(e) => change({ ...item,
           design: { ...d, pack_code: (e.target.value || undefined) as PackCode | undefined, theme_overrides: {} },

@@ -70,6 +70,24 @@ fn head([l, t, r, b]: Bounds) -> Bounds {
     ]
 }
 
+// 系统视觉也需要本次用户确认。授权仅在当前同步调用栈生效，不可从工程或回环参数继承。
+#[cfg(target_os = "macos")]
+thread_local! {
+    static VISION_TASK:std::cell::RefCell<Option<(String,u64)>>=const {std::cell::RefCell::new(None)};
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn with_vision<T>(project:&str,revision:u64,run:impl FnOnce()->T)->T{
+    struct End;
+    impl Drop for End{fn drop(&mut self){VISION_TASK.with(|v|v.replace(None));}}
+    VISION_TASK.with(|v|v.replace(Some((project.into(),revision))));
+    let _scope=End;
+    run()
+}
+#[cfg(target_os = "macos")]
+fn approved(p:&ProjectFile)->bool{
+    VISION_TASK.with(|v|v.borrow().as_ref().is_some_and(|(id,rev)|*id==p.project_id&&*rev==p.revision))
+}
+
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -108,8 +126,9 @@ pub fn inspect(
 ) -> Result<Vec<Bounds>, &'static str> {
     let mut blocked = vec![head(sight.face)];
     blocked.extend_from_slice(&sight.avoid);
+    blocked.extend(super::hard_sub_detect::obstacles(p,clip,start,end));
     #[cfg(target_os = "macos")]
-    {
+    if approved(p) {
         let file = p.find_media(&clip.media_id).ok_or("素材不可用")?;
         let ratio = p.width as f64 / p.height.max(1) as f64;
         let landscape = super::speed_policy::is_landscape_16_9(p.width, p.height);
@@ -261,10 +280,10 @@ pub fn collect_obstacles(
     start: u64,
     end: u64,
 ) -> (Vec<Bounds>, Option<Bounds>) {
-    let mut blocked = Vec::new();
+    let mut blocked=super::hard_sub_detect::obstacles(p,clip,start,end);
     let mut largest_face: Option<(u32, Bounds)> = None;
     #[cfg(target_os = "macos")]
-    {
+    if approved(p) {
         let Some(file) = p.find_media(&clip.media_id) else {
             return (blocked, None);
         };

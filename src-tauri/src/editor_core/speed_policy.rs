@@ -48,6 +48,8 @@ pub fn is_landscape_16_9(width: u32, height: u32) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpeedStrategy {
+    pub data_scope:String,
+    pub boundary_policy:String,
     pub mode: String,
     pub intensity: u8,
     pub genre: String,
@@ -75,6 +77,7 @@ pub struct SpeedStrategy {
 impl Default for SpeedStrategy {
     fn default() -> Self {
         Self {
+            data_scope:"frames".into(),boundary_policy:"breath".into(),
             mode: "smart".into(),
             intensity: 50,
             genre: "auto".into(),
@@ -112,6 +115,9 @@ impl SpeedStrategy {
     }
 
     pub fn validate(&self) -> Result<(), EditorError> {
+        if !matches!(self.boundary_policy.as_str(),"breath"|"compact"|"manual")||!matches!(self.data_scope.as_str(),"frames"|"frames_and_portraits"|"text"){
+            return Err(EditorError::invalid_input("精剪证据范围或边界策略无效"))
+        }
         if !matches!(
             self.mode.as_str(),
             "off"

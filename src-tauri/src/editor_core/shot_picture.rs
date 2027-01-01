@@ -183,6 +183,10 @@ fn correlation(a: &Image, b: &Image) -> f64 {
     }
 }
 
+pub(super) fn reference_cuts(pair: &PicturePair) -> Vec<usize> {
+    cuts(&pair.reference.frames)
+}
+
 fn cuts(images: &[Image]) -> Vec<usize> {
     let mut ds = vec![0.];
     ds.extend(images.windows(2).map(|p| difference(&p[0], &p[1])));

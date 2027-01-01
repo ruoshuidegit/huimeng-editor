@@ -30,6 +30,7 @@ export interface LivePointer {
   project_path: string;
   project_id: string;
   active_revision: number;
+  delivery_artifact_id?: string | null;
   phase: "preparing" | "review_ready" | "finalized";
   audit_status: "auditing" | "passed" | "issues_found";
   current_job?: LiveJobState | null;
@@ -53,12 +54,12 @@ interface LiveProgressBarProps {
 const PHASE_LABEL: Record<LivePointer["phase"], string> = {
   preparing: "T0 准备中",
   review_ready: "T1 可审片",
-  finalized: "T2 已完成",
+  finalized: "T2 成片已签收",
 };
 
 const AUDIT_LABEL: Record<LivePointer["audit_status"], string> = {
-  auditing: "质检中",
-  passed: "质检通过",
+  auditing: "待完成核验",
+  passed: "联合质检通过",
   issues_found: "发现待查项",
 };
 
@@ -81,26 +82,16 @@ export function LiveProgressBar({
     <div
       role="status"
       aria-live="polite"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: "10px",
-        padding: "6px 12px",
-        background: "rgba(24, 26, 32, 0.96)",
-        borderBottom: "1px solid rgba(94, 161, 255, 0.25)",
-        fontSize: "12px",
-        color: "#dce1ea",
-        flexWrap: "wrap",
-      }}
+      className="hm-live-bar"
     >
       {pointer && (
-        <span style={{ color: "#5ea1ff", fontWeight: 600 }}>
+        <span className="hm-live-bar__phase">
           {PHASE_LABEL[pointer.phase]} · {AUDIT_LABEL[pointer.audit_status]} · rev {pointer.active_revision}
         </span>
       )}
       {job && (
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-          <span style={{ color: job.stale ? "#f5b544" : "#a7afbe" }}>
+        <span className="hm-live-bar__job">
+          <span className={`hm-live-bar__job-label${job.stale ? " is-stale" : ""}`}>
             {job.stale ? "后台任务已中断" : `${job.label} (${job.progress_pct}%)`}
           </span>
           {job.stale && (
@@ -122,18 +113,11 @@ export function LiveProgressBar({
       {pointer?.versions && pointer.versions.length > 0 && onSelectVersion && (
         <select
           aria-label="版本切换"
+          className="hm-live-bar__select"
           value={selectedVersionId ?? pointer.versions[pointer.versions.length - 1].version_id}
           onChange={(e) => {
             const hit = pointer.versions.find((v) => v.version_id === e.target.value);
             if (hit) onSelectVersion(hit);
-          }}
-          style={{
-            background: "#111216",
-            color: "#dce1ea",
-            border: "1px solid #2b2f3a",
-            borderRadius: "4px",
-            padding: "2px 6px",
-            fontSize: "12px",
           }}
         >
           {pointer.versions.map((v) => (
@@ -144,8 +128,8 @@ export function LiveProgressBar({
         </select>
       )}
       {hasPendingExternalUpdate && (
-        <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "6px" }}>
-          <span style={{ color: "#34d399" }}>
+        <span className="hm-live-bar__pending">
+          <span className="hm-live-bar__pending-label">
             外部变更已就绪{pendingRevision ? `（rev ${pendingRevision}）` : ""}
           </span>
           <button type="button" className="hm-btn hm-btn-sm hm-btn-primary" onClick={onApplyPendingUpdate}>

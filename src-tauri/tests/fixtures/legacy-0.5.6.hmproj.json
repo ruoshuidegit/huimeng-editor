@@ -1,0 +1,165 @@
+{
+  "schema_version": "1.0",
+  "project_id": "fixture-v056",
+  "name": "基线·第1集",
+  "revision": 9,
+  "fps": 25.0,
+  "width": 640,
+  "height": 360,
+  "aspect_ratio": "16:9",
+  "platform_safe_zone": "standard",
+  "source_media": [
+    {
+      "media_id": "one",
+      "path": "missing/sample.mp4",
+      "duration_ms": 4000,
+      "width": 640,
+      "height": 360,
+      "fps": 25.0,
+      "has_audio": true,
+      "size_bytes": 8,
+      "sha256_prefix": "fixture"
+    }
+  ],
+  "tracks": [
+    {
+      "track_id": "v1",
+      "kind": "video",
+      "name": "主轨",
+      "locked": false,
+      "muted": false,
+      "volume": 1.0,
+      "clips": [
+        {
+          "clip_id": "clip_1",
+          "media_id": "one",
+          "label": "同源片段",
+          "start_ms": 0,
+          "duration_ms": 4000,
+          "source_in_ms": 0,
+          "speed": 1.0,
+          "volume": 1.0,
+          "muted": false,
+          "locked": true,
+          "fade_in_ms": 0,
+          "fade_out_ms": 0,
+          "flip_horizontal": false,
+          "rotation": 0
+        },
+        {
+          "clip_id": "clip_2",
+          "media_id": "one",
+          "label": "同源片段",
+          "start_ms": 4400,
+          "duration_ms": 4000,
+          "source_in_ms": 0,
+          "speed": 1.0,
+          "volume": 1.0,
+          "muted": false,
+          "locked": false,
+          "fade_in_ms": 0,
+          "fade_out_ms": 0,
+          "flip_horizontal": false,
+          "rotation": 0
+        }
+      ]
+    }
+  ],
+  "subtitles": [
+    {
+      "cue_id": "sub1",
+      "start_ms": 400,
+      "end_ms": 1400,
+      "text": "等我回来。",
+      "role": "dialogue"
+    }
+  ],
+  "overlays": [],
+  "target_lufs": -16.0,
+  "findings": [],
+  "pending_drafts": [],
+  "last_contact_sheets": [],
+  "undo_stack": [
+    {
+      "revision": 8,
+      "label": "手工改字",
+      "tracks": [
+        {
+          "track_id": "v1",
+          "kind": "video",
+          "name": "主轨",
+          "locked": false,
+          "muted": false,
+          "volume": 1.0,
+          "clips": [
+            {
+              "clip_id": "clip_1",
+              "media_id": "one",
+              "label": "同源片段",
+              "start_ms": 0,
+              "duration_ms": 4000,
+              "source_in_ms": 0,
+              "speed": 1.0,
+              "volume": 1.0,
+              "muted": false,
+              "locked": true,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "flip_horizontal": false,
+              "rotation": 0
+            },
+            {
+              "clip_id": "clip_2",
+              "media_id": "one",
+              "label": "同源片段",
+              "start_ms": 4400,
+              "duration_ms": 4000,
+              "source_in_ms": 0,
+              "speed": 1.0,
+              "volume": 1.0,
+              "muted": false,
+              "locked": false,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "flip_horizontal": false,
+              "rotation": 0
+            }
+          ]
+        }
+      ],
+      "subtitles": [
+        {
+          "cue_id": "sub1",
+          "start_ms": 400,
+          "end_ms": 1400,
+          "text": "等我回来",
+          "role": "dialogue"
+        }
+      ],
+      "overlays": [],
+      "target_lufs": -16.0,
+      "created_at": "2027-01-01T00:00:00Z"
+    }
+  ],
+  "last_render": {
+    "output_path": "missing/old.mp4",
+    "rendered_revision": 8,
+    "audit_passed": true,
+    "music_audit": {
+      "passed": true
+    },
+    "decoded_duration_ms": 8400,
+    "width": 640,
+    "height": 360,
+    "encoder_used": "libx264"
+  },
+  "last_jianying_export": {
+    "draft_dir": "missing/剪映",
+    "draft_name": "基线",
+    "wrote_to_jianying_local": false,
+    "clip_count": 2,
+    "subtitle_count": 1,
+    "overlay_count": 0
+  },
+  "updated_at": "2027-01-01T00:00:00Z"
+}

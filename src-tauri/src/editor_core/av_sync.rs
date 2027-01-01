@@ -296,13 +296,28 @@ pub(super) fn snapshot(project: &ProjectFile) -> Result<BTreeMap<PathBuf, Stamp>
     let track = project
         .primary_video_track()
         .ok_or_else(|| EditorError::invalid_input("工程没有视频主轨"))?;
+    // 交付有效性也依赖曲线、倒放和定格的上游原片。只遍历当前轨道实际引用的分支。
+    let mut visited=BTreeSet::new();
     for c in &track.clips {
-        let media = project
-            .find_media(&c.media_id)
-            .ok_or_else(|| EditorError::not_found("工程源视频不可用，请重新关联"))?;
-        let path = PathBuf::from(&media.path);
-        if !result.contains_key(&path) {
-            result.insert(path.clone(), stamp(&path)?);
+        let mut id=&c.media_id;
+        let mut chain=BTreeSet::new();
+        loop{
+            if !chain.insert(id){return Err(super::workspace::conflict())}
+            if !visited.insert(id){break}
+            let media=project.find_media(id).ok_or_else(||EditorError::not_found("工程源视频不可用，请重新关联"))?;
+            let path=PathBuf::from(&media.path);
+            if !result.contains_key(&path){result.insert(path.clone(),stamp(&path)?);}
+            match (project.workspace.edits.picture.get(id),project.workspace.guidance.derived.get(id)){
+                (Some(origin),None)=>{
+                    if let Some(still)=&origin.still{
+                        result.insert(still.clone(),stamp(still)?);
+                    }
+                    id=&origin.parent;
+                }
+                (None,Some(curve))=>id=&curve.parent,
+                (None,None)=>break,
+                _=>return Err(super::workspace::conflict())
+            }
         }
     }
     for audio in project
@@ -468,28 +483,35 @@ pub fn run_with_progress(
         progress("正在核对工程版本");
         super::smart_polish::verify_media(p)?;
         files.extend(snapshot(p)?);
-        let work = super::rpc::project_work_dir(path);
-        let r = render_store::acquire(&tools, p, &work, None)?;
-        if r.report.decoded_duration_ms.abs_diff(p.rendered_total_duration_ms()) > 120 {
-            return Err(EditorError::invalid_input("参考片时长异常，未自动修复"));
+        if let Some(post)=p.last_delivery.as_ref().filter(|r|r.kind=="render.post_finish" &&
+            (super::render::canonical_path_key(Path::new(&r.output_path))==super::render::canonical_path_key(&video)
+              ||super::delivery::fingerprint(&video).is_ok_and(|sha|sha==r.sha256))){
+            progress("正在核对精修版独立参考");
+            render_store::finish_basis(p,path,post)?
+        }else{
+            let work = super::rpc::project_work_dir(path);
+            let r = render_store::acquire(&tools, p, &work, None)?;
+            if r.report.decoded_duration_ms.abs_diff(p.rendered_total_duration_ms()) > 120 {
+                return Err(EditorError::invalid_input("参考片时长异常，未自动修复"));
+            }
+            if r.reused {
+                progress("正在使用同版参考");
+            }
+            // 与主文件完全相同的直出副本不能用于自证，必须使用编码前独立分流的信号。
+            let same = r.is_export(&video)?;
+            let selected = if same {
+                r.basis.clone()
+            } else {
+                r.movie.clone()
+            };
+            files.insert(r.movie.clone(), stamp(&r.movie)?);
+            if same {
+                files.insert(r.basis.clone(), stamp(&r.basis)?);
+            }
+            r.verify()?;
+            rendered = Some(r);
+            selected
         }
-        if r.reused {
-            progress("正在使用同版参考");
-        }
-        // 与主文件完全相同的直出副本不能用于自证，必须使用编码前独立分流的信号。
-        let same = r.is_export(&video)?;
-        let selected = if same {
-            r.basis.clone()
-        } else {
-            r.movie.clone()
-        };
-        files.insert(r.movie.clone(), stamp(&r.movie)?);
-        if same {
-            files.insert(r.basis.clone(), stamp(&r.basis)?);
-        }
-        r.verify()?;
-        rendered = Some(r);
-        selected
     };
     files.insert(reference.clone(), stamp(&reference)?);
     recheck(&files)?;
@@ -536,6 +558,11 @@ pub fn run_with_progress(
     let Some(before) = report.audit.as_ref().filter(|a| a.can_repair) else {
         return Ok(report);
     };
+    if timeline.is_some()&&rendered.is_none()&&before.has_content_repair(){
+        report.status=SyncStatus::Uncertain;
+        report.message="轻量精修参考仅供核验，修复画面或声音需要同版高清参考，未另存副本。".into();
+        return Ok(report)
+    }
     let dir = tempfile::Builder::new()
         .prefix(".hm-sync-")
         .tempdir_in(video.parent().unwrap())
@@ -717,6 +744,11 @@ pub fn timeline_key(project: &ProjectFile) -> Result<[u8; 32], EditorError> {
         ),
     )
     .map_err(|_| EditorError::invalid_input("无法核对工程版本"))?;
+    // 保持无新字段的旧工程键不变。派生映射和选流变化会改变回溯、质检与复用资格。
+    let clocks=project.source_media.iter().filter_map(|m|m.source_clock.as_ref().map(|c|(&m.media_id,c))).collect::<Vec<_>>();
+    if !clocks.is_empty()||!project.workspace.edits.picture.is_empty()||!project.workspace.guidance.derived.is_empty(){
+        hash.update(super::workspace::digest(&(clocks,&project.workspace.edits.picture,&project.workspace.guidance.derived))?);
+    }
     Ok(hash.finalize().into())
 }
 
@@ -987,6 +1019,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 2000,
                 sha256_prefix: "fixture".into(),
+                source_clock: None,
                 preview: None,
             },
         );

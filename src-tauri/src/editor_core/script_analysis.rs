@@ -124,7 +124,8 @@ fn instruction(lines: &[&str]) -> String {
 2. 默认对整集每一场做完整情绪分析：填写 story_function、conflict_level、suspense_level、action_level、rhythm_change、emotion_turn、music_entry_hint、music_exit_hint；intensity(0-100) 是情绪强度参考值，不等同于实际音量。
 3. 严禁过度使用 silence！仅在以下情况才可将整场设为 silence：① 剧本明确要求无配乐；② 重大反转/惊吓前短暂真空；③ 关键台词或情绪沉淀需要留白；④ 剧情内音乐已承担该段情绪。常规短剧中至少 60%–80% 的剧情场次应有对应情绪的 dramatic_bgm 或 diegetic_music，禁止因“保留雨声/避免遮住对白/突出音效”将高冲突、悬疑、危机、反转或结尾悬念场次设为 silence。非 silence 场次 silence_kind 填 "duck_bgm"（或剧情内音乐填 "keep_diegetic"），silence_reason 填 "无需留白"。
 4. music_profile 可选：{} 或 silence（仅 silence 时 intensity 为 0，其余必须为 1–100）。
-5. start_line 必须从 1 计数并严格递增；无法分析时 scenes 返回空数组。
+5. recommended_pack 按题材与画风介质选择（真人实拍/35mm 写实剧严禁选 anime_cyber）：gufeng_ink（古风/仙侠/武侠水墨）、modern_urban（现代/都市/医疗/律政/真人写实）、suspense_noir（悬疑罪案冷暗档案）、anime_cyber（仅限二次元/国漫/动画/赛博）、period_warm（民国/年代暖调）、cinematic_vertical_plaque（竖屏电影匾额）、sweet_romance（甜宠/言情/恋爱）、luxury_gold（豪门/霸总/商战黑金）、xianxia_jade（宋韵古偶/清雅仙侠青瓷）、folk_occult（中式志怪/民俗怪谈/灵异）、scifi_hud（硬核科幻/星际/真人系统流终端）、wasteland_grit（末世废土/丧尸/边塞硬核战争）、variety_pop（搞笑/沙雕/轻喜剧/萌娃）、cinema_minimal（院线文艺/纪实极简）。
+6. start_line 必须从 1 计数并严格递增；无法分析时 scenes 返回空数组。
 {}"#,
         profiles.join("、"),
         json!(rows)
@@ -371,10 +372,35 @@ fn resolve_recommended_pack(
     .iter()
     .any(|kw| combined_style.contains(kw));
     if raw_pack == "anime_cyber" && is_live_action_realistic && !has_explicit_anime {
-        if edit_genre == "suspense" {
-            "suspense_noir".to_string()
-        } else if profile_era.contains('古') {
-            "gufeng_ink".to_string()
+        let meta = format!("{} {} {}", profile_era, profile_genre, profile_style).to_lowercase();
+        let has = |kws: &[&str]| kws.iter().any(|k| meta.contains(k));
+        let candidate = if has(&["志怪", "民俗", "灵异", "怪谈", "中式恐怖", "祠堂"]) {
+            "folk_occult"
+        } else if has(&["硬核科幻", "星际", "太空", "系统流", "规则怪谈", "人工智能", "近未来"]) {
+            "scifi_hud"
+        } else if has(&["末世", "废土", "丧尸", "边塞战争", "硬核战争"]) {
+            "wasteland_grit"
+        } else if edit_genre == "suspense" {
+            "suspense_noir"
+        } else if edit_genre == "comedy" || has(&["搞笑", "沙雕", "轻喜剧", "萌娃"]) {
+            "variety_pop"
+        } else if has(&["古偶", "宋韵", "青瓷", "江南"]) {
+            "xianxia_jade"
+        } else if profile_era.contains('古') || has(&["仙侠", "武侠", "宫廷"]) {
+            "gufeng_ink"
+        } else if has(&["民国", "年代", "八十年代", "九十年代"]) {
+            "period_warm"
+        } else if has(&["豪门", "霸总", "财阀", "商战", "静奢"]) {
+            "luxury_gold"
+        } else if has(&["甜宠", "言情", "恋爱", "暗恋", "偶像剧"]) {
+            "sweet_romance"
+        } else if has(&["院线", "文艺片", "极简", "纪实", "纪录片"]) {
+            "cinema_minimal"
+        } else {
+            "modern_urban"
+        };
+        if super::styles::config(candidate).is_ok() {
+            candidate.to_string()
         } else {
             "modern_urban".to_string()
         }
@@ -728,10 +754,12 @@ pub(super) mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "demo".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "q1".into(),
             start_ms: 11000,
             end_ms: 12100,
@@ -957,5 +985,43 @@ pub(super) mod tests {
         assert!(ctx.scenes[0].position < ctx.scenes[1].position);
         assert!(ctx.scenes[1].position < ctx.scenes[2].position);
         assert!(ctx.scenes[2].position <= 9_999);
+    }
+
+    #[test]
+    fn realistic_live_action_redirects_anime_cyber_to_new_genre_packs() {
+        let live = json!({"style_name": "35mm 电影写实"});
+        assert_eq!(
+            resolve_recommended_pack(
+                "anime_cyber".into(),
+                "action",
+                "近未来",
+                "真人实拍",
+                "硬核科幻系统流",
+                Some(&live),
+            ),
+            "scifi_hud"
+        );
+        assert_eq!(
+            resolve_recommended_pack(
+                "anime_cyber".into(),
+                "suspense",
+                "清末",
+                "35mm 写实",
+                "民俗志怪怪谈",
+                Some(&live),
+            ),
+            "folk_occult"
+        );
+        assert_eq!(
+            resolve_recommended_pack(
+                "anime_cyber".into(),
+                "action",
+                "灾变后",
+                "真人实拍",
+                "末世废土求生",
+                Some(&live),
+            ),
+            "wasteland_grit"
+        );
     }
 }

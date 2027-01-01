@@ -343,6 +343,11 @@ pub fn save_config_at(data_root: &Path, cfg: &SoundLibraryConfig) -> Result<(), 
 }
 
 pub fn load_index_at(data_root: &Path) -> SoundLibraryIndex {
+    let mut index=raw_index_at(data_root);
+    for entry in &mut index.entries{super::library_tags::hydrate(data_root,entry);}
+    index
+}
+pub(super) fn raw_index_at(data_root: &Path) -> SoundLibraryIndex {
     let p = index_path_for(data_root);
     let Ok(raw) = fs::read_to_string(&p) else {
         return SoundLibraryIndex::default();
@@ -938,25 +943,32 @@ pub fn persist_probed_entries_at(
         return Ok(());
     }
     let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut disk = load_index_at(data_root);
+    let _file_guard=super::workspace::lock(&data_root.join("library-merge.lock"))?;
+    let mut disk = raw_index_at(data_root);
     let mut changed = false;
     for upd in probed_entries {
         let pos = disk
             .entries
             .iter()
-            .position(|e| e.bank_id == upd.bank_id && e.path == upd.path)
-            .or_else(|| disk.entries.iter().position(|e| e.path == upd.path));
+            .position(|e| e.bank_id == upd.bank_id && e.path == upd.path);
         let Some(pos) = pos else {
             continue;
         };
         let dst = &mut disk.entries[pos];
+        if dst.size_bytes!=upd.size_bytes||dst.mtime_ms!=upd.mtime_ms||dst.user_removed ||
+            (upd.probed&&(upd.probe_version!=CURRENT_PROBE_VERSION||upd.probe_size_bytes!=dst.size_bytes||upd.probe_mtime_ms!=dst.mtime_ms)){
+            continue;
+        }
         if !upd.online {
-            if dst.online {
+            if dst.online && !Path::new(&dst.path).is_file() {
                 dst.online = false;
                 changed = true;
             }
             continue;
         }
+        // 节拍人工层可能已覆盖查询视图中的 BPM，不允许把视图或失效任务回灌到基础探测。
+        if !upd.probed || (dst.probed&&dst.probe_version==CURRENT_PROBE_VERSION
+            &&dst.probe_size_bytes==dst.size_bytes&&dst.probe_mtime_ms==dst.mtime_ms){continue;}
         let field_changed = dst.probed != upd.probed
             || dst.probe_version != upd.probe_version
             || dst.probe_size_bytes != upd.probe_size_bytes
@@ -1078,7 +1090,8 @@ pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorEr
 
     // 保持旧条目的 bank_id 与已缓存声学探测结果，仅在合并与写盘阶段持有索引锁
     let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut prev_idx = load_index_at(data_root);
+    let _file_guard=super::workspace::lock(&data_root.join("library-merge.lock"))?;
+    let mut prev_idx = raw_index_at(data_root);
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(prev_idx.entries.len());
     for (i, e) in prev_idx.entries.iter_mut().enumerate() {
         e.online = false;
@@ -1343,6 +1356,7 @@ pub fn rescan_library_at(data_root: &Path) -> Result<SoundLibraryIndex, EditorEr
     prev_idx.updated_at = now_iso();
     prev_idx.diagnostics = diag;
     save_index_at(data_root, &prev_idx)?;
+    for e in &mut prev_idx.entries{super::library_tags::hydrate(data_root,e);}
     Ok(prev_idx)
 }
 
@@ -1430,7 +1444,7 @@ pub fn set_root_state_at(
     Ok((cfg, idx))
 }
 
-fn probe_duration_and_lyrics(tools: &FfmpegTools, path: &Path) -> Option<(u64, bool)> {
+pub(super) fn probe_duration_and_lyrics(tools: &FfmpegTools, path: &Path) -> Option<(u64, bool)> {
     let out = make_command(&tools.ffprobe_bin)
         .args([
             "-v",
@@ -2650,7 +2664,8 @@ pub fn commit_prepared_archives_at(
     }
     let managed_root = default_managed_library_dir(data_root);
     let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut idx = load_index_at(data_root);
+    let _file_guard=super::workspace::lock(&data_root.join("library-merge.lock"))?;
+    let mut idx = raw_index_at(data_root);
     let mut outcomes = Vec::with_capacity(prepared.len());
     let mut dirty = false;
 
@@ -2784,7 +2799,8 @@ pub fn archive_generated_music_at(
     let suffix_token = archive_suffix_token(input.source_wav_path, input.fingerprint_seed);
     {
         let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let idx = load_index_at(data_root);
+    let _file_guard=super::workspace::lock(&data_root.join("library-merge.lock"))?;
+        let idx = raw_index_at(data_root);
         if let Some(existing) = idx.entries.iter().find(|e| {
             e.is_managed_ai
                 && e.online
@@ -2811,7 +2827,8 @@ pub fn remove_managed_entry_at(
 ) -> Result<(SoundLibraryConfig, SoundLibraryIndex), EditorError> {
     let cfg = load_config_at(data_root);
     let _guard = index_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut idx = load_index_at(data_root);
+    let _file_guard=super::workspace::lock(&data_root.join("library-merge.lock"))?;
+    let mut idx = raw_index_at(data_root);
     let Some(pos) = idx
         .entries
         .iter()
@@ -3697,10 +3714,12 @@ mod tests {
                 has_audio: true,
                 size_bytes: 3,
                 sha256_prefix: "p1".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "c1".into(),
             track_id: "a3".into(),
             label: "AI配乐".into(),

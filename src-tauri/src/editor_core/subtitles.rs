@@ -1105,7 +1105,7 @@ pub(crate) fn backfill_single_clip_speakers(project: &ProjectFile, cues: &mut [S
             .filter_map(|c| {
                 let s = c.start_ms.max(cue.start_ms);
                 let e = c.end_ms().min(cue.end_ms);
-                (e > s).then_some((e - s, c))
+                (e > s).then(|| (e - s, c))
             })
             .max_by_key(|(ov, _)| *ov)
             .map(|(_, c)| c);
@@ -1248,6 +1248,7 @@ pub fn project_draft_cues_to_project(
             }
             let typo_hint = detect_typo_in_text(&cue.text, &glossary);
             out.push(SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: stable_uuid(
                     &project.project_id,
                     &format!("auto_sub:{}:{}:{}:{}:{}", clip.clip_id, c_idx, s_ms, e_ms, cue.text),
@@ -1545,6 +1546,7 @@ mod tests {
                 has_audio: false,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1638,6 +1640,7 @@ mod tests {
                 has_audio: false,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );

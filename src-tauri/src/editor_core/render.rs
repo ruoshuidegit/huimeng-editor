@@ -25,7 +25,7 @@ pub fn build_two_pass_loudnorm_filter(target_lufs: f64, stats: Option<LoudnormSt
 pub(crate) fn build_post_loudnorm_tp_ceiling_filter() -> &'static str {
     "aresample=192000,alimiter=limit=0.84:level=0:attack=5:release=50:asc=1:latency=1,aresample=48000"
 }
-use super::{artwork, styles::{Frame, Motion, pages}};
+use super::{artwork, styles::{Frame, Motion}};
 use super::model::{
     AudioClip, EditorError, GainPoint, ProjectFile,
     RenderReport, TrackClip,
@@ -123,6 +123,32 @@ pub fn build_encoder_args_for_resolution(
     }
 }
 
+// 低分辨率视频烧字时，VideoToolbox 的最低码率档会把字形变化的量化误差
+// 扩散到相邻运动块。使用已有中档码率余量，普通无图层转码沿用原配置。
+fn composite_encoder_args(
+    encoder: &str,
+    width: u32,
+    height: u32,
+    graphics: bool,
+) -> Vec<&'static str> {
+    if graphics && encoder == "h264_videotoolbox" && u64::from(width) * u64::from(height) <= 500_000
+    {
+        return vec![
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            "3500k",
+            "-maxrate",
+            "4800k",
+            "-bufsize",
+            "9600k",
+            "-pix_fmt",
+            "yuv420p",
+        ];
+    }
+    build_encoder_args_for_resolution(encoder, width, height)
+}
+
 /// Build an FFmpeg `aeval` filter string combining piecewise-linear gain keyframes
 /// with smooth linear fade-in and fade-out ramps in clip-relative seconds (`t`).
 pub fn build_audio_automation_filter(clip: &AudioClip, rendered_dur_s: f64) -> String {
@@ -196,7 +222,8 @@ pub fn build_audio_automation_filter(clip: &AudioClip, rendered_dur_s: f64) -> S
         return String::new();
     }
     let expr = factors.join("*");
-    format!(",aeval=exprs='val(0)*({expr})|val(1)*({expr})':c=stereo")
+    // aeval 输出双精度 PCM。回到总线原本的 fltp，避免包络改变后级重采样和限幅的格式协商。
+    format!(",aeval=exprs='val(0)*({expr})|val(1)*({expr})':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo")
 }
 
 /// Build an FFmpeg `[acat]volume=...:eval=frame[aorig]` filter that smoothly ducks
@@ -284,10 +311,20 @@ pub(super) fn clip_transform_filter(clip: &TrackClip) -> String {
     }
 }
 
-fn picture_sampling(clip: &TrackClip, source_fps: f64, fps: f64, target_frames: u64) -> String {
+/// 包装和字幕与主画面共用半开帧区间。按浮点秒比较 t 时，FFmpeg 的微秒时基可能
+/// 将边界帧提前一个时间刻度，导致已经结束的图层多显示一帧。
+fn layer_window(start_ms: u64, end_ms: u64, total: u64, fps: f64) -> Option<(u64, u64, f64, f64)> {
+    let (n, d) = super::time_map::rate_pair(fps);
+    let first = super::time_map::tick_at(start_ms, n, d)?;
+    let stop = super::time_map::tick_at(end_ms.min(total), n, d)?;
+    (stop > first).then(|| (first, stop, first as f64 / fps, (stop - first) as f64 / fps))
+}
+
+pub(super) fn picture_sampling(clip: &TrackClip, source_fps: f64, fps: f64, target_frames: u64) -> String {
+    let frame_rate=super::time_map::fps_arg(fps);
     let speed = clip.speed.clamp(0.25, 4.0);
     if (speed - 1.).abs() <= 0.001 {
-        return format!("setpts=PTS-STARTPTS,fps={fps:.3}");
+        return format!("setpts=PTS-STARTPTS,fps={frame_rate}");
     }
 
     // 仅将同帧率、入出点均能还原到帧格的剪段换算为整数帧比。
@@ -307,10 +344,10 @@ fn picture_sampling(clip: &TrackClip, source_fps: f64, fps: f64, target_frames: 
         // 向上量化源帧到达时刻，使输出帧 j 对应 floor(j * source / target)。
         let ticks = source * 1000_u64.div_ceil(source);
         return format!(
-            "setpts=PTS-STARTPTS,settb=expr=1/({fps:.3}*{ticks}),setpts=PTS*{target_frames}/{source},fps={fps:.3}:round=up"
+            "setpts=PTS-STARTPTS,settb=expr=1/({frame_rate}*{ticks}),setpts=PTS*{target_frames}/{source},fps={frame_rate}:round=up"
         );
     }
-    format!("setpts=(PTS-STARTPTS)/{speed:.4},fps={fps:.3}")
+    format!("setpts=(PTS-STARTPTS)/{speed:.4},fps={frame_rate}")
 }
 
 pub(super) fn build_time_jump_overlay(
@@ -329,6 +366,7 @@ pub(super) fn build_time_jump_overlay(
             design.fields.insert("time_label".into(), tj.time_text.clone());
         }
         return Some(super::model::OverlayItem {
+            word_anchor: None,
             overlay_id: format!("tj_{}", tj.insert_id),
             slot_type: "plot_caption".to_string(),
             text: if has_loc {
@@ -356,6 +394,7 @@ pub(super) fn build_time_jump_overlay(
         (true, true) => return None,
     };
     Some(super::model::OverlayItem {
+        word_anchor: None,
         overlay_id: format!("tj_{}", tj.insert_id),
         slot_type: "plot_caption".to_string(),
         text,
@@ -379,6 +418,47 @@ pub fn render_project_mp4(
     override_target_lufs: Option<f64>,
 ) -> Result<RenderReport, EditorError> {
     super::render_store::export(tools,project,output_path,work_dir,override_target_lufs)
+}
+
+pub(super) const LOUDNESS_TOLERANCE_LU: f64 = 2.5;
+
+pub(super) fn loudness_passed(has_audio: bool, measured: Option<f64>, target: f64) -> bool {
+    !has_audio || measured.is_some_and(|actual| (actual - target).abs() <= LOUDNESS_TOLERANCE_LU)
+}
+
+/// 普通导出与精修均回读最终编码文件。解码中断时不得采信残留的统计值。
+pub(super) fn measure_output_loudness(
+    tools: &FfmpegTools,
+    path: &Path,
+    probed: &super::model::MediaAsset,
+) -> (Option<f64>, Option<f64>) {
+    if !probed.has_audio {
+        return (None, None);
+    }
+    let output = make_command(&tools.ffmpeg_bin)
+        .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let (_, lufs, peak) = parse_silence_and_loudnorm(
+                &String::from_utf8_lossy(&out.stderr),
+                probed.duration_ms,
+            );
+            return (lufs, peak);
+        }
+    }
+    (None, None)
 }
 
 pub(super) fn compose(
@@ -453,7 +533,7 @@ fn compose_with_policy(
         }
     }
 
-    let mix = project.audio_mix.clone();
+    let mix=super::dialogue_finish::for_output(project)?;
     // 导出严格忽略预览监听的独听（Solo）状态，仅遵守静音（Mute）
     let (a1_muted, a1_vol, _) = super::model::effective_audio_track_export_state(project, "a1");
     let (a2_muted, a2_vol, _) = super::model::effective_audio_track_export_state(project, "a2");
@@ -547,34 +627,16 @@ fn compose_with_policy(
     let w = (project.width / 2) * 2;
     let h = (project.height / 2) * 2;
     let fps = if project.fps > 1.0 { project.fps } else { 30.0 };
+    let frame_rate=super::time_map::fps_arg(fps);
 
-    // P1-A: 去重跳时黑场插入计划（按主轨索引映射至精确整数帧数），并计算后续时间偏移。
-    let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_black_after: HashMap<usize, (u64, u64, super::model::TimeJumpInsert)> = HashMap::new();
-    let mut inserted_shifts_ms: Vec<(u64, u64)> = Vec::new();
-    for (idx, tj) in &resolved_jumps {
-        if *idx + 1 >= ordered_clips.len() {
-            continue;
-        }
-        let gap = ordered_clips[*idx + 1].start_ms.saturating_sub(ordered_clips[*idx].end_ms());
-        if gap < tj.black_duration_ms {
-            let b_frames = ((tj.black_duration_ms as f64) * fps / 1000.0).round().max(1.0) as u64;
-            let b_ms = (b_frames as f64 * 1000.0 / fps).round() as u64;
-            jump_black_after.insert(*idx, (b_frames, b_ms, tj.clone()));
-            inserted_shifts_ms.push((ordered_clips[*idx].end_ms(), b_ms));
-        }
-    }
-    let shift_after_jumps = |ms: u64| -> u64 {
-        let mut extra = 0u64;
-        for &(cut_ms, add_ms) in &inserted_shifts_ms {
-            if ms >= cut_ms {
-                extra = extra.saturating_add(add_ms);
-            }
-        }
-        ms.saturating_add(extra)
+    let jump_black_after = super::time_map::black_inserts(project);
+    let shift_after_jumps = |ms: u64| {
+        let offset = jump_black_after.values().rev().find(|j| j.cut_ms <= ms)
+            .map_or(0, |j| j.end_ms - j.cut_ms);
+        ms.saturating_add(offset)
     };
-    if !inserted_shifts_ms.is_empty() {
-        dub_clips = project.split_audio_clips_across_time_jumps(dub_clips);
+    if !jump_black_after.is_empty() {
+        dub_clips = project.split_dubs_for_mix(dub_clips);
         bgm_clips = project.split_audio_clips_across_time_jumps(bgm_clips);
         ambient_clips = project.split_audio_clips_across_time_jumps(ambient_clips);
         sfx_action_clips = project.split_audio_clips_across_time_jumps(sfx_action_clips);
@@ -587,7 +649,7 @@ fn compose_with_policy(
         mix.dialogue_space_filter.as_deref(),
     );
     let ambient_lpf_hz = super::audio_finish::resolve_ambient_lpf_hz(&mix);
-    let cut_denoise_chain = super::audio_finish::build_cut_denoise_chain(audio_finish_preset);
+    let cut_denoise_chain = if mix.denoise_backend.is_none(){super::audio_finish::build_cut_denoise_chain(audio_finish_preset)}else{String::new()};
 
     let mut filters: Vec<String> = Vec::new();
     let mut pass1_audio_filters: Vec<String> = Vec::new();
@@ -617,7 +679,7 @@ fn compose_with_policy(
         if gap_frames > 0 && !fb_vf.is_empty() {
             let clip_frames = frames.saturating_sub(gap_frames).max(1);
             filters.push(format!(
-                "[{in_idx}:v]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=end_frame={clip_frames},setpts=PTS-STARTPTS{fb_vf},format=yuv420p,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{seam_vf},format=yuv420p[v{i}]"
+                "[{in_idx}:V:0]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=end_frame={clip_frames},setpts=PTS-STARTPTS{fb_vf},format=yuv420p,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{seam_vf},format=yuv420p[v{i}]"
             ));
         } else {
             let post_fx = if fb_vf.is_empty() && seam_vf.is_empty() {
@@ -626,7 +688,7 @@ fn compose_with_policy(
                 format!("{fb_vf}{seam_vf},format=yuv420p")
             };
             filters.push(format!(
-                "[{in_idx}:v]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{post_fx}[v{i}]"
+                "[{in_idx}:V:0]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{post_fx}[v{i}]"
             ));
         }
         video_inputs.push_str(&format!("[v{i}]"));
@@ -643,8 +705,9 @@ fn compose_with_policy(
                 let tempo = format_atempo_chain(speed);
                 let timing = build_clip_audio_timing_with_declick(&ordered_clips, i, asset);
                 let fb_af = build_flashback_audio_filter(clip);
+                let window=super::dialogue_finish::chain(&mix,"a1",&clip.clip_id,clip.source_in_ms,clip.source_in_ms.saturating_add(clip.source_used_ms()),&format!("v{i}"));
                 let line = format!(
-                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{cut_denoise_chain}{timing}[a{i}]"
+                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{window}{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{cut_denoise_chain}{timing}[a{i}]"
                 );
                 pass1_audio_filters.push(line);
             } else {
@@ -658,9 +721,11 @@ fn compose_with_policy(
             original_concat_count += 1;
         }
 
-        if let Some(&(b_frames, b_ms, _)) = jump_black_after.get(&i) {
+        if let Some(jump) = jump_black_after.get(&i) {
+            let b_frames = jump.frames;
+            let b_ms = jump.duration_ms();
             filters.push(format!(
-                "color=c=black:s={w}x{h}:r={fps:.3},setsar=1,trim=end_frame={b_frames},setpts=PTS-STARTPTS,format=yuv420p[vb{i}]"
+                "color=c=black:s={w}x{h}:r={frame_rate},setsar=1,trim=end_frame={b_frames},setpts=PTS-STARTPTS,format=yuv420p[vb{i}]"
             ));
             video_inputs.push_str(&format!("[vb{i}]"));
             video_concat_count += 1;
@@ -677,7 +742,7 @@ fn compose_with_policy(
 
     // 视频以帧、原声以毫秒独立拼接，避免 concat 按每段较长的流把另一条轨道挤后。
     filters.push(format!(
-        "{video_inputs}concat=n={video_concat_count}:v=1:a=0,setpts=N/({fps:.3}*TB)[vcat]"
+        "{video_inputs}concat=n={video_concat_count}:v=1:a=0,settb=expr=1/({frame_rate}),setpts=N[vcat]"
     ));
     if has_original_audio {
         let line = format!("{original_inputs}concat=n={original_concat_count}:v=0:a=1[acat]");
@@ -722,7 +787,7 @@ fn compose_with_policy(
             "[v_fl_s]trim=start_frame={fs}:end_frame={fe},setpts=PTS-STARTPTS,format=gbrp[v_fl_rgb]"
         ));
         filters.push(format!(
-            "color=c=0x{color_hex}:s={w}x{h}:r={fps:.3},setsar=1,trim=end_frame={flash_len},setpts=PTS-STARTPTS,format=gbrp,\
+            "color=c=0x{color_hex}:s={w}x{h}:r={frame_rate},setsar=1,trim=end_frame={flash_len},setpts=PTS-STARTPTS,format=gbrp,\
             lutrgb=r='val*{peak:.4}':g='val*{peak:.4}':b='val*{peak:.4}',\
             fade=t=in:st=0:d={fade_in_d:.6}:color=black,\
             fade=t=out:st={fade_out_st:.6}:d={fade_out_d:.6}:color=black[v_fl_glow]"
@@ -739,13 +804,13 @@ fn compose_with_policy(
             String::new()
         };
         filters.push(format!(
-            "[v_last_s]trim=start_frame={}:end_frame={fe},setpts=PTS-STARTPTS,format=yuv420p{tpad_expr},trim=end_frame={freeze_frames},setpts=N/({fps:.3}*TB),fps={fps:.3}[v_end_freeze]",
+            "[v_last_s]trim=start_frame={}:end_frame={fe},setpts=PTS-STARTPTS,format=yuv420p{tpad_expr},trim=end_frame={freeze_frames},setpts=N/({frame_rate}*TB),fps={frame_rate}[v_end_freeze]",
             fe.saturating_sub(1)
         ));
         parts.push_str("[v_end_freeze]");
         parts_n += 1;
         filters.push(format!(
-            "{parts}concat=n={parts_n}:v=1:a=0,fps={fps:.3},format=yuv420p[vend_done]"
+            "{parts}concat=n={parts_n}:v=1:a=0,fps={frame_rate},format=yuv420p[vend_done]"
         ));
         current_v_label = "vend_done".to_string();
         ending_freeze_start_ms = Some((fe as f64 * 1000.0 / fps).round() as u64);
@@ -757,15 +822,12 @@ fn compose_with_policy(
     let mut graphic_inputs: Vec<(PathBuf, f64, Motion)> = Vec::new();
     if include_text_layers {
     let mut add_layer = |layer: artwork::Layer, name: String| -> Result<(), EditorError> {
-        let start = layer.start_ms as f64 / 1000.;
-        let end = layer.end_ms.min(rendered_total_ms) as f64 / 1000.;
-        if end <= start { return Ok(()); }
+        let Some((first,stop,start,duration))=layer_window(layer.start_ms,layer.end_ms,rendered_total_ms,fps) else{return Ok(())};
         let path = overlay_dir.join(name);
         layer.image.save_png(&path)?;
         let k = graphic_inputs.len();
         let input = input_paths.len() + k;
         let next = format!("vov_{k}");
-        let duration = end - start;
         let m = layer.motion;
         let (mut x, mut y) = (layer.x.to_string(), layer.y.to_string());
         let mut source = format!("{input}:v");
@@ -775,7 +837,7 @@ fn compose_with_policy(
             let fade_at = duration-exit;
             source = format!("animated_{k}");
             filters.push(format!(
-                "[{input}:v]format=rgba,fade=t=in:st=0:d={entry:.6}:alpha=1,fade=t=out:st={fade_at:.6}:d={exit:.6}:alpha=1,setpts=PTS+{start:.6}/TB[{source}]"
+                "[{input}:v]format=rgba,fade=t=in:st=0:d={entry:.6}:alpha=1,fade=t=out:st={fade_at:.6}:d={exit:.6}:alpha=1,setpts=PTS-STARTPTS+{first}[{source}]"
             ));
             let shift = |base:i32, offset:f64| format!(
                 "'{base}+round({offset:.4}*pow(1-clip((t-{start:.6})/{entry:.6},0,1),2))'"
@@ -784,7 +846,7 @@ fn compose_with_policy(
             if m.dy!=0. {y=shift(layer.y,m.dy);}
         }
         filters.push(format!(
-            "[{current_v_label}][{source}]overlay=x={x}:y={y}:eof_action=repeat:enable='gte(t,{start:.6})*lt(t,{end:.6})'[{next}]"
+            "[{current_v_label}][{source}]overlay=x={x}:y={y}:eof_action=repeat:enable='gte(n,{first})*lt(n,{stop})'[{next}]"
         ));
         graphic_inputs.push((path,duration,m));
         current_v_label=next;
@@ -794,12 +856,11 @@ fn compose_with_policy(
         let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
             continue;
         };
-        let suppressed = jump_black_after.iter().any(|(i, (_, b_ms, tj))| {
-            tj.dedupe_scene_card
+        let suppressed = jump_black_after.values().any(|jump| {
+            jump.spec.dedupe_scene_card
                 && ov.slot_type == "plot_caption"
                 && {
-                    let b_end = shift_after_jumps(ordered_clips[*i].end_ms());
-                    let b_start = b_end.saturating_sub(*b_ms);
+                    let (b_start, b_end) = (jump.start_ms, jump.end_ms);
                     ov_start >= b_start.saturating_sub(500) && ov_start <= b_end.saturating_add(500)
                 }
         });
@@ -810,9 +871,9 @@ fn compose_with_policy(
         let overlaps=project.subtitles.iter().any(|s|s.start_ms<ov.end_ms && s.end_ms>ov.start_ms);
         add_layer(artwork::card(&frame,&shifted_ov,overlaps)?,format!("ov_{idx:03}.png"))?;
     }
-    for (i, (_, b_ms, tj)) in &jump_black_after {
-        let b_end = shift_after_jumps(ordered_clips[*i].end_ms());
-        let b_start = b_end.saturating_sub(*b_ms);
+    for (i, jump) in &jump_black_after {
+        let tj = &jump.spec;
+        let (b_start, b_end) = (jump.start_ms, jump.end_ms);
         let (card_start, card_end) = if tj.mode == "cinematic_title_card" {
             (b_start, b_end)
         } else {
@@ -823,17 +884,9 @@ fn compose_with_policy(
         }
     }
     if project.packaging.subtitle_enabled {
-        for (idx,cue) in project.subtitles.iter().enumerate() {
-            let Some((sub_start, sub_end)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
-                continue;
-            };
-            let spec=project.packaging.subtitle(&cue.role)?;
-            let mut display_cue = cue.clone();
-            display_cue.start_ms = sub_start;
-            display_cue.end_ms = sub_end;
-            display_cue.text = project.packaging.apply_subtitle_display(&cue.text);
-            for (page,line) in pages(&display_cue,frame.metrics(&spec).2).iter().enumerate() {
-                add_layer(artwork::subtitle(&frame,line,&spec)?,format!("sub_{idx:03}_{page}.png"))?;
+        for (idx,cue) in project.output_subtitles().iter().enumerate() {
+            for (page,layer) in artwork::subtitle_layers(&frame,cue)?.into_iter().enumerate(){
+                add_layer(layer,format!("sub_{idx:03}_{page}.png"))?;
             }
         }
     }
@@ -921,8 +974,9 @@ fn compose_with_policy(
                 String::new()
             };
             let tag = format!("{prefix}_{idx}");
+            let window=super::dialogue_finish::chain(&mix,&clip.track_id,&clip.clip_id,clip.source_in_ms,capped_end,&tag);
             let line = format!(
-                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{auto_filter},volume={vol:.3}{delay}[{tag}]"
+                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{window}{tempo},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{auto_filter},volume={vol:.3}{delay}[{tag}]"
             );
             pass1_audio_filters.push(line);
             labels.push(format!("[{tag}]"));
@@ -1017,7 +1071,7 @@ fn compose_with_policy(
     let total_s = rendered_total_ms.max(100) as f64 / 1000.0;
     let mut mastered_audio_input: Option<PathBuf> = None;
     if has_any_output_audio {
-        if audio_finish_preset == super::audio_finish::AudioFinishPreset::CinemaVocal {
+        if mix.denoise_backend.is_none()&&audio_finish_preset == super::audio_finish::AudioFinishPreset::CinemaVocal {
             // P3-b: 单次 FFmpeg 按总线导出 f32le PCM，纯 Rust DSP 做四段声码器抑振 + M/S 中置让位 + <120Hz 相位锚定。
             let mut bus_dump_filters = pass1_audio_filters.clone();
             let mut bus_outputs: Vec<(String, PathBuf)> = Vec::new();
@@ -1175,7 +1229,7 @@ fn compose_with_policy(
         }
         for (path,duration,motion) in &graphic_inputs {
             if motion.fade_in_ms > 0. {
-                cmd.args(["-loop","1","-framerate",&format!("{fps:.6}"),"-t",&format!("{duration:.6}")]);
+                cmd.args(["-loop","1","-framerate",&frame_rate,"-t",&format!("{duration:.6}")]);
             }
             cmd.arg("-i").arg(path);
         }
@@ -1187,7 +1241,7 @@ fn compose_with_policy(
         if has_any_output_audio {
             cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "192k"]);
         }
-        cmd.args(build_encoder_args_for_resolution(enc, w, h));
+        cmd.args(composite_encoder_args(enc, w, h, !graphic_inputs.is_empty()));
         if let Some(ref tid) = export_policy.trace_id {
             cmd.args(["-metadata", &format!("comment={tid}")]);
         }
@@ -1221,38 +1275,12 @@ fn compose_with_policy(
 
     // Post-render decode verification + loudness audit.
     let probed = probe_media(tools, &clean_out)?;
-    let (integrated_lufs, true_peak_dbtp) = if probed.has_audio {
-        let audit = make_command(&tools.ffmpeg_bin)
-            .args(["-hide_banner", "-i"])
-            .arg(&clean_out)
-            .args([
-                "-vn",
-                "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .ok();
-        if let Some(out) = audit {
-            let (_, lufs, tp) =
-                parse_silence_and_loudnorm(&String::from_utf8_lossy(&out.stderr), probed.duration_ms);
-            (lufs, tp)
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
+    let (integrated_lufs, true_peak_dbtp) = measure_output_loudness(tools, &clean_out, &probed);
     let expected_ms = project.rendered_total_duration_ms();
     let tolerance_ms = 300 + (ordered_clips.len().saturating_sub(1) as u64) * 100;
     let duration_ok = probed.duration_ms.abs_diff(expected_ms) <= tolerance_ms;
-    let lufs_ok = match integrated_lufs {
-        Some(actual) if probed.has_audio => (actual - target_lufs).abs() <= 2.5,
-        _ => !probed.has_audio,
-    };
+    let lufs_ok = probed.has_audio == has_any_output_audio
+        && loudness_passed(probed.has_audio, integrated_lufs, target_lufs);
 
     let audio_qc = if probed.has_audio {
         super::shot_sound::scan_file_audio_qc(tools, &clean_out)
@@ -1289,6 +1317,31 @@ fn compose_with_policy(
     Ok(report)
 }
 
+/// 精修时钟取自最终编码前的画面，声音沿用混音编码前的 PCM。无包装时用增强阶段
+/// 的分流，有包装时由后置烧字阶段覆盖同一临时文件，不能回读待检查的 MP4 自证。
+pub(super) fn clock_branch(label: &str) -> String {
+    format!("[{label}]split=2[hm_final][hm_basis];[hm_basis]scale=128:72:flags=area,format=gray[hm_clock]")
+}
+pub(super) fn clock_output(cmd: &mut std::process::Command, audio_index: usize, path: &Path) {
+    cmd.args([
+        "-map",
+        "[hm_clock]",
+        "-c:v",
+        "rawvideo",
+        "-threads:v",
+        "1",
+        "-pix_fmt",
+        "gray",
+        "-fps_mode:v",
+        "passthrough",
+        "-map",
+        &format!("{audio_index}:a:0?"),
+        "-c:a",
+        "copy",
+    ])
+    .arg(path);
+}
+
 /// 将字幕、人物卡、跳时牌与试用角标独立烧录到已精修的无字母版视频上（保持音轨直拷贝）。
 pub(super) fn burn_text_layers_onto_video(
     tools: &FfmpegTools,
@@ -1297,6 +1350,7 @@ pub(super) fn burn_text_layers_onto_video(
     output_path: &Path,
     work_dir: &Path,
     target_fps: f64,
+    clock:Option<(&Path,&Path)>,
 ) -> Result<String, EditorError> {
     burn_text_layers_with_policy(
         tools,
@@ -1305,6 +1359,7 @@ pub(super) fn burn_text_layers_onto_video(
         output_path,
         work_dir,
         target_fps,
+        clock,
         super::entitlement::resolve_export_security_policy(),
     )
 }
@@ -1316,14 +1371,11 @@ fn burn_text_layers_with_policy(
     output_path: &Path,
     work_dir: &Path,
     target_fps: f64,
+    clock:Option<(&Path,&Path)>,
     export_policy: super::entitlement::ExportSecurityPolicy,
 ) -> Result<String, EditorError> {
-    let video_track = project
-        .primary_video_track()
+    project.primary_video_track()
         .ok_or_else(|| EditorError::invalid_input("当前工程没有主视频轨"))?;
-    let mut ordered_clips: Vec<TrackClip> = video_track.clips.clone();
-    ordered_clips.sort_by_key(|c| c.start_ms);
-
     let clean_base = dunce::simplified(base_video_path).to_path_buf();
     let clean_out = dunce::simplified(output_path).to_path_buf();
     if let Some(parent) = clean_out.parent() {
@@ -1340,48 +1392,19 @@ fn burn_text_layers_with_policy(
     let out_fps = if target_fps > 1.0 { target_fps } else { src_fps };
     let rendered_total_ms = project.rendered_total_duration_ms();
 
-    let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_black_after: HashMap<usize, (u64, super::model::TimeJumpInsert)> = HashMap::new();
-    let mut inserted_shifts_ms: Vec<(u64, u64)> = Vec::new();
-    for (idx, tj) in &resolved_jumps {
-        if *idx + 1 >= ordered_clips.len() {
-            continue;
-        }
-        let gap = ordered_clips[*idx + 1].start_ms.saturating_sub(ordered_clips[*idx].end_ms());
-        if gap < tj.black_duration_ms {
-            let b_frames = ((tj.black_duration_ms as f64) * src_fps / 1000.0).round().max(1.0) as u64;
-            let b_ms = (b_frames as f64 * 1000.0 / src_fps).round() as u64;
-            jump_black_after.insert(*idx, (b_ms, tj.clone()));
-            inserted_shifts_ms.push((ordered_clips[*idx].end_ms(), b_ms));
-        }
-    }
-    let shift_after_jumps = |ms: u64| -> u64 {
-        let mut extra = 0u64;
-        for &(cut_ms, add_ms) in &inserted_shifts_ms {
-            if ms >= cut_ms {
-                extra = extra.saturating_add(add_ms);
-            }
-        }
-        ms.saturating_add(extra)
-    };
-
+    let jump_black_after = super::time_map::black_inserts(project);
     let frame = Frame::from(project);
     frame.validate()?;
     let mut filters: Vec<String> = Vec::new();
     let mut current_v_label = "0:v".to_string();
     let mut graphic_inputs: Vec<(PathBuf, f64, Motion)> = Vec::new();
     let mut add_layer = |layer: artwork::Layer, name: String| -> Result<(), EditorError> {
-        let start = layer.start_ms as f64 / 1000.;
-        let end = layer.end_ms.min(rendered_total_ms) as f64 / 1000.;
-        if end <= start {
-            return Ok(());
-        }
+        let Some((first,stop,start,duration))=layer_window(layer.start_ms,layer.end_ms,rendered_total_ms,out_fps) else{return Ok(())};
         let path = overlay_dir.join(name);
         layer.image.save_png(&path)?;
         let k = graphic_inputs.len();
         let input = 1 + k;
         let next = format!("pfov_{k}");
-        let duration = end - start;
         let m = layer.motion;
         let (mut x, mut y) = (layer.x.to_string(), layer.y.to_string());
         let mut source = format!("{input}:v");
@@ -1391,7 +1414,7 @@ fn burn_text_layers_with_policy(
             let fade_at = duration - exit;
             source = format!("pfanim_{k}");
             filters.push(format!(
-                "[{input}:v]format=rgba,fade=t=in:st=0:d={entry:.6}:alpha=1,fade=t=out:st={fade_at:.6}:d={exit:.6}:alpha=1,setpts=PTS+{start:.6}/TB[{source}]"
+                "[{input}:v]format=rgba,fade=t=in:st=0:d={entry:.6}:alpha=1,fade=t=out:st={fade_at:.6}:d={exit:.6}:alpha=1,setpts=PTS-STARTPTS+{first}[{source}]"
             ));
             let shift = |base: i32, offset: f64| {
                 format!("'{base}+round({offset:.4}*pow(1-clip((t-{start:.6})/{entry:.6},0,1),2))'")
@@ -1404,7 +1427,7 @@ fn burn_text_layers_with_policy(
             }
         }
         filters.push(format!(
-            "[{current_v_label}][{source}]overlay=x={x}:y={y}:eof_action=repeat:enable='gte(t,{start:.6})*lt(t,{end:.6})'[{next}]"
+            "[{current_v_label}][{source}]overlay=x={x}:y={y}:eof_action=repeat:enable='gte(n,{first})*lt(n,{stop})'[{next}]"
         ));
         graphic_inputs.push((path, duration, m));
         current_v_label = next;
@@ -1415,12 +1438,11 @@ fn burn_text_layers_with_policy(
         let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
             continue;
         };
-        let suppressed = jump_black_after.iter().any(|(i, (b_ms, tj))| {
-            tj.dedupe_scene_card
+        let suppressed = jump_black_after.values().any(|jump| {
+            jump.spec.dedupe_scene_card
                 && ov.slot_type == "plot_caption"
                 && {
-                    let b_end = shift_after_jumps(ordered_clips[*i].end_ms());
-                    let b_start = b_end.saturating_sub(*b_ms);
+                    let (b_start, b_end) = (jump.start_ms, jump.end_ms);
                     ov_start >= b_start.saturating_sub(500) && ov_start <= b_end.saturating_add(500)
                 }
         });
@@ -1436,9 +1458,9 @@ fn burn_text_layers_with_policy(
             .any(|s| s.start_ms < ov.end_ms && s.end_ms > ov.start_ms);
         add_layer(artwork::card(&frame, &shifted_ov, overlaps)?, format!("ov_{idx:03}.png"))?;
     }
-    for (i, (b_ms, tj)) in &jump_black_after {
-        let b_end = shift_after_jumps(ordered_clips[*i].end_ms());
-        let b_start = b_end.saturating_sub(*b_ms);
+    for (i, jump) in &jump_black_after {
+        let tj = &jump.spec;
+        let (b_start, b_end) = (jump.start_ms, jump.end_ms);
         let (card_start, card_end) = if tj.mode == "cinematic_title_card" {
             (b_start, b_end)
         } else {
@@ -1449,17 +1471,9 @@ fn burn_text_layers_with_policy(
         }
     }
     if project.packaging.subtitle_enabled {
-        for (idx, cue) in project.subtitles.iter().enumerate() {
-            let Some((sub_start, sub_end)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
-                continue;
-            };
-            let spec = project.packaging.subtitle(&cue.role)?;
-            let mut display_cue = cue.clone();
-            display_cue.start_ms = sub_start;
-            display_cue.end_ms = sub_end;
-            display_cue.text = project.packaging.apply_subtitle_display(&cue.text);
-            for (page, line) in pages(&display_cue, frame.metrics(&spec).2).iter().enumerate() {
-                add_layer(artwork::subtitle(&frame, line, &spec)?, format!("sub_{idx:03}_{page}.png"))?;
+        for (idx, cue) in project.output_subtitles().iter().enumerate() {
+            for (page,layer) in artwork::subtitle_layers(&frame,cue)?.into_iter().enumerate(){
+                add_layer(layer,format!("sub_{idx:03}_{page}.png"))?;
             }
         }
     }
@@ -1502,6 +1516,10 @@ fn burn_text_layers_with_policy(
         return Ok("copy".into());
     }
 
+    if clock.is_some(){
+        filters.push(clock_branch(&current_v_label));
+        current_v_label="hm_final".into();
+    }
     let filter_script = overlay_dir.join("burn_filter_complex.txt");
     fs::write(&filter_script, filters.join(";\n"))
         .map_err(|err| EditorError::io_error(format!("写入后置叠字滤镜失败: {err}")))?;
@@ -1513,17 +1531,19 @@ fn burn_text_layers_with_policy(
             .arg(&clean_base);
         for (path, duration, motion) in &graphic_inputs {
             if motion.fade_in_ms > 0. {
-                cmd.args(["-loop", "1", "-framerate", &format!("{out_fps:.6}"), "-t", &format!("{duration:.6}")]);
+                cmd.args(["-loop", "1", "-framerate", &super::time_map::fps_arg(out_fps), "-t", &format!("{duration:.6}")]);
             }
             cmd.arg("-i").arg(path);
         }
+        if let Some((source,_))=clock {cmd.arg("-i").arg(source);}
         cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script);
         cmd.args(["-map", &format!("[{current_v_label}]"), "-map", "0:a?", "-c:a", "copy"]);
-        cmd.args(build_encoder_args_for_resolution(enc, w, h));
+        cmd.args(composite_encoder_args(enc, w, h, !graphic_inputs.is_empty()));
         if let Some(ref tid) = export_policy.trace_id {
             cmd.args(["-metadata", &format!("comment={tid}")]);
         }
         cmd.args(["-movflags", "+faststart"]).arg(&clean_out);
+        if let Some((_,path))=clock {clock_output(&mut cmd,1+graphic_inputs.len(),path);}
         let out = cmd.output().map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(())
@@ -1727,7 +1747,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         }
     }
 
@@ -2072,6 +2092,7 @@ mod tests {
 
     fn mk_audio(fade_in_ms: u64, fade_out_ms: u64, gain_points: Vec<GainPoint>) -> AudioClip {
         AudioClip {
+            word_anchor: None,
             clip_id: "ac_test".into(),
             track_id: "a3".into(),
             label: "test".into(),
@@ -2096,6 +2117,15 @@ mod tests {
     }
 
     #[test]
+    fn composite_encoder_preserves_plain_output_and_protects_small_burned_text() {
+        let vt = "h264_videotoolbox";
+        assert_eq!(composite_encoder_args(vt,640,360,false),build_encoder_args_for_resolution(vt,640,360));
+        assert_eq!(composite_encoder_args(vt,640,360,true),build_encoder_args_for_resolution(vt,1280,720));
+        assert_eq!(composite_encoder_args(vt,1920,1080,true),build_encoder_args_for_resolution(vt,1920,1080));
+        assert_eq!(composite_encoder_args("libx264",640,360,true),build_encoder_args_for_resolution("libx264",640,360));
+    }
+
+    #[test]
     fn automation_filter_handles_empty_fades_and_keyframes() {
         let plain = mk_audio(0, 0, Vec::new());
         assert_eq!(build_audio_automation_filter(&plain, 5.0), "");
@@ -2105,7 +2135,7 @@ mod tests {
         assert!(f_expr.starts_with(",aeval=exprs='val(0)*("));
         assert!(f_expr.contains("clip(t/0.2500,0,1)"));
         assert!(f_expr.contains("clip((5.0000-t)/0.5000,0,1)"));
-        assert!(f_expr.ends_with(":c=stereo"));
+        assert!(f_expr.ends_with(":c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo"));
 
         let keyed = mk_audio(
             150,
@@ -2199,6 +2229,7 @@ mod tests {
             .unwrap();
         assert!(st.success());
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "sfx_cue_1".into(),
             track_id: "a6".into(),
             label: "提示音".into(),
@@ -2273,6 +2304,7 @@ mod tests {
         )
         .unwrap();
         proj.subtitles.push(super::super::model::SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "sub_p3a".into(),
             start_ms: 100,
             end_ms: 1400,
@@ -2282,6 +2314,7 @@ mod tests {
             typo_hint: None,
         });
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "amb_p3a".into(),
             track_id: "a4".into(),
             label: "环境床".into(),
@@ -2371,6 +2404,7 @@ mod tests {
         )
         .unwrap();
         proj.subtitles.push(super::super::model::SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "sub_p3b".into(),
             start_ms: 100,
             end_ms: 1400,
@@ -2384,6 +2418,7 @@ mod tests {
             ("amb_p3b", "a4", amb.display().to_string(), 0.2),
         ] {
             proj.audio_clips.push(AudioClip {
+                word_anchor: None,
                 clip_id: cid.into(),
                 track_id: tid.into(),
                 label: cid.into(),
@@ -2563,6 +2598,7 @@ mod tests {
             &pf_out,
             &dir.path().join("w4"),
             30.0,
+            None,
             super::super::entitlement::ExportSecurityPolicy {
                 add_trial_watermark: true,
                 trace_id: Some(tid_pf.into()),
@@ -2670,6 +2706,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1,
             sha256_prefix: "x".into(),
+            source_clock: None,
             preview: None,
         };
         let p_single = super::super::model::init_project_from_media(None, asset_a.clone());

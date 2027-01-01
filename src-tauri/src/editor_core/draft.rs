@@ -19,6 +19,7 @@ pub fn speech_protected_spans(project: &ProjectFile) -> Vec<(u64, u64)> {
         .filter(|c| c.end_ms > c.start_ms)
         .map(|c| (c.start_ms, c.end_ms))
         .collect();
+    spans.extend(super::words::protect(project));
     for clip in &project.audio_clips {
         if clip.track_id == "a2" && !clip.muted && clip.duration_ms > 0 && clip.stem_origin.as_deref() != Some("separated") {
             spans.push((clip.start_ms, clip.end_ms()));
@@ -109,16 +110,20 @@ pub fn propose_draft_with_notes(
     // Dry-run against a clone so invalid/conflicting drafts are caught upfront.
     let mut sandbox = project.clone();
     let warnings = execute_ops(&mut sandbox, &ops)?;
+    super::editorial::guard_locked(project,&sandbox)?;
+    super::templates::enforce(project,&sandbox)?;
+    super::model::check_project_capacity(&sandbox)?;
 
-    let draft_id = stable_uuid(
-        &project.project_id,
-        &format!("draft:{}:{}:{}", project.revision, author, now_iso()),
-    );
+    // 提案不递增编辑版本，同秒同作者也可能提出不同草案。
+    let draft_id = uuid::Uuid::new_v4().to_string();
     let clean_notes: Vec<String> = resolves_note_ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if clean_notes.iter().any(|id|!project.review_notes.iter().any(|n|n.note_id==*id && n.status=="open")){
+        return Err(super::workspace::conflict())
+    }
     let draft = EditDraft {
         draft_id,
         base_revision: project.revision,
@@ -131,6 +136,10 @@ pub fn propose_draft_with_notes(
         resolves_note_ids: clean_notes,
         created_at: now_iso(),
     };
+    let versions=project.review_notes.iter().filter(|n|draft.resolves_note_ids.contains(&n.note_id))
+        .map(|n|(n.note_id.clone(),n.update_seq)).collect();
+    project.workspace.note_versions.insert(draft.draft_id.clone(),versions);
+    project.workspace.draft_inputs.insert(draft.draft_id.clone(),super::workspace::digest(&draft.ops)?);
     project.pending_drafts.push(draft.clone());
     project.touch();
     Ok(draft)
@@ -168,6 +177,15 @@ pub fn apply_draft_with_options(
             "草案 {draft_id} 当前状态不可应用"
         )));
     }
+    if let Some(key)=project.workspace.beat_drafts.get(draft_id){
+        if &super::beat_evidence::binding(project)?!=key{return Err(super::workspace::conflict())}
+    }
+    let plan=super::workspace::digest(&draft.ops)?;
+    if project.workspace.draft_inputs.get(draft_id).is_some_and(|saved|*saved!=plan)
+        || project.workspace.note_versions.get(draft_id).is_some_and(|seen|seen.iter().any(|(id,seq)|
+            !project.review_notes.iter().any(|n|n.note_id==*id&&n.update_seq==*seq&&n.status=="open"))){
+        return Err(super::workspace::conflict())
+    }
     if draft.base_revision != project.revision {
         let can_try_rebase = allow_rebase || expected_revision == Some(project.revision);
         let orthogonal_ok = if can_try_rebase && draft.base_revision < project.revision {
@@ -177,7 +195,11 @@ pub fn apply_draft_with_options(
                 .rev()
                 .find(|s| s.revision == draft.base_revision)
                 .is_some_and(|snap| {
-                    serde_json::to_string(&snap.tracks).ok()
+                    snap.sound_style==project.workspace.sound_style && snap.edits==project.workspace.edits && snap.main_track_magnet==project.main_track_magnet
+                        && snap.guidance.active==project.workspace.guidance.active &&
+                    super::workspace::digest(&(&snap.audio_clips,&snap.audio_mix,&snap.audio_tracks,&snap.score_plan,&snap.time_jumps,&snap.ending_preset,&snap.packaging)).ok()
+                        == super::workspace::digest(&(&project.audio_clips,&project.audio_mix,&project.audio_tracks,&project.score_plan,&project.time_jumps,&project.ending_preset,&project.packaging)).ok()
+                        && serde_json::to_string(&snap.tracks).ok()
                         == serde_json::to_string(&project.tracks).ok()
                         && serde_json::to_string(&snap.overlays).ok()
                             == serde_json::to_string(&project.overlays).ok()
@@ -205,10 +227,20 @@ pub fn apply_draft_with_options(
         }
     }
     let warnings = execute_ops(&mut candidate, &draft.ops)?;
+    super::dialogue_finish::remap(project,&mut candidate)?;
+    super::editorial::guard_locked(project,&candidate)?;
+    super::templates::enforce(project,&candidate)?;
+    super::model::check_project_capacity(&candidate)?;
     if matches!(draft.ops.as_slice(), [EditOp::SmartPolish { .. }]) {
         // 重新打开草案时，原媒体与已渲染的曲线缓存都必须仍然有效。
         super::smart_polish::verify_media(project)?;
         super::smart_polish::verify_media(&candidate)?;
+        super::editorial::validate(project,&candidate)?;
+        if let [EditOp::SmartPolish{plan}]=draft.ops.as_slice(){
+            candidate.workspace.edits.gaps=plan.gaps.clone();
+            candidate.workspace.edits.reviewed=Some(super::editorial::picture_key(&candidate)?);
+            candidate.workspace.edits.decisions.insert(draft.draft_id.clone(),serde_json::json!({"edit_draft_id":draft.draft_id,"evidence":plan.evidence}));
+        }
     }
     // 仅翻转本草案显式解决的 open 批注，不快照 review_notes 本体，防止撤销剪辑抹掉用户新批注。
     let mut addressed_ids: Vec<String> = Vec::new();
@@ -220,11 +252,14 @@ pub fn apply_draft_with_options(
                 note.status = "addressed".to_string();
                 note.resolved_by_draft_id = Some(draft.draft_id.clone());
                 note.updated_at = now.clone();
+                note.update_seq+=1;
+                note.verification=None;
                 addressed_ids.push(note.note_id.clone());
             }
         }
     }
     if let Some(snapshot) = candidate.undo_stack.last_mut() {
+        snapshot.addressed_versions=candidate.review_notes.iter().filter(|n|addressed_ids.contains(&n.note_id)).map(|n|(n.note_id.clone(),n.update_seq)).collect();
         snapshot.addressed_note_ids = addressed_ids;
     }
     candidate.revision = candidate.revision.saturating_add(1);
@@ -234,6 +269,10 @@ pub fn apply_draft_with_options(
     candidate.touch();
 
     let applied = candidate.pending_drafts[idx].clone();
+    super::review::record(project,&mut candidate,&applied,&applied.draft_id);
+    if let (Some(snap),Some(d))=(candidate.undo_stack.last_mut(),candidate.workspace.decisions.last()){
+        snap.review_delta=Some(super::review::ReviewDelta::applied(d));
+    }
     *project = candidate;
     Ok(applied)
 }
@@ -261,6 +300,9 @@ pub fn undo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
     redo_snap.polish_draft_id = snap.polish_draft_id.clone();
     redo_snap.applied_draft_id = snap.applied_draft_id.clone();
     redo_snap.addressed_note_ids = snap.addressed_note_ids.clone();
+    if snap.source_state.is_some(){redo_snap.source_state=Some(super::workspace::SourceState::capture(project));}
+    redo_snap.addressed_versions=snap.addressed_versions.clone();
+    redo_snap.review_delta=snap.review_delta.as_ref().map(|d|d.restore(project));
     project.redo_stack.push(redo_snap);
     if project.redo_stack.len() > crate::editor_core::model::MAX_UNDO_STACK {
         let excess = project.redo_stack.len() - crate::editor_core::model::MAX_UNDO_STACK;
@@ -271,7 +313,11 @@ pub fn undo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
         let now = now_iso();
         let ids: HashSet<&str> = snap.addressed_note_ids.iter().map(String::as_str).collect();
         for note in project.review_notes.iter_mut() {
-            if ids.contains(note.note_id.as_str()) && note.status == "addressed" {
+            if ids.contains(note.note_id.as_str()) && note.status == "addressed" && note.resolved_by_draft_id==snap.applied_draft_id
+                && snap.addressed_versions.get(&note.note_id).is_none_or(|seq|*seq==note.update_seq){
+                note.update_seq+=1;
+                note.verification=None;
+                if let Some(s)=project.redo_stack.last_mut(){s.addressed_versions.insert(note.note_id.clone(),note.update_seq);}
                 note.status = "open".to_string();
                 note.resolved_by_draft_id = None;
                 note.updated_at = now.clone();
@@ -292,6 +338,9 @@ pub fn redo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
     undo_snap.polish_draft_id = snap.polish_draft_id.clone();
     undo_snap.applied_draft_id = snap.applied_draft_id.clone();
     undo_snap.addressed_note_ids = snap.addressed_note_ids.clone();
+    if snap.source_state.is_some(){undo_snap.source_state=Some(super::workspace::SourceState::capture(project));}
+    undo_snap.addressed_versions=snap.addressed_versions.clone();
+    undo_snap.review_delta=snap.review_delta.as_ref().map(|d|d.restore(project));
     project.undo_stack.push(undo_snap);
     if project.undo_stack.len() > crate::editor_core::model::MAX_UNDO_STACK {
         let excess = project.undo_stack.len() - crate::editor_core::model::MAX_UNDO_STACK;
@@ -300,12 +349,23 @@ pub fn redo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
     if !snap.addressed_note_ids.is_empty() {
         let now = now_iso();
         let draft_id = snap.applied_draft_id.clone();
+        let mut restored = Vec::new();
         let ids: HashSet<&str> = snap.addressed_note_ids.iter().map(String::as_str).collect();
         for note in project.review_notes.iter_mut() {
-            if ids.contains(note.note_id.as_str()) && note.status == "open" {
+            if ids.contains(note.note_id.as_str()) && note.status == "open"
+                && snap.addressed_versions.get(&note.note_id).is_none_or(|seq|*seq==note.update_seq){
+                note.update_seq+=1;
+                note.verification=None;
+                if let Some(s)=project.undo_stack.last_mut(){s.addressed_versions.insert(note.note_id.clone(),note.update_seq);}
                 note.status = "addressed".to_string();
                 note.resolved_by_draft_id = draft_id.clone();
                 note.updated_at = now.clone();
+                restored.push((note.note_id.clone(), note.update_seq));
+            }
+        }
+        if let Some(draft) = draft_id {
+            for (id, seq) in restored {
+                super::review::advance_resolution(project, &draft, &id, seq.saturating_sub(2), seq);
             }
         }
     }
@@ -325,6 +385,10 @@ pub fn redo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
 }
 
 fn restore_snapshot(project: &mut ProjectFile, snap: crate::editor_core::model::ProjectSnapshot) {
+    if let Some(source)=snap.source_state{source.restore(project);}
+    project.main_track_magnet=snap.main_track_magnet;
+    project.workspace.edits=snap.edits;project.workspace.sound_style=snap.sound_style;
+    project.workspace.guidance.restore(snap.guidance);
     project.tracks = snap.tracks;
     if let Some(timing) = snap.timing {
         project.findings = timing.findings;
@@ -371,6 +435,10 @@ pub fn apply_direct_ops(
     let mut candidate = project.clone();
     push_snapshot(&mut candidate, summary);
     let warnings = execute_ops(&mut candidate, &ops)?;
+    super::dialogue_finish::remap(project,&mut candidate)?;
+    super::editorial::guard_locked(project,&candidate)?;
+    super::templates::enforce(project,&candidate)?;
+    super::model::check_project_capacity(&candidate)?;
     candidate.revision = candidate.revision.saturating_add(1);
     candidate.touch();
     *project = candidate;
@@ -419,14 +487,95 @@ pub fn sanitize_gain_points(
     Ok(out)
 }
 
+/// 自动去废复用工程保护；显式手动编辑仍由各自的事务校验。
+pub(super) fn can_auto_remove(p: &ProjectFile, start: u64, end: u64) -> bool {
+    if end <= start || super::editorial::protects(p, start, end) {
+        return false;
+    }
+    let Some(main) = p.primary_video_track() else {
+        return false;
+    };
+    if main.locked
+        || main
+            .clips
+            .iter()
+            .any(|c| c.end_ms() > start && c.start_ms < end && super::picture::frozen(p, c))
+    {
+        return false;
+    }
+    // 删除会波及后续对象。仅在存在锁定内容时复用实际事务校验，
+    // 让独立对白、绝对时间标记和未受影响的锁定轨仍可保留。
+    if p.tracks
+        .iter()
+        .any(|t| t.locked || t.clips.iter().any(|c| c.locked))
+        || p.audio_tracks.iter().any(|t| t.locked)
+        || p.audio_clips.iter().any(|c| c.locked)
+        || p.score_plan
+            .as_ref()
+            .is_some_and(|s| s.cues.iter().any(|c| c.locked))
+        || !p.workspace.sound_style.manual.is_empty()
+    {
+        let mut next = p.clone();
+        return apply_delete_range(&mut next, start, end)
+            .and_then(|_| super::words::reanchor_linked_items(&mut next))
+            .and_then(|_| super::editorial::guard_locked(p, &next))
+            .and_then(|_| super::templates::enforce(p, &next))
+            .is_ok();
+    }
+    true
+}
+
+/// 黑场检测的结束点可能落在末帧起点。整批删除只剩一帧或空轨时须交由人工确认。
+pub(super) fn guard_auto_findings(p: &ProjectFile, findings: &mut [AuditFinding]) {
+    let speech = speech_protected_spans(p);
+    let review_only = |f: &mut AuditFinding| {
+        f.safe_to_trim = false;
+        f.suggested_action = "review_only".into();
+    };
+    for f in findings.iter_mut().filter(|f| f.safe_to_trim) {
+        if f.in_speech
+            || speech
+                .iter()
+                .any(|&(a, b)| ranges_overlap(f.start_ms, f.end_ms, a, b))
+            || !can_auto_remove(p, f.start_ms, f.end_ms)
+        {
+            review_only(f);
+        }
+    }
+    let spans = merge_intervals(
+        findings
+            .iter()
+            .filter(|f| f.safe_to_trim)
+            .map(|f| (f.start_ms, f.end_ms))
+            .collect(),
+    );
+    if spans.is_empty() {
+        return;
+    }
+    let (num, den) = super::time_map::project_rate(p);
+    let mut remaining = 0u64;
+    if let Some(track) = p.primary_video_track() {
+        for c in &track.clips {
+            let mut len = c.duration_ms;
+            for &(a, b) in &spans {
+                len = len.saturating_sub(b.min(c.end_ms()).saturating_sub(a.max(c.start_ms)));
+            }
+            remaining = remaining.saturating_add(len);
+            if super::time_map::tick_at(remaining, num, den).is_some_and(|n| n > 1) {
+                return;
+            }
+        }
+    }
+    for f in findings.iter_mut().filter(|f| f.safe_to_trim) {
+        review_only(f);
+    }
+}
+
 /// Build a safe pending draft from deterministic findings that do NOT touch speech.
 pub fn build_auto_clean_draft(project: &mut ProjectFile) -> Result<Option<EditDraft>, EditorError> {
-    let safe_findings: Vec<AuditFinding> = project
-        .findings
-        .iter()
-        .filter(|f| f.safe_to_trim && !f.in_speech && f.end_ms > f.start_ms)
-        .cloned()
-        .collect();
+    let mut safe_findings = project.findings.clone();
+    guard_auto_findings(project, &mut safe_findings);
+    safe_findings.retain(|f| f.safe_to_trim && !f.in_speech);
     if safe_findings.is_empty() {
         return Ok(None);
     }
@@ -441,7 +590,15 @@ pub fn build_auto_clean_draft(project: &mut ProjectFile) -> Result<Option<EditDr
         })
         .collect();
 
-    let total_trim_ms: u64 = safe_findings.iter().map(|f| f.end_ms - f.start_ms).sum();
+    let total_trim_ms: u64 = merge_intervals(
+        safe_findings
+            .iter()
+            .map(|f| (f.start_ms, f.end_ms))
+            .collect(),
+    )
+    .into_iter()
+    .map(|(a, b)| b - a)
+    .sum();
     let summary = format!(
         "程序去废草案：安全清理 {} 处非人声废段（共 {:.2} 秒）",
         safe_findings.len(),
@@ -461,6 +618,7 @@ pub fn build_auto_clean_draft(project: &mut ProjectFile) -> Result<Option<EditDr
 /// Execute a batch of operations on `project` atomically in base-revision coordinate space.
 pub(crate) fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<Vec<String>, EditorError> {
     if let [EditOp::SmartPolish { plan }] = ops {
+        super::smart_polish::verify_plan_inputs(project,plan)?;
         return super::speed_apply::apply(project, plan);
     }
     let mut warnings = Vec::new();
@@ -494,7 +652,7 @@ pub(crate) fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<V
 
     // Apply non-delete operations first so timestamps match base_revision before ripple deletes.
     for op in other_ops {
-        apply_non_delete_op(project, op, &mut warnings)?;
+        apply_non_delete_op(project, op, &mut warnings,false)?;
     }
 
     // Validate speech protection against base timeline before merging & executing cuts.
@@ -503,6 +661,9 @@ pub(crate) fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<V
             || project.findings.iter().any(|f| {
                 f.in_speech && ranges_overlap(*start_ms, *end_ms, f.start_ms, f.end_ms)
             });
+        if touches_speech&&*force&&(delete_ranges.len()!=1||ops.len()!=1){
+            return Err(EditorError::speech_protected("对白删除须单独试听、核对原词，不支持批量或混合强制裁剪"))
+        }
         if touches_speech && !force {
             return Err(EditorError::speech_protected(format!(
                 "区间 {start_ms}-{end_ms}ms（{reason}）跨越人声或对白保护区，已拒绝自动裁剪"
@@ -524,17 +685,27 @@ pub(crate) fn execute_ops(project: &mut ProjectFile, ops: &[EditOp]) -> Result<V
         );
         // Apply from latest timestamp back to earliest so earlier timestamps stay valid.
         for (start_ms, end_ms) in merged.into_iter().rev() {
+            let base=project.clone();
             apply_delete_range(project, start_ms, end_ms)?;
+            super::words::preserve(&base,project);
         }
     }
 
+    super::words::reanchor_linked_items(project)?;
     Ok(warnings)
+}
+
+/// 插入定格时切点已对齐视频帧。保留既有 40 ms 最小可编辑长度和全部锁定、对白保护。
+pub(super) fn split_for_hold(p:&mut ProjectFile,id:&str,at_ms:u64)->Result<(),EditorError>{
+    apply_non_delete_op(p,&EditOp::SplitClip{clip_id:id.into(),at_ms},&mut Vec::new(),true)?;
+    super::words::reanchor_linked_items(p)
 }
 
 fn apply_non_delete_op(
     project: &mut ProjectFile,
     op: &EditOp,
     warnings: &mut Vec<String>,
+    for_hold:bool,
 ) -> Result<(), EditorError> {
     match op {
         EditOp::SmartPolish { .. } => return Err(EditorError::invalid_input("精剪方案须独立采纳")),
@@ -568,6 +739,9 @@ fn apply_non_delete_op(
             super::trim::trim_main(project, clip_id, *new_start_ms, *new_source_in_ms, *new_duration_ms)?;
         }
         EditOp::SplitClip { clip_id, at_ms } => {
+            if project.workspace.edits.protected.iter().any(|e|e.clip_id==*clip_id&&e.start_ms<*at_ms&&*at_ms<e.end_ms){
+                return Err(EditorError::speech_protected("不能拆分必保事件"))
+            }
             let mut existing_ids: HashSet<String> = project
                 .tracks
                 .iter()
@@ -586,8 +760,9 @@ fn apply_non_delete_op(
                         "目标片段 {clip_id} 或所在轨道已锁定，无法分割"
                     )));
                 }
-                if *at_ms <= clip.start_ms.saturating_add(100)
-                    || at_ms.saturating_add(100) >= clip.end_ms()
+                let minimum=if for_hold{40}else{101};
+                if *at_ms < clip.start_ms.saturating_add(minimum)
+                    || at_ms.saturating_add(minimum) > clip.end_ms()
                 {
                     return Err(EditorError::invalid_input("分割点需距离片段首尾至少 0.1 秒"));
                 }
@@ -621,6 +796,10 @@ fn apply_non_delete_op(
                     clip.duration_ms,
                     right_dur,
                 );
+                if left_dur<clip.fade_in_ms||right_dur<clip.fade_out_ms{
+                    return Err(EditorError::invalid_input("分割点位于淡化区间内，请先缩短淡化"))
+                }
+                track.clips[idx].fade_out_ms=0;
                 track.clips[idx].duration_ms = left_dur;
                 track.clips[idx].visual_effect = left_ve;
                 track.clips[idx].flashback_spans = left_spans;
@@ -636,7 +815,7 @@ fn apply_non_delete_op(
                     volume: clip.volume,
                     muted: clip.muted,
                     locked: false,
-                    fade_in_ms: clip.fade_in_ms,
+                    fade_in_ms: 0,
                     fade_out_ms: clip.fade_out_ms,
                     flip_horizontal: clip.flip_horizontal,
                     rotation: clip.rotation,
@@ -644,7 +823,7 @@ fn apply_non_delete_op(
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: right_ve,
-                    flashback_spans: right_spans,
+                    flashback_spans: right_spans, reverse: clip.reverse,
                 };
                 let right_starts_fb = super::model::clip_starts_in_flashback(&right);
                 if left_ends_fb && !right_starts_fb && left_dur.min(right_dur) >= 1200 {
@@ -662,6 +841,11 @@ fn apply_non_delete_op(
                 return Err(EditorError::not_found(format!("未找到片段: {clip_id}")));
             }
             if let Some(right_id) = remapped_primary_right {
+                super::editorial::remap_links(project,&[(clip_id,0,*at_ms,clip_id),(clip_id,*at_ms,u64::MAX,&right_id)])?;
+                super::words::inherit(project,clip_id,&right_id);
+                for e in &mut project.workspace.edits.protected{
+                    if e.clip_id==*clip_id&&e.start_ms>=*at_ms{e.clip_id=right_id.clone()}
+                }
                 for tj in &mut project.time_jumps {
                     if tj.after_clip_id == *clip_id {
                         tj.after_clip_id = right_id.clone();
@@ -686,6 +870,7 @@ fn apply_non_delete_op(
                     stable_uuid(&project.project_id, &format!("sub:{start_ms}:{end_ms}:{text}"))
                 });
             let mut new_cue = SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: id.clone(),
                 start_ms: *start_ms,
                 end_ms: *end_ms,
@@ -696,6 +881,7 @@ fn apply_non_delete_op(
             };
             if let Some(existing) = project.subtitles.iter_mut().find(|c| c.cue_id == id) {
                 new_cue.speaker = existing.speaker.clone();
+                new_cue.avoid_margin_bp=existing.avoid_margin_bp;
                 *existing = new_cue;
             } else {
                 project.subtitles.push(new_cue);
@@ -730,7 +916,7 @@ fn apply_non_delete_op(
             cue.typo_hint = None;
             // Synchronize any overlay referencing the exact old subtitle text within the cue range.
             for ov in &mut project.overlays {
-                if ov.text == old_text && ranges_overlap(ov.start_ms, ov.end_ms, cue.start_ms, cue.end_ms) {
+                if ov.word_anchor.is_none() && ov.text == old_text && ranges_overlap(ov.start_ms, ov.end_ms, cue.start_ms, cue.end_ms) {
                     ov.text = cue.text.clone();
                 }
             }
@@ -780,6 +966,7 @@ fn apply_non_delete_op(
             let preset = style_preset.clone().unwrap_or_default();
             let (default_fg, default_bg) = preset_colors(&preset);
             let mut item = OverlayItem {
+                word_anchor: None,
                 design,
                 overlay_id: id.clone(),
                 slot_type: slot_type.clone().unwrap_or_else(|| "callout_badge".to_string()),
@@ -798,12 +985,21 @@ fn apply_non_delete_op(
                 item.bg_color = cfg.palette.bg_color;
             }
             if let Some(existing) = project.overlays.iter_mut().find(|o| o.overlay_id == id) {
+                item.word_anchor=existing.word_anchor.clone();
                 *existing = item;
                 project.overlays.sort_by_key(|o| o.start_ms);
             } else {
                 project.overlays.push(item);
                 project.overlays.sort_by_key(|o| o.start_ms);
             }
+        }
+        EditOp::MoveOverlay { overlay_id, anchor } => {
+            if project.tracks.iter().any(|t|t.locked && (t.kind=="overlay"||t.track_id=="t1")){
+                return Err(EditorError::locked_target("包装轨已锁定"))
+            }
+            let item=project.overlays.iter_mut().find(|o|o.overlay_id==*overlay_id)
+                .ok_or_else(||EditorError::not_found("请重新选择包装"))?;
+            item.anchor=*anchor;
         }
         EditOp::RemoveOverlay { overlay_id } => {
             let before = project.overlays.len();
@@ -857,6 +1053,7 @@ fn apply_non_delete_op(
             }
             let dur = duration_ms.unwrap_or(1000).max(40);
             let clip = AudioClip {
+                word_anchor: None,
                 clip_id: id.clone(),
                 track_id: track_id.clone(),
                 label: if label.trim().is_empty() {
@@ -883,6 +1080,8 @@ fn apply_non_delete_op(
                 waveform_peaks: Vec::new(),
             };
             if let Some(existing) = project.audio_clips.iter_mut().find(|c| c.clip_id == id) {
+                let mut clip=clip;
+                if existing.path==clip.path{clip.word_anchor=existing.word_anchor.clone();}
                 *existing = clip;
             } else {
                 project.audio_clips.push(clip);
@@ -1101,11 +1300,113 @@ pub fn preset_colors(preset: &str) -> (&'static str, &'static str) {
     }
 }
 
+// 对白与分离声轨的删除必须在原声源上也去掉同一区间。仅缩短时长会播出被删内容并截断尾音。
+pub(super) fn ripple_audio(project: &mut ProjectFile, s: u64, e: u64) -> Result<(), EditorError> {
+    let mut out = vec![];
+    for clip in std::mem::take(&mut project.audio_clips) {
+        let start = clip.start_ms;
+        let end = clip.end_ms();
+        let key = format!("audio:{}", clip.clip_id);
+        let link = project.workspace.edits.links.get(&key).cloned();
+        if end <= s || clip.word_anchor.is_some() || link.as_deref() == Some("independent") {
+            out.push(clip);
+            continue;
+        }
+        if start >= e {
+            let mut shifted = clip;
+            shifted.start_ms -= e - s;
+            out.push(shifted);
+            continue;
+        }
+        let mut windows = Vec::new();
+        if start < s
+            && end > e
+            && matches!(clip.track_id.as_str(), "a3" | "a4")
+            && clip.stem_origin.as_deref() != Some("separated")
+        {
+            // 跨镜音乐床保持源连续，尾部收短。
+            windows.push((start, end - (e - s), start));
+        } else {
+            if start < s {
+                windows.push((start, s, start))
+            }
+            if end > e {
+                windows.push((e, end, s))
+            }
+        }
+        if windows.is_empty() {
+            project.workspace.edits.links.remove(&key);
+        }
+        for (index, (a, b, position)) in windows.into_iter().enumerate() {
+            let mut part = clip.clone();
+            let (left, right) = (a - start, b - start);
+            let length = right - left;
+            if index != 0 {
+                part.clip_id = stable_uuid(
+                    &project.project_id,
+                    &format!("ripple:{}:{}:{a}:{b}", project.revision, clip.clip_id),
+                );
+                super::words::inherit(project, &clip.clip_id, &part.clip_id);
+                if let Some(owner) = &link {
+                    project
+                        .workspace
+                        .edits
+                        .links
+                        .insert(format!("audio:{}", part.clip_id), owner.clone());
+                }
+            }
+            part.start_ms = position;
+            part.duration_ms = length;
+            part.source_in_ms = clip
+                .source_in_ms
+                .saturating_add((left as f64 * clip.speed).round() as u64);
+            part.fade_in_ms = clip.fade_in_ms.saturating_sub(left).min(length);
+            part.fade_out_ms = clip
+                .fade_out_ms
+                .saturating_sub(clip.duration_ms - right)
+                .min(length - part.fade_in_ms);
+            if !clip.gain_points.is_empty() {
+                let mut points = Vec::new();
+                let gain = |t| GainPoint {
+                    time_ms: t - left,
+                    level: super::automix::eval_gain_points_at(&clip.gain_points, t),
+                };
+                if left > 0 {
+                    points.push(gain(left))
+                }
+                for pt in &clip.gain_points {
+                    if (pt.time_ms > left || left == 0)
+                        && (pt.time_ms < right || right == clip.duration_ms)
+                    {
+                        points.push(GainPoint {
+                            time_ms: pt.time_ms - left,
+                            level: pt.level,
+                        });
+                    }
+                }
+                if right < clip.duration_ms {
+                    points.push(gain(right))
+                }
+                if points.len() > MAX_GAIN_POINTS {
+                    return Err(EditorError::invalid_input(
+                        "切分后增益点超出上限，请先调整包络",
+                    ));
+                }
+                part.gain_points = points;
+            }
+            out.push(part);
+        }
+    }
+    project.audio_clips = out;
+    Ok(())
+}
+
 fn apply_delete_range(
     project: &mut ProjectFile,
     del_start: u64,
     del_end: u64,
 ) -> Result<(), EditorError> {
+    if super::editorial::protects(project,del_start,del_end){return Err(EditorError::speech_protected("不能删除必保事件"))}
     let del_len = del_end.saturating_sub(del_start);
     if del_len == 0 {
         return Ok(());
@@ -1120,6 +1421,7 @@ fn apply_delete_range(
     let mut primary_clip_remap: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     let mut primary_last_clip_id: Option<String> = None;
+    let mut split_owners=Vec::new();
     let primary_track_idx = project
         .tracks
         .iter()
@@ -1188,6 +1490,8 @@ fn apply_delete_range(
                 let (l_ve, l_spans) =
                     super::model::slice_flashback_spans(&clip, 0, left_dur, left_dur);
                 left.duration_ms = left_dur;
+                left.fade_in_ms=left.fade_in_ms.min(left_dur);
+                left.fade_out_ms=0;
                 left.visual_effect = l_ve;
                 left.flashback_spans = l_spans;
 
@@ -1198,7 +1502,12 @@ fn apply_delete_range(
                     right_id = format!("{}_r{}", clip.clip_id, seq);
                 }
                 existing_ids.insert(right_id.clone());
-
+                if is_primary{
+                    split_owners.push((clip.clip_id.clone(),right_id.clone(),left_dur>=40,right_dur>=40));
+                    let map=&mut project.workspace.guidance.parents;
+                    let parent=map.get(&clip.clip_id).cloned().unwrap_or_else(||clip.clip_id.clone());
+                    map.insert(right_id.clone(),parent);
+                }
                 let right_src_advance = (((del_end - cs) as f64) * clip.speed.max(0.1)).round() as u64;
                 let (r_ve, r_spans) = super::model::slice_flashback_spans(
                     &clip,
@@ -1217,15 +1526,15 @@ fn apply_delete_range(
                     volume: clip.volume,
                     muted: clip.muted,
                     locked: false,
-                    fade_in_ms: clip.fade_in_ms,
-                    fade_out_ms: clip.fade_out_ms,
+                    fade_in_ms: 0,
+                    fade_out_ms: clip.fade_out_ms.min(right_dur),
                     flip_horizontal: clip.flip_horizontal,
                     rotation: clip.rotation,
                     cloud_ref: clip.cloud_ref.clone(),
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: r_ve,
-                    flashback_spans: r_spans,
+                    flashback_spans: r_spans, reverse: clip.reverse,
                 };
                 if left.duration_ms >= 40 {
                     next_clips.push(left);
@@ -1313,46 +1622,29 @@ fn apply_delete_range(
         );
     }
 
-    // Ripple/clip subtitles, overlays, and remaining audit findings.
-    project.subtitles = ripple_timed_items(
-        &project.subtitles,
-        del_start,
-        del_end,
-        |c| (c.start_ms, c.end_ms),
-        |c, ns, ne| SubtitleCue {
-            start_ms: ns,
-            end_ms: ne,
-            ..c.clone()
-        },
+    // 独立配对保持绝对时间，避免剪画面时再次移动独立对白、包装和标记。
+    let independent=super::editorial::independent_cues(project);
+    let links=&project.workspace.edits.links;
+    let fixed=|kind:&str,id:&str|links.get(&format!("{kind}:{id}")).is_some_and(|s|s=="independent");
+    project.subtitles = ripple_linked_items(
+        &project.subtitles,del_start,del_end,
+        |c| independent.contains(&c.cue_id),
+        |c| (c.start_ms,c.end_ms),
+        |c, start_ms, end_ms| SubtitleCue {start_ms,end_ms,..c.clone()},
     );
-    project.overlays = ripple_timed_items(
-        &project.overlays,
-        del_start,
-        del_end,
-        |o| (o.start_ms, o.end_ms),
-        |o, ns, ne| OverlayItem {
-            start_ms: ns,
-            end_ms: ne,
-            ..o.clone()
-        },
+    project.overlays = ripple_linked_items(
+        &project.overlays,del_start,del_end,
+        |o| fixed("overlay",&o.overlay_id),
+        |o| (o.start_ms,o.end_ms),
+        |o, start_ms, end_ms| OverlayItem {start_ms,end_ms,..o.clone()},
     );
-    project.audio_clips = ripple_timed_items(
-        &project.audio_clips,
-        del_start,
-        del_end,
-        |c| (c.start_ms, c.end_ms()),
-        |c, ns, ne| {
-            let mut next = c.clone();
-            if c.start_ms < del_end && c.end_ms() > del_end && c.start_ms >= del_start {
-                let cut_head = del_end - c.start_ms;
-                let src_adv = ((cut_head as f64) * c.speed.max(0.1)).round() as u64;
-                next.source_in_ms = c.source_in_ms.saturating_add(src_adv);
-            }
-            next.start_ms = ns;
-            next.duration_ms = ne.saturating_sub(ns).max(1);
-            next
-        },
-    );
+    ripple_audio(project,del_start,del_end)?;
+    for (left,right,keep_left,keep_right) in &split_owners{
+        if *keep_right{
+            let cut=if *keep_left{del_start}else{0};
+            super::editorial::remap_links(project,&[(left,0,cut,left),(left,cut,u64::MAX,right)])?;
+        }
+    }
     project.findings = ripple_timed_items(
         &project.findings,
         del_start,
@@ -1368,6 +1660,9 @@ fn apply_delete_range(
         .markers
         .iter()
         .filter_map(|m| {
+            if project.workspace.edits.links.get(&format!("marker:{}",m.marker_id)).is_some_and(|v|v=="independent"){
+                return Some(m.clone())
+            }
             if m.at_ms >= del_start && m.at_ms < del_end {
                 None
             } else if m.at_ms >= del_end {
@@ -1455,6 +1750,12 @@ fn apply_delete_range(
             sp.source_key = key;
         }
     }
+    for e in &mut project.workspace.edits.protected{
+        if e.start_ms>=del_end{
+            e.start_ms-=del_len;e.end_ms-=del_len;
+            if let Some(c)=project.tracks.iter().find(|t|t.track_id=="v1").and_then(|t|t.clips.iter().find(|c|c.start_ms<=e.start_ms&&e.end_ms<=c.end_ms())){e.clip_id=c.clip_id.clone()}
+        }
+    }
     Ok(())
 }
 
@@ -1465,11 +1766,22 @@ pub(super) fn ripple_timed_items<T>(
     bounds: impl Fn(&T) -> (u64, u64),
     rebuild: impl Fn(&T, u64, u64) -> T,
 ) -> Vec<T> {
+    ripple_linked_items(items, del_start, del_end, |_| false, bounds, rebuild)
+}
+
+fn ripple_linked_items<T>(
+    items: &[T],
+    del_start: u64,
+    del_end: u64,
+    fixed: impl Fn(&T) -> bool,
+    bounds: impl Fn(&T) -> (u64, u64),
+    rebuild: impl Fn(&T, u64, u64) -> T,
+) -> Vec<T> {
     let del_len = del_end - del_start;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let (s, e) = bounds(item);
-        if e <= del_start {
+        if fixed(item) || e <= del_start {
             out.push(rebuild(item, s, e));
         } else if s >= del_end {
             out.push(rebuild(item, s - del_len, e - del_len));
@@ -1509,6 +1821,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 2048,
                 sha256_prefix: "deadbeef".into(),
+                source_clock: None,
                 preview: None,
             },
         )
@@ -1593,6 +1906,7 @@ mod tests {
     fn locked_track_and_speech_protection_reject_cuts() {
         let mut proj = sample_project();
         proj.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 1000,
             end_ms: 2500,
@@ -2081,6 +2395,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "m2".into(),
+                source_clock: None,
                 preview: None,
             }],
         )
@@ -2171,7 +2486,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         });
         proj.time_jumps.push(TimeJumpInsert {
             insert_id: "tj_s".into(),
@@ -2241,6 +2556,7 @@ mod tests {
         let mut proj = sample_project();
         let base_rev = proj.revision;
         proj.review_notes.push(ReviewNote {
+                update_seq: 1, region: None, verification: None,
             note_id: "n1".into(),
             created_revision: base_rev,
             target_type: "range".into(),
@@ -2275,6 +2591,7 @@ mod tests {
 
         // 应用后再新增一条批注，撤销和重做都不应丢失这条新批注。
         proj.review_notes.push(ReviewNote {
+                update_seq: 1, region: None, verification: None,
             note_id: "n2".into(),
             created_revision: proj.revision,
             target_type: "range".into(),
@@ -2312,6 +2629,7 @@ mod tests {
     fn upsert_subtitle_preserves_existing_speaker_attribution() {
         let mut proj = sample_project();
         proj.subtitles = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "cue_1".into(),
             start_ms: 500,
             end_ms: 1_500,
@@ -2420,16 +2738,18 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "m2".into(),
+                source_clock: None,
                 preview: None,
             }],
         )
         .unwrap();
         let c0 = proj.tracks[0].clips[0].clip_id.clone();
         proj.subtitles = vec![
-            SubtitleCue { cue_id: "s0".into(), start_ms: 500, end_ms: 1_500, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
-            SubtitleCue { cue_id: "s1".into(), start_ms: 3_500, end_ms: 4_500, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "s0".into(), start_ms: 500, end_ms: 1_500, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "s1".into(), start_ms: 3_500, end_ms: 4_500, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
         ];
         proj.overlays = vec![OverlayItem {
+            word_anchor: None,
             overlay_id: "ov0".into(),
             slot_type: "character_intro".into(),
             start_ms: 200,
@@ -2442,6 +2762,7 @@ mod tests {
             bg_color: "#00000088".into(),
         }];
         proj.audio_clips = vec![AudioClip {
+            word_anchor: None,
             clip_id: "dub0".into(),
             track_id: "a2".into(),
             label: "配音0".into(),

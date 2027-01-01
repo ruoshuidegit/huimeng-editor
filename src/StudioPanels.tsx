@@ -2,7 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } 
 import { bindTimelineGestures } from "./timelineViewport";
 import { Icon } from "./EditorIcon";
 import type { EditorBootstrap, LeftTab, ProjectFile, TrackClip } from "./LocalEditor";
-import { Scene } from "./StyleGallery";
+import { Scene } from "./StyleScene";
 import { Artwork, sampleCard } from "./TimelineStyle";
 import catalog from "./timelineStyles.json";
 import { baseName, buildMediaUrl, formatBytes, formatClock } from "./editorTools";
@@ -91,11 +91,12 @@ export const ClipBin = memo(function ClipBin({ project, clips, bootstrap, curren
   );
 });
 
-export const ProjectOverview = memo(function ProjectOverview({ project, duration, videoCount, onTab }: {
+export const ProjectOverview = memo(function ProjectOverview({ project, duration, videoCount, onTab, onOpenGallery }: {
   project: ProjectFile;
   duration: number;
   videoCount: number;
   onTab: (tab: LeftTab) => void;
+  onOpenGallery?: () => void;
 }) {
   const code = project.packaging.pack_code;
   const pack = catalog.packs[code];
@@ -121,9 +122,12 @@ export const ProjectOverview = memo(function ProjectOverview({ project, duration
     {pack && <section>
       <div className="hm-section-head-row">
         <h3>工程主题</h3>
-        <button type="button" className="hm-link-btn" onClick={() => onTab("overlay")}>调整样式</button>
+        <div style={{ display: "inline-flex", gap: 8 }}>
+          {onOpenGallery && <button type="button" className="hm-link-btn" onClick={onOpenGallery}>样式库</button>}
+          <button type="button" className="hm-link-btn" onClick={() => onTab("overlay")}>调整样式</button>
+        </div>
       </div>
-      <button type="button" className="hm-overview-theme" title="调整工程包装样式" onClick={() => onTab("overlay")}>
+      <button type="button" className="hm-overview-theme" title="打开剪辑样式库浏览全部主题" onClick={() => onOpenGallery ? onOpenGallery() : onTab("overlay")}>
         <Scene code={code} small />
         <Artwork fit frame={{ ...project, width: 1280, height: 720 }} item={{
           ...sampleCard(code, "chapter_card"), text: pack.name, design: { fields: {}, theme_overrides: {} },

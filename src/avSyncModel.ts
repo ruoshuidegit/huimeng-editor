@@ -239,3 +239,23 @@ export function watchExport({ name, busy, find, found, failed }: Watch) {
   schedule();
   return finish;
 }
+
+export interface SavedCheck {
+  artifact_id?: string;
+  output_path?: string;
+  status?: string;
+  av_passed?: boolean | null;
+  report?: SyncReport;
+  missing_report?: boolean;
+}
+
+// 用户打开旧工程时只读回已核验的同一成片。没有明细的历史回执不能凭空补出帧数。
+export function restoreCheck(saved: SavedCheck, artifactId: string) {
+  if (!saved || saved.status === "stale" || saved.artifact_id !== artifactId || !saved.output_path || !validMovie(saved.output_path)) return null;
+  const report = saved.missing_report ? undefined : saved.report;
+  if (report && (report.video_path !== saved.output_path || report.reference_kind !== "project")) return null;
+  const history = saved.missing_report ? "逐镜明细已丢失或损坏，请重新检测。" :
+    report ? "" : saved.av_passed === true ? "上次音画检查通过，旧版未保存逐镜明细，请重新检测后再签收。" :
+    saved.av_passed === false ? "上次音画检查未通过，请重新检测。" : "这份成片尚无逐镜检查结论。";
+  return {video:saved.output_path, report, history, passed: !saved.missing_report && saved.av_passed === true};
+}

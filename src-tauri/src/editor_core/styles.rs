@@ -135,6 +135,16 @@ pub(super) fn config(code: &str) -> Result<Arc<Config>, EditorError> {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overrides {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub outline:Option<f32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub shadow:Option<f32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub enter_ms:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub exit_ms:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub emphasis_color:Option<String>,
     pub primary_color: Option<String>,
     pub secondary_color: Option<String>,
     pub accent_color: Option<String>,
@@ -152,7 +162,12 @@ pub struct Overrides {
 
 impl Overrides {
     fn validate(&self) -> Result<(), EditorError> {
+        if [self.outline,self.shadow].into_iter().flatten().any(|v|!(0.0..=6.).contains(&v))||
+            [self.enter_ms,self.exit_ms].into_iter().flatten().any(|v|!(1..=2000).contains(&v)){
+            return Err(EditorError::invalid_input("描边、阴影或入退场时长越界"))
+        }
         for color in [
+            &self.emphasis_color,
             &self.primary_color,
             &self.secondary_color,
             &self.accent_color,
@@ -230,6 +245,12 @@ impl Overrides {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Packaging {
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    pub cue_styles:BTreeMap<String,Overrides>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub subtitle_outline:Option<f32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub subtitle_shadow:Option<f32>,
     pub pack_code: String,
     pub theme_overrides: Overrides,
     pub subtitle_enabled: bool,
@@ -244,6 +265,7 @@ pub struct Packaging {
 impl Default for Packaging {
     fn default() -> Self {
         Self {
+            cue_styles:BTreeMap::new(),subtitle_outline:None,subtitle_shadow:None,
             pack_code: catalog().default.clone(),
             theme_overrides: Overrides::default(),
             subtitle_enabled: true,
@@ -281,6 +303,9 @@ pub fn luminance(hex: &str) -> f32 {
 impl Packaging {
     pub fn validate(&self) -> Result<(), EditorError> {
         config(&self.pack_code)?;
+        if [self.subtitle_outline,self.subtitle_shadow].into_iter().flatten().any(|v|!(0.0..=6.).contains(&v)){
+            return Err(EditorError::invalid_input("字幕描边或阴影越界"))
+        }
         if let Some(preset) = self.subtitle_display_replace_preset.as_deref() {
             if !matches!(preset, "none" | "short_drama_cn") {
                 return Err(EditorError::invalid_input("不支持的字幕展示替换预设"));
@@ -404,6 +429,18 @@ impl Packaging {
         Ok(cfg)
     }
 
+    pub fn subtitle_for(&self,cue:&SubtitleCue)->Result<SubtitleStyle,EditorError>{
+        let mut style=self.subtitle(&cue.role)?;
+        if let Some(v)=self.cue_styles.get(&cue.cue_id){
+            v.validate()?;
+            if let Some(f)=&v.subtitle_font{style.font=f.clone();style.bold=f.ends_with("_bold");}
+            if let Some(color)=&v.subtitle_color{style.primary_color=color.clone();}
+            if let Some(size)=v.subtitle_size_ratio{style.size_ratio=size}
+            if let Some(width)=v.outline{style.outline_width=width}
+            if let Some(depth)=v.shadow{style.shadow_depth=depth}
+        }
+        Ok(style)
+    }
     pub fn subtitle(&self, role: &str) -> Result<SubtitleStyle, EditorError> {
         self.validate()?;
         let key = if self.subtitle_role_styles_enabled && matches!(role, "narration" | "monologue")
@@ -417,6 +454,8 @@ impl Packaging {
             style.margin_v_ratio = config(&self.pack_code)?.subtitle_styles["dialogue"].margin_v_ratio;
         }
         let ov = &self.theme_overrides;
+        if let Some(width)=self.subtitle_outline.or(ov.outline){style.outline_width=width}
+        if let Some(depth)=self.subtitle_shadow.or(ov.shadow){style.shadow_depth=depth}
         if let Some(font) = &ov.subtitle_font {
             style.font.clone_from(font);
             style.bold = font.ends_with("_bold");
@@ -490,6 +529,11 @@ impl Frame {
             } as u32,
             capacity.clamp(1, if vertical { 12 } else { 18 }),
         )
+    }
+    pub fn subtitle_metrics(&self,style:&SubtitleStyle,cue:&SubtitleCue)->(f32,u32,usize){
+        let (px,base,cap)=self.metrics(style);
+        let margin=cue.avoid_margin_bp.filter(|v|*v<=9400).map(|v|((self.height as u64*v as u64+5000)/10000) as u32).unwrap_or(base);
+        (px,base.max(margin),cap)
     }
     pub fn clearance(&self) -> Result<i32, EditorError> {
         let (size, margin, _) = self.metrics(&self.packaging.subtitle("dialogue")?);
@@ -581,6 +625,7 @@ pub fn pages(cue: &SubtitleCue, limit: usize) -> Vec<SubtitleCue> {
             .clamp(hold, remaining - hold * (parts.len() - i - 1) as u64);
         if span > 0 {
             result.push(SubtitleCue {
+                words:cue.words.iter().filter(|w|cursor<=w.start_ms&&w.start_ms<cursor+span).cloned().collect(),
                 text: part.to_string(),
                 start_ms: cursor,
                 end_ms: cursor + span,
@@ -640,12 +685,20 @@ mod tests {
 
     #[test]
     fn catalog_card_variants_and_safe_zones() {
-        assert_eq!(catalog().packs.len(), 6);
+        assert_eq!(catalog().packs.len(), 14);
         let plaque = config("cinematic_vertical_plaque").unwrap();
         assert_eq!(plaque.slots["character_intro"].orientation, "vertical");
         assert_eq!(plaque.slots["plot_caption"].orientation, "vertical");
         assert_eq!(plaque.slots["character_intro"].max_width_ratio_16_9, 0.26);
         assert_eq!(plaque.slots["plot_caption"].max_width_ratio_16_9, 0.24);
+        let jade = config("xianxia_jade").unwrap();
+        assert_eq!(jade.slots["character_intro"].orientation, "vertical");
+        assert_eq!(jade.slots["plot_caption"].orientation, "horizontal");
+        let occult = config("folk_occult").unwrap();
+        assert_eq!(occult.slots["character_intro"].orientation, "vertical");
+        assert_eq!(occult.slots["plot_caption"].orientation, "vertical");
+        assert_eq!(occult.slots["character_intro"].max_width_ratio_16_9, 0.28);
+        assert_eq!(occult.slots["plot_caption"].max_width_ratio_16_9, 0.24);
         for (width, height) in [(640, 360), (360, 640)] {
             for slot in [
                 "character_intro",
@@ -665,6 +718,7 @@ mod tests {
                         },
                     };
                     let item = OverlayItem {
+                        word_anchor: None,
                         overlay_id: "card".into(),
                         slot_type: slot.into(),
                         text: "雪夜归来".into(),
@@ -713,6 +767,7 @@ mod tests {
                 for role in ["dialogue", "monologue", "narration"] {
                     let style = frame.packaging.subtitle(role).unwrap();
                     let cue = SubtitleCue {
+                        words: Vec::new(), avoid_margin_bp: None,
                         cue_id: "1".into(),
                         start_ms: 500,
                         end_ms: 4500,
@@ -801,6 +856,7 @@ mod tests {
             packaging: p,
         };
         let cue = SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 0,
             end_ms: 1000,

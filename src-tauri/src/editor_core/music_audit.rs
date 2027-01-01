@@ -934,13 +934,14 @@ fn verify_rendered_mp4_music(
             (None, None)
         };
 
-        let expected_bgm_db = src_mean_db.unwrap_or(-32.0);
+        // 源片段无法解码时，不能用假设响度代替实测，也不能把其他音轨认作配乐。
+        let source_level_ok = src_mean_db.is_some_and(|db| db > -44.0);
         let mp4_level_ok = if mp4_non_speech_dbs.len() >= 2 {
             non_speech_mean_db.unwrap_or(-96.0) > -46.0
         } else {
             seg_mean_db > -46.0
         };
-        let seg_audible = eff_gain >= 0.04 && mp4_level_ok && expected_bgm_db > -44.0;
+        let seg_audible = eff_gain >= 0.04 && mp4_level_ok && source_level_ok;
         if seg_audible {
             audible_segments += 1;
             audible_spans.push((clip.start_ms, clip.start_ms + dur));
@@ -951,6 +952,7 @@ fn verify_rendered_mp4_music(
             "start_ms": clip.start_ms,
             "end_ms": clip.start_ms + dur,
             "effective_gain": round3(eff_gain),
+            "gain_ok":eff_gain >= 0.04, "source_level_ok":source_level_ok, "mp4_level_ok":mp4_level_ok,
             "mp4_mean_dbfs": seg_mean_db,
             "mp4_non_speech_mean_dbfs": non_speech_mean_db,
             "expected_bgm_dbfs": src_mean_db,
@@ -1010,6 +1012,10 @@ struct AuditionReceiptLedger {
     mix_video_mtime_ms: Option<u64>,
     #[serde(default)]
     mix_video_size_bytes: Option<u64>,
+    #[serde(default)]
+    mix_video_sha256: Option<String>,
+    #[serde(default)]
+    mix_artifact_id: Option<String>,
     #[serde(default)]
     mix_source_kind: Option<String>,
     #[serde(default)]
@@ -1097,12 +1103,45 @@ pub fn record_audition_mix(
     end_ms: u64,
     video_path: Option<&Path>,
 ) {
+    record_mix(project_id, revision, start_ms, end_ms, video_path, None);
+}
+
+fn record_mix(
+    project_id: &str,
+    revision: u64,
+    start_ms: u64,
+    end_ms: u64,
+    video_path: Option<&Path>,
+    artifact_id: Option<String>,
+) {
     if end_ms <= start_ms {
         return;
     }
+    if let Err(error) = record_mix_intervals(
+        project_id,
+        revision,
+        &[(start_ms, end_ms)],
+        video_path,
+        artifact_id,
+    ) {
+        eprintln!("无法保存试听记录：{}", error.code);
+    }
+}
+
+fn record_mix_intervals(
+    project_id: &str,
+    revision: u64,
+    spans: &[(u64, u64)],
+    video_path: Option<&Path>,
+    artifact_id: Option<String>,
+) -> Result<(), EditorError> {
+    let file = audition_receipt_path(project_id)
+        .ok_or_else(|| EditorError::io_error("无法定位试听记录"))?;
+    let _guard = super::workspace::lock(&file.with_extension("lock"))?;
     let mut ledger = load_audition_ledger(project_id);
     let canon_video = video_path.map(|p| super::render::canonical_path_key(p));
     let (v_mtime, v_size) = video_path.map(file_stamp).unwrap_or((None, None));
+    let digest = video_path.and_then(|path| super::delivery::fingerprint(path).ok());
     let src_kind = if video_path.is_some() {
         "rendered_mp4".to_string()
     } else {
@@ -1112,19 +1151,91 @@ pub fn record_audition_mix(
         || ledger.mix_source_kind.as_deref() != Some(src_kind.as_str())
         || ledger.mix_video_path != canon_video
         || ledger.mix_video_mtime_ms != v_mtime
-        || ledger.mix_video_size_bytes != v_size;
+        || ledger.mix_video_size_bytes != v_size
+        || ledger.mix_video_sha256 != digest
+        || ledger.mix_artifact_id != artifact_id;
     if reset {
         ledger.mix_spans_ms.clear();
         ledger.mix_revision = Some(revision);
         ledger.mix_video_path = canon_video;
         ledger.mix_video_mtime_ms = v_mtime;
         ledger.mix_video_size_bytes = v_size;
+        ledger.mix_video_sha256 = digest;
+        ledger.mix_artifact_id = artifact_id;
         ledger.mix_source_kind = Some(src_kind);
     }
-    ledger.mix_spans_ms.push((start_ms, end_ms));
+    ledger.mix_spans_ms.extend_from_slice(spans);
     ledger.mix_spans_ms = merge_intervals(ledger.mix_spans_ms);
     ledger.updated_at = now_iso();
-    save_audition_ledger(&ledger);
+    super::workspace::write(&file, &ledger)
+}
+
+/// 仅供桌面封存播放器使用。登记的是实际播放覆盖，不能替代人工听感或联合签收。
+pub(crate) struct PlaybackView {
+    pub id: String,
+    pub version_id: String,
+    pub opened: std::time::Instant,
+    pub spans: Vec<(u64,u64)>,
+}
+
+fn checked_intervals(
+    spans: Vec<(u64, u64)>,
+    duration: u64,
+    elapsed_ms: u128,
+) -> Result<Vec<(u64, u64)>, EditorError> {
+    if spans.is_empty() || spans.iter().any(|&(a, b)| a >= b || b > duration) {
+        return Err(EditorError::invalid_input("请先播放当前封存版的有声区间"));
+    }
+    let merged = merge_intervals(spans);
+    let total: u128 = merged.iter().map(|&(a, b)| u128::from(b - a)).sum();
+    if total > elapsed_ms {
+        return Err(EditorError::invalid_input(
+            "播放时长与进度不一致，请正常播放后重试",
+        ));
+    }
+    Ok(merged)
+}
+
+pub(crate) fn register_playback(
+    p: &ProjectFile,
+    path: &Path,
+    view: &mut PlaybackView,
+    params: &Value,
+) -> Result<(), EditorError> {
+    let v = super::review::version(p, &view.version_id)?;
+    let receipt = p
+        .last_delivery
+        .as_ref()
+        .ok_or_else(super::workspace::conflict)?;
+    if params["playback_id"] != view.id
+        || params["id"] != v.id
+        || params["confirm"] != true
+        || v.artifact_id != receipt.artifact_id
+        || v.sha256 != receipt.sha256
+        || v.has_audio != Some(true)
+        || v.revision != p.revision
+        || !receipt.matches(p)
+        || v.timeline != hex::encode(super::av_sync::timeline_key(p)?)
+        || v.sources != super::media_index::sources(p)?
+    {
+        return Err(super::workspace::conflict());
+    }
+    super::review::movie(path, v)?;
+    let mut times: Vec<(u64, u64)> = serde_json::from_value(params["spans"].clone())
+        .map_err(|_| EditorError::invalid_input("试听区间格式错误"))?;
+    if times.is_empty() {
+        return Err(EditorError::invalid_input("尚未检测到有声播放"));
+    }
+    times.extend_from_slice(&view.spans);
+    let spans = checked_intervals(times, v.duration_ms, view.opened.elapsed().as_millis())?;
+    view.spans.clone_from(&spans);
+    record_mix_intervals(
+        &p.project_id,
+        p.revision,
+        &spans,
+        Some(Path::new(&receipt.output_path)),
+        Some(receipt.artifact_id.clone()),
+    )
 }
 
 pub fn record_audition_join(project_id: &str, revision: u64) {
@@ -1137,6 +1248,10 @@ pub fn record_audition_join(project_id: &str, revision: u64) {
 
 pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Path>) -> Value {
     let ledger = load_audition_ledger(&project.project_id);
+    evaluate_ledger(project, rendered_mp4, &ledger)
+}
+
+fn evaluate_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>, ledger: &AuditionReceiptLedger) -> Value {
     let total_ms = project.rendered_total_duration_ms().max(project.total_duration_ms()).max(1);
     let raw_heard_ms: u64 = ledger
         .raw_spans_ms
@@ -1144,20 +1259,31 @@ pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Pa
         .map(|&(s, e)| e.min(total_ms).saturating_sub(s.min(total_ms)))
         .sum();
     let raw_coverage_ratio = round3((raw_heard_ms as f64 / total_ms as f64).clamp(0.0, 1.0));
-    // 严格校验：核验成片 MP4 时必须真正听审过“该份同名同 mtime 同字节数的 rendered_mp4”，
-    // 彻底堵死同名覆盖重渲绕过与渲染前 timeline_synth 冒充签收！
-    let revision_matched = if let Some(vp) = rendered_mp4 {
-        let (mtime, size) = file_stamp(vp);
-        ledger.mix_source_kind.as_deref() == Some("rendered_mp4")
-            && ledger.mix_video_path.as_deref() == Some(super::render::canonical_path_key(vp).as_str())
-            && ledger.mix_video_mtime_ms == mtime
-            && ledger.mix_video_size_bytes == size
-            && mtime.is_some()
-    } else {
-        ledger.mix_revision == Some(project.revision)
-    };
+    // 旧凭据缺少内容摘要时，仅保留历史记录，不能据此签收新成片。
+    let revision_matched = ledger.project_id == project.project_id
+        && ledger.mix_revision == Some(project.revision)
+        && if let Some(vp) = rendered_mp4 {
+            let (mtime, size) = file_stamp(vp);
+            let key = super::render::canonical_path_key(vp);
+            let bound = project.last_delivery.as_ref()
+                .filter(|r| super::render::canonical_path_key(Path::new(&r.output_path)) == key);
+            ledger.mix_source_kind.as_deref() == Some("rendered_mp4")
+                && ledger.mix_video_path.as_deref() == Some(key.as_str())
+                && ledger.mix_video_mtime_ms == mtime && mtime.is_some()
+                && ledger.mix_video_size_bytes == size
+                && ledger.mix_artifact_id.as_deref() == bound.map(|r| r.artifact_id.as_str())
+                && ledger.mix_video_sha256.as_ref().is_some_and(|expected| {
+                    bound.is_none_or(|r| r.revision == project.revision && r.project_id == project.project_id && &r.sha256 == expected)
+                        && super::delivery::fingerprint(vp).is_ok_and(|actual| &actual == expected)
+                })
+        } else {
+            ledger.mix_source_kind.as_deref() == Some("timeline_synth")
+        };
     let mix_spans = if revision_matched {
-        ledger.mix_spans_ms.clone()
+        merge_intervals(ledger.mix_spans_ms.iter().filter_map(|&(a,b)| {
+            let end = b.min(total_ms);
+            (a < end).then_some((a,end))
+        }).collect())
     } else {
         Vec::new()
     };
@@ -1167,7 +1293,7 @@ pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Pa
         .sum();
     let mix_coverage_ratio = round3((mix_heard_ms as f64 / total_ms as f64).clamp(0.0, 1.0));
     let ready_for_signoff =
-        revision_matched && (mix_coverage_ratio >= 0.25 || mix_heard_ms >= 15_000.min(total_ms));
+        revision_matched && (mix_heard_ms.saturating_mul(4) >= total_ms || mix_heard_ms >= 15_000.min(total_ms));
 
     json!({
         "raw_heard_ms": raw_heard_ms,
@@ -1184,7 +1310,11 @@ pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Pa
     })
 }
 
-fn fresh_last_render_path(project: &ProjectFile) -> Option<PathBuf> {
+pub(super) fn fresh_last_render_path(project: &ProjectFile) -> Option<PathBuf> {
+    if let Some(receipt) = &project.last_delivery {
+        let path = PathBuf::from(&receipt.output_path);
+        return super::delivery::for_file(project, &path).map(|_| path);
+    }
     let report = project.last_render.as_ref()?;
     let path = PathBuf::from(&report.output_path);
     if !path.is_file() {
@@ -1223,14 +1353,17 @@ pub fn render_mix_audition_mp3(
         fs::create_dir_all(parent)
             .map_err(|e| EditorError::io_error(format!("创建混音试听目录失败: {e}")))?;
     }
-    let resolved_video = video_path
-        .map(Path::to_path_buf)
-        .filter(|p| p.is_file())
-        .or_else(|| fresh_last_render_path(project));
+    let resolved_video = video_path.map(Path::to_path_buf).or_else(|| fresh_last_render_path(project));
+    let input_stamp = resolved_video.as_deref().map(super::av_sync::stamp).transpose()?;
 
+    let preview=if resolved_video.is_none()&&project.audio_mix.denoise_backend.is_some(){
+        let scratch=tempfile::tempdir().map_err(super::workspace::io_error)?;
+        let rendered=super::render_store::preview(project,&scratch.path().join("listen.json"),None)?;
+        Some((scratch,rendered))
+    }else{None};
     let source_kind;
-    if let Some(ref vp) = resolved_video {
-        source_kind = "rendered_mp4";
+    if let Some(vp) = resolved_video.as_ref().or_else(||preview.as_ref().map(|v|&v.1)) {
+        source_kind = if preview.is_some(){"timeline_preview"}else{"rendered_mp4"};
         let ss = format!("{:.3}", safe_start as f64 / 1000.0);
         let t = format!("{:.3}", dur_ms as f64 / 1000.0);
         let out = make_command(&tools.ffmpeg_bin)
@@ -1238,7 +1371,7 @@ pub fn render_mix_audition_mp3(
                 "-y", "-hide_banner", "-loglevel", "error", "-ss", &ss, "-t", &t, "-i",
             ])
             .arg(dunce::simplified(vp))
-            .args(["-vn", "-ar", "24000", "-ac", "1", "-b:a", "48k"])
+            .args(["-vn", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
             .arg(dunce::simplified(out_path))
             .output()
             .map_err(|e| EditorError::io_error(format!("切片生成混音试听 MP3 失败: {e}")))?;
@@ -1291,13 +1424,15 @@ pub fn render_mix_audition_mp3(
     }
 
     let end_ms = safe_start.saturating_add(dur_ms);
-    record_audition_mix(
-        &project.project_id,
-        project.revision,
-        safe_start,
-        end_ms,
-        resolved_video.as_deref(),
-    );
+    if resolved_video.as_deref().map(super::av_sync::stamp).transpose()? != input_stamp {
+        return Err(EditorError::invalid_input("试听期间成片已变化，请重新试听"));
+    }
+    let artifact_id = resolved_video.as_deref().and_then(|path| {
+        project.last_delivery.as_ref().filter(|r| super::render::canonical_path_key(path)
+            == super::render::canonical_path_key(Path::new(&r.output_path))).map(|r| r.artifact_id.clone())
+    });
+    record_mix_intervals(&project.project_id, project.revision, &[(safe_start, end_ms)],
+        resolved_video.as_deref(), artifact_id)?;
     let receipt = evaluate_audition_receipt(project, resolved_video.as_deref());
     Ok(json!({
         "output_path": dunce::simplified(out_path).display().to_string(),
@@ -1587,6 +1722,7 @@ pub fn audit_project_with_options(
     } else {
         None
     };
+    let mut audible_gaps = invert_covered(&merged_audible, total_ms);
     let (audible_bgm_ms, audible_coverage_ratio) = if let Some(ref bgm_pcm) = synth_bgm_pcm {
         if !bgm_pcm.is_empty() {
             const W: usize = 8000; // 500ms @ 16kHz
@@ -1599,7 +1735,9 @@ pub fn audit_project_with_options(
                     spans.push((s, (s + 500).min(total_ms)));
                 }
             }
-            let ms: u64 = merge_intervals(spans).iter().map(|(a, b)| b - a).sum();
+            let active = merge_intervals(spans);
+            audible_gaps = invert_covered(&active, total_ms);
+            let ms: u64 = active.iter().map(|(a, b)| b - a).sum();
             let cov = if total_ms > 0 { round3(ms as f64 / total_ms as f64) } else { 0.0 };
             (ms, cov)
         } else {
@@ -1609,6 +1747,7 @@ pub fn audit_project_with_options(
         (audible_bgm_ms, audible_coverage_ratio)
     };
 
+    let longest_inaudible_ms = audible_gaps.iter().map(|&(a,b)| b.saturating_sub(a)).max().unwrap_or(0);
     // 8 类异常触发器
     let mut anomalies: Vec<MusicAuditAnomaly> = Vec::new();
     let score_plan_exists = project.score_plan.as_ref().is_some_and(|sp| !sp.cues.is_empty());
@@ -1622,16 +1761,17 @@ pub fn audit_project_with_options(
     }
 
     // 异常 1：覆盖率低于当前密度档位合理范围
-    if density != MusicDensity::DiegeticOnly && audible_coverage_ratio < target_min {
+    let low_coverage = (audible_bgm_ms as f64) < target_min * total_ms.max(1) as f64;
+    if density != MusicDensity::DiegeticOnly && low_coverage {
         anomalies.push(MusicAuditAnomaly::err(
             "COVERAGE_BELOW_TARGET",
             format!(
-                "当前为「{}」模式（建议覆盖率 {:.0}%–{:.0}%），但实际有效可听配乐覆盖率仅 {:.1}%（最长无配乐区间 {:.1}s）",
+                "当前为「{}」模式（建议覆盖率 {:.0}%–{:.0}%），但有效可听配乐覆盖率仅 {:.1}%（最长未达可听阈值区间 {:.1}s）",
                 density.label_cn(),
                 target_min * 100.0,
                 target_max * 100.0,
                 audible_coverage_ratio * 100.0,
-                longest_uncovered_ms as f64 / 1000.0
+                longest_inaudible_ms as f64 / 1000.0
             ),
         ));
     }
@@ -1657,7 +1797,7 @@ pub fn audit_project_with_options(
             silence_node_ratio * 100.0,
             unjustified_silence_nodes.len()
         );
-        if audible_coverage_ratio < target_min {
+        if low_coverage {
             anomalies.push(MusicAuditAnomaly::err("EXCESSIVE_SILENCE_NODES", msg));
         } else if !unjustified_silence_nodes.is_empty() {
             anomalies.push(MusicAuditAnomaly::warn("EXCESSIVE_SILENCE_NODES", msg));
@@ -1692,9 +1832,10 @@ pub fn audit_project_with_options(
             if !detected || audible_segs == 0 {
                 anomalies.push(MusicAuditAnomaly::err(
                     "BGM_INAUDIBLE_IN_MP4",
-                    "时间线存在 A3 配乐，但最终导出 MP4 实测听不到有效背景音乐",
+                    "未能确认成片中的有效配乐，请核对 A3 增益、源片段能量和成片对应区间的电平",
                 ));
-            } else if density != MusicDensity::DiegeticOnly && ren_cov < target_min {
+            } else if density != MusicDensity::DiegeticOnly && mp4["rendered_audible_ms"].as_u64()
+                .is_none_or(|ms| (ms as f64) < target_min * project.rendered_total_duration_ms().max(1) as f64) {
                 anomalies.push(MusicAuditAnomaly::err(
                     "BGM_INAUDIBLE_IN_MP4",
                     format!(
@@ -1918,6 +2059,7 @@ pub fn audit_project_with_options(
         "dramatic_bgm_coverage_ratio": dramatic_coverage_ratio,
         "uncovered_spans": uncovered_spans,
         "longest_uncovered_ms": longest_uncovered_ms,
+        "longest_inaudible_ms": longest_inaudible_ms,
         "bgm_clip_count": active_a3.len(),
         "unique_track_count": unique_tracks.len(),
         "unique_mood_count": unique_moods.len(),
@@ -1977,6 +2119,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "demo".into(),
+                source_clock: None,
                 preview: None,
             },
         )
@@ -2030,6 +2173,7 @@ mod tests {
             ],
         });
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "c1".into(),
             track_id: "a3".into(),
             label: "车载舞曲".into(),
@@ -2052,6 +2196,7 @@ mod tests {
             waveform_peaks: vec![],
         });
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "c2".into(),
             track_id: "a3".into(),
             label: "车载舞曲".into(),
@@ -2104,6 +2249,7 @@ mod tests {
         ];
         for (id, lbl, path, s, d, orig) in clips {
             p.audio_clips.push(AudioClip {
+                word_anchor: None,
                 clip_id: id.into(),
                 track_id: "a3".into(),
                 label: lbl.into(),
@@ -2154,6 +2300,7 @@ mod tests {
             }
         }
         let mk = |id: &str, s: u64, d: u64, orig: &str| AudioClip {
+            word_anchor: None,
             clip_id: id.into(),
             track_id: "a3".into(),
             label: id.into(),
@@ -2191,10 +2338,74 @@ mod tests {
     }
 
     #[test]
+    fn t0_audition_gui_only_accepts_watched_intervals_on_movie_clock() {
+        let valid =
+            checked_intervals(vec![(2000, 4000), (0, 2500), (2000, 4000)], 12000, 4000).unwrap();
+        assert_eq!(valid, vec![(0, 4000)]);
+        assert!(checked_intervals(vec![], 12000, 12000).is_err());
+        assert!(checked_intervals(vec![(0, 12000)], 12000, 3000).is_err());
+        assert!(checked_intervals(vec![(0, 12001)], 12000, 15000).is_err());
+        assert!(checked_intervals(vec![(1000, 0)], 12000, 5000).is_err());
+    }
+
+    #[test]
+    fn t0_audition_cannot_sign_another_revision_or_missing_file() {
+        let mut p = make_test_project(5000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mix.mp4");
+        fs::write(&path, b"mix-a").unwrap();
+        let (mtime, size) = file_stamp(&path);
+        let mut ledger = AuditionReceiptLedger {
+            project_id: p.project_id.clone(),
+            mix_revision: Some(p.revision),
+            mix_source_kind: Some("rendered_mp4".into()),
+            mix_video_path: Some(super::super::render::canonical_path_key(&path)),
+            mix_video_mtime_ms: mtime,
+            mix_video_size_bytes: size,
+            mix_spans_ms: vec![(0, 5000)],
+            ..Default::default()
+        };
+        ledger.mix_video_sha256 = Some(super::super::delivery::fingerprint(&path).unwrap());
+        // 1249/5000 虽然显示为 25.0%，原始时长仍未达线。重复听同一区间不能累加。
+        ledger.mix_spans_ms = vec![(0,1249),(0,1249),(700,900)];
+        let partial = evaluate_ledger(&p, Some(&path), &ledger);
+        assert_eq!(partial["mix_heard_ms"],1249);
+        assert_eq!(partial["ready_for_signoff"],false);
+        ledger.mix_spans_ms.push((1249,1250));
+        assert_eq!(
+            evaluate_ledger(&p, Some(&path), &ledger)["ready_for_signoff"],
+            true
+        );
+        p.revision += 1;
+        assert_eq!(
+            evaluate_ledger(&p, Some(&path), &ledger)["ready_for_signoff"],
+            false
+        );
+        p.revision -= 1;
+        assert_eq!(
+            evaluate_ledger(&p, None, &ledger)["ready_for_signoff"],
+            false
+        );
+        fs::write(&path, b"mix-b").unwrap();
+        // 保持统计字段相同，单独验证内容替换。
+        ledger.mix_video_mtime_ms = file_stamp(&path).0;
+        assert_eq!(
+            evaluate_ledger(&p, Some(&path), &ledger)["ready_for_signoff"],
+            false
+        );
+        ledger.mix_video_sha256 = None;
+        assert_eq!(
+            evaluate_ledger(&p, Some(&path), &ledger)["ready_for_signoff"],
+            false
+        );
+    }
+
+    #[test]
     fn audition_receipt_gate_blocks_until_current_revision_is_auditioned() {
         let mut p = make_test_project(60_000);
         p.project_id = format!("test-receipt-{}", uuid::Uuid::new_v4().simple());
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "b1".into(),
             track_id: "a3".into(),
             label: "悬疑铺底".into(),
@@ -2268,6 +2479,7 @@ mod tests {
             bgm_pcm[i] = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * amp * 32767.0) as i16;
         }
         let c = AudioClip {
+            word_anchor: None,
             clip_id: "b1".into(),
             track_id: "a3".into(),
             label: "长乐章".into(),
@@ -2318,6 +2530,7 @@ mod tests {
         let mut p = make_test_project(10_000);
         p.audio_mix.bgm_volume = 0.8;
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "s1".into(),
             track_id: "a3".into(),
             label: "静音假配乐".into(),
@@ -2415,6 +2628,7 @@ mod tests {
 
         let p = make_test_project(6_000);
         let clip = AudioClip {
+            word_anchor: None,
             clip_id: "b1".into(),
             track_id: "a3".into(),
             label: "应有配乐".into(),

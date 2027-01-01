@@ -3,8 +3,10 @@ use super::codex_cut::{self, Review};
 use super::dialogue::Ducking;
 use super::draft::{merge_intervals, overlaps_speech, propose_draft};
 use super::ffmpeg::{
-    analyze_project_media, compute_sha256_prefix, resolve_ffmpeg_tools, FfmpegTools,
+    analyze_project_media, resolve_ffmpeg_tools, FfmpegTools,
 };
+#[cfg(test)]
+use super::ffmpeg::compute_sha256_prefix;
 use super::model::{EditOp, EditorError, ProjectFile, TrackClip, MAX_TRACK_CLIPS};
 use super::speed_media::{self, Motion};
 use super::speed_policy::{
@@ -40,6 +42,14 @@ pub struct Removal {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SmartPlan {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reviewed_sources:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub beat_binding:Option<String>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub evidence:Vec<Value>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub gaps:Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_key: Option<String>,
     pub story: String,
@@ -52,6 +62,8 @@ pub struct SmartPlan {
     pub decisions: Vec<SmartDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intro_cards: Vec<super::cast_intro::Intro>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_intro_reviews: Vec<super::cast_intro::IntroReviewItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scene_cards: Vec<super::cast_intro::SceneCard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,9 +162,10 @@ fn windows(
     let shots = &project.last_analysis.as_ref().unwrap().shots;
     for clip in clips {
         let protected = clip.start_ms < freeze_until
+            || super::picture::frozen(project,&clip)
             || strategy.exclude_clip_ids.contains(&clip.clip_id)
             || (strategy.protect_manual
-                && (clip.speed != 1. || clip.media_id.starts_with("speed_")));
+                && (clip.reverse || clip.speed != 1. || clip.media_id.starts_with("speed_")));
         let mut left = clip.start_ms;
         let mut ends = Vec::new();
         if !protected {
@@ -2070,6 +2083,11 @@ fn kept_windows(windows: &[Window], cuts: &[Removal]) -> Vec<(usize, Window)> {
 
 fn music_beats(project: &ProjectFile, tools: &FfmpegTools) -> Vec<u64> {
     use super::rhythm::{detect_pcm_onsets, fit_comb_tempo_candidates};
+    if super::beat_evidence::has_grid(project){
+        return super::beat_evidence::project(project,None).map(|g|g.safe.into_iter().collect()).unwrap_or_default()
+    }
+    let (mute,gain,locked)=super::model::effective_audio_track_export_state(project,"a3");
+    if mute||gain<=0.001||locked{return vec![]}
     let mut beats = Vec::new();
     let bgm: Vec<_> = project
         .audio_clips
@@ -2093,10 +2111,9 @@ fn music_beats(project: &ProjectFile, tools: &FfmpegTools) -> Vec<u64> {
                 span,
             );
             let onsets = detect_pcm_onsets(&samples, 16000);
-            if onsets.len() >= 4
-                && fit_comb_tempo_candidates(&onsets, 60., 180., 1)
-                    .first()
-                    .is_some_and(|t| t.confidence >= 0.68)
+            let candidates=fit_comb_tempo_candidates(&onsets, 60., 180., 6);
+            if onsets.len() >= 4 && !super::beat_evidence::ambiguous(&candidates)
+                && candidates.first().is_some_and(|t|t.confidence>=0.68)
             {
                 beats.extend(
                     onsets
@@ -2112,6 +2129,8 @@ fn music_beats(project: &ProjectFile, tools: &FfmpegTools) -> Vec<u64> {
             offset += span;
         }
     }
+    let protected=super::draft::speech_protected_spans(project);
+    beats.retain(|t|!super::beat_evidence::blocked(project,&protected,*t));
     beats.sort_unstable();
     beats.dedup();
     beats
@@ -2129,8 +2148,8 @@ pub(super) fn verify_media(project: &ProjectFile) -> Result<(), EditorError> {
         let asset = project
             .find_media(&clip.media_id)
             .ok_or_else(|| EditorError::invalid_input("请重新关联主轨素材"))?;
-        let (size, hash) = compute_sha256_prefix(Path::new(&asset.path))?;
-        if size != asset.size_bytes || hash != asset.sha256_prefix {
+        let hash=super::media_index::identity(project,asset)?;
+        if hash != asset.sha256_prefix {
             return Err(EditorError::invalid_input(
                 "主轨素材内容已变更，请重新导入后精剪",
             ));
@@ -2151,7 +2170,7 @@ fn build_plan(
     agg_ctx: &AggressiveContext,
     dir: &Path,
 ) -> Result<SmartPlan, EditorError> {
-    let (cuts, cut_warnings) = safe_removals(
+    let (mut cuts, cut_warnings) = safe_removals(
         project,
         strategy,
         windows,
@@ -2160,6 +2179,12 @@ fn build_plan(
         raw_motions,
         agg_ctx,
     );
+    let margin=if strategy.boundary_policy=="compact"{60}else{180};
+    let analyzed=project.last_analysis.as_ref().and_then(|v|v.speech_spans.as_deref()).unwrap_or_default();
+    cuts.retain(|cut|strategy.boundary_policy!="manual"&&
+        !windows.iter().any(|w|w.protected&&overlaps(cut.start_ms,cut.end_ms,w.start,w.end))&&
+        !project.findings.iter().any(|f|f.in_speech&&overlaps(cut.start_ms,cut.end_ms,f.start_ms,f.end_ms))&&
+        !voices.iter().chain(analyzed.iter()).any(|&(s,e)|overlaps(cut.start_ms,cut.end_ms,s.saturating_sub(margin),e.saturating_add(margin))));
     let parts = kept_windows(windows, &cuts);
     if parts.is_empty() {
         return Err(EditorError::invalid_input(
@@ -2371,6 +2396,7 @@ fn build_plan(
         ));
     }
     Ok(SmartPlan {
+        beat_binding:None,reviewed_sources:None,evidence:vec![],gaps:vec![],
         input_key: None,
         story: review.story,
         mode: strategy.mode.clone(),
@@ -2380,6 +2406,7 @@ fn build_plan(
         duration_ms: plan.duration_ms,
         decisions,
         intro_cards: Vec::new(),
+        pending_intro_reviews: Vec::new(),
         scene_cards: Vec::new(),
         auto_subtitles: Vec::new(),
         removals: cuts,
@@ -2407,10 +2434,42 @@ fn effective_strategy(project: &ProjectFile, chosen: &SpeedStrategy) -> SpeedStr
 
 // 只认仍待审且基于同一组输入的精剪草案。派生曲线不参与输入指纹，
 // 但复用前须验证每一份派生素材，防止已移走的缓存被误认为可用。
+// 画面决定的长期有效性与待审草案的提交条件分开。后者必须重新核对实际对白文件。
+pub(super) fn review_sources(p:&ProjectFile)->Result<String,EditorError>{
+    let mut voices=Vec::new();
+    for a in p.audio_clips.iter().filter(|a|a.track_id=="a2"&&!a.muted&&a.volume>0.001){
+        voices.push((a,super::words::voice_identity(a)?));
+    }
+    super::workspace::digest(&(super::editorial::picture_key(p)?,voices,&p.workspace.guidance.active,
+        &p.workspace.edits.links,&p.cloud_binding,&p.script_context,&p.subtitles))
+}
+pub(super) fn verify_plan_inputs(p:&ProjectFile,plan:&SmartPlan)->Result<(),EditorError>{
+    if let Some(beat)=&plan.beat_binding{
+        if beat!=&super::beat_evidence::binding(p)?{return Err(super::workspace::conflict())}
+    }
+    if let Some(key)=&plan.reviewed_sources{
+        if &review_sources(p)?!=key{return Err(super::workspace::conflict())}
+    }
+    Ok(())
+}
+
 fn input_key(project: &ProjectFile, strategy: &SpeedStrategy) -> Result<String, EditorError> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let media = super::av_sync::snapshot(project)?;
+    for file in media.keys(){h.update(super::delivery::fingerprint(file)?)}
+    super::av_sync::recheck(&media)?;
+    h.update(super::editorial::picture_key(project)?);
+    if !project.workspace.sound_style.empty(){h.update(super::workspace::digest(&project.workspace.sound_style)?);}
+    h.update(super::workspace::digest(&project.workspace.guidance)?);
+    if strategy.data_scope=="frames_and_portraits"{
+        for actor in &project.cloud_characters{
+            if let Some(path)=&actor.portrait_path{
+                h.update(super::workspace::digest(actor)?);
+                h.update(super::delivery::fingerprint(Path::new(path)).unwrap_or_else(|_|"missing".into()));
+            }
+        }
+    }
     serde_json::to_writer(
         &mut h,
         &(
@@ -2458,7 +2517,9 @@ fn reuse_pending(project: &ProjectFile, key: &str) -> Option<Value> {
 }
 
 /// 仅由本地窗口显式触发，不把模型调用暴露给通用 IPC 或 MCP 的媒体分析命令。
-pub fn generate(
+fn generate(
+    server:&super::server::LocalServerHandle,
+    path:&Path,
     project: &mut ProjectFile,
     strategy: &SpeedStrategy,
     work_dir: &Path,
@@ -2468,7 +2529,10 @@ pub fn generate(
     let effective = effective_strategy(project, chosen);
     let strategy = &effective;
     let key = input_key(project, strategy)?;
-    if let Some(hit) = reuse_pending(project, &key) {
+    let reviewed_sources=review_sources(project)?;
+    let beat_binding=if strategy.mode=="beat"||strategy.preset=="beat"{Some(super::beat_evidence::binding(project)?)}else{None};
+    verify_media(project)?;
+    if let Some(hit) = reuse_pending(project, &key).filter(|_|strategy.data_scope!="frames_and_portraits") {
         return Ok(hit);
     }
     let tools = resolve_ffmpeg_tools()?;
@@ -2478,6 +2542,8 @@ pub fn generate(
         return Err(EditorError::locked_target("主轨已锁定，请先解锁"));
     }
     analyze_project_media(&tools, &mut next)?;
+    let initial=windows(&next,strategy,&[])?.into_iter().map(|w|(w.start,w.end)).collect::<Vec<_>>();
+    let permission=super::review_windows::authorize(server,path,&next,&chosen.data_scope,&chosen.boundary_policy,&initial)?;
     let mut auto_subtitles: Vec<super::model::SubtitleCue> = Vec::new();
     if next.subtitles.is_empty() {
         let ep_ids = super::subtitles::collect_episode_ids(&next);
@@ -2569,8 +2635,11 @@ pub fn generate(
     let names = super::cast_intro::roster(&next, strategy);
     // 在独立副本上按需补齐云端角色定妆图与分镜人物/地点元数据，不改变 next 的 input_key 基线。
     let mut analysis_ctx = next.clone();
-    let _ = super::cloud::hydrate_editing_context_sync(&mut analysis_ctx);
-    let mut review = codex_cut::analyze(
+    if permission.scope=="frames_and_portraits"{
+        permission.check()?;
+        let _=super::cloud::hydrate_editing_context_sync(&mut analysis_ctx);
+    }
+    let (mut review,mut evidence,mut gaps) = codex_cut::analyze(
         &tools,
         &analysis_ctx,
         &ranges,
@@ -2579,7 +2648,27 @@ pub fn generate(
         &strategy.genre,
         &names,
         &strategy.trim_aggressiveness,
+        &permission,
     )?;
+    permission.check()?;
+    if names.len()>32{gaps.push(json!({"reason":"cast_budget","omitted":names.len()-32}));}
+    for row in &mut evidence{
+        let start=row["range"][0].as_u64().unwrap_or(0);
+        let end=row["range"][1].as_u64().unwrap_or(start);
+        row["expected_effect"]=json!(if row["preserve"]==true{"保留原镜与对白"}else{"预览节奏与衔接变化"});
+        if end.saturating_sub(start)>15000&&permission.hosted{
+            gaps.push(json!({"range":[start,end],"reason":"sparse_frames","sample_ms":row["sample_ms"]}));
+            row["preserve"]=json!(true);
+            if let Some(index)=row["index"].as_u64().and_then(|n|review.shots.get_mut(n as usize)){index.preserve_pause=true;}
+        }
+    }
+    let mut shots=shots;
+    for (i,w) in shots.iter_mut().enumerate(){
+        if review.shots[i].preserve_pause||strategy.boundary_policy=="manual"||
+            super::editorial::protects(&next,w.start,w.end){
+            w.protected=true;
+        }
+    }
     verify_media(&next)?;
     let sightings: Vec<super::intro_faces::Sighting> = std::mem::take(&mut review.appearances)
         .into_iter()
@@ -2604,6 +2693,9 @@ pub fn generate(
         &agg_ctx,
         work_dir,
     )?;
+    plan.evidence=evidence;plan.gaps=gaps;
+    plan.analysis_input=permission.scope.clone();
+    if !plan.gaps.is_empty(){plan.warnings.push(format!("{} 处证据不足，已保留原镜并暂停签收",plan.gaps.len()));}
     if loose_subtitle_count > 0 {
         plan.warnings.push(format!(
             "检测到 {loose_subtitle_count} 条现有字幕首尾包含较长静音留白，为保护字幕同步未越界裁切；可先校准字幕时间轴后再激进精剪"
@@ -2611,10 +2703,11 @@ pub fn generate(
     }
     // 同步 build_plan 生成的变速派生素材引用，确保规划人物/场景卡时可定位 rendered_media_id。
     analysis_ctx.source_media.clone_from(&next.source_media);
-    let (cards, scene_cards, notes) =
+    let (cards, pending_reviews, scene_cards, notes) =
         super::speed_apply::plan_intros_and_scenes(&analysis_ctx, &plan, strategy, sightings, &tools)?;
     if !names.is_empty() {
         plan.intro_cards = cards;
+        plan.pending_intro_reviews = pending_reviews;
         plan.warnings.extend(notes);
     } else if chosen.auto_intros && super::script_context::current(&next).is_none_or(|ctx| ctx.characters.is_empty()) {
         plan.warnings.push(
@@ -2644,6 +2737,9 @@ pub fn generate(
     if !plan.intro_cards.is_empty() {
         changes.push(format!("人物登场卡 {} 张", plan.intro_cards.len()));
     }
+    if !plan.pending_intro_reviews.is_empty() {
+        changes.push(format!("待复核人物卡 {} 人", plan.pending_intro_reviews.len()));
+    }
     if !plan.scene_cards.is_empty() {
         changes.push(format!("场景介绍卡 {} 张", plan.scene_cards.len()));
     }
@@ -2663,8 +2759,13 @@ pub fn generate(
             "分析期间工程素材发生变化，请重新检查",
         ));
     }
+    permission.check()?;
+    plan.beat_binding=beat_binding;
+    plan.reviewed_sources=Some(reviewed_sources);
+    verify_plan_inputs(&next,&plan)?;
     plan.input_key = Some(key);
     let rev = next.revision;
+    next.workspace.edits.gaps=plan.gaps.clone();
     let draft = if adjusted == 0
         && plan.removals.is_empty()
         && plan.intro_cards.is_empty()
@@ -2674,7 +2775,7 @@ pub fn generate(
         next.last_polish_review = Some(super::model::PolishReviewRecord {
             revision: rev,
             aggressiveness: strategy.trim_aggressiveness.clone(),
-            no_changes: true,
+            no_changes: plan.gaps.is_empty(),
             summary: summary.clone(),
             warnings: plan.warnings.clone(),
             reviewed_at: super::model::now_iso(),
@@ -2691,7 +2792,11 @@ pub fn generate(
             vec![EditOp::SmartPolish { plan: plan.clone() }],
         )?)
     };
+    if draft.is_none()&&plan.gaps.is_empty(){next.workspace.edits.reviewed=Some(super::editorial::picture_key(&next)?);}
+    if draft.is_none(){next.workspace.edits.decisions.insert(format!("review:{rev}"),json!({"evidence":plan.evidence,"gaps":plan.gaps}));}
+    super::editorial::mark(&mut next);
     verify_media(&next)?;
+    permission.check()?;
     *project = next;
     Ok(json!({"summary":summary,"warnings":plan.warnings,"plan":plan,"draft":draft}))
 }
@@ -2738,7 +2843,7 @@ pub fn generate_active(
         .tempdir_in(&root)
         .map_err(io)?;
     let media_count = project.source_media.len();
-    let data = generate(&mut project, strategy, dir.path())?;
+    let data = generate(server,&path,&mut project, strategy, dir.path())?;
     let mut state = server.state.lock().map_err(|_| changed())?;
     if state.project_path.as_ref() != Some(&path)
         || serde_json::to_vec(state.project.as_ref().ok_or_else(changed)?).map_err(|_| changed())?
@@ -2785,6 +2890,7 @@ mod tests {
                 has_audio: false,
                 size_bytes,
                 sha256_prefix,
+                source_clock: None,
                 preview: None,
             },
         );
@@ -3113,6 +3219,7 @@ mod tests {
                 has_audio: false,
                 size_bytes,
                 sha256_prefix: sha256_prefix.clone(),
+                source_clock: None,
                 preview: None,
             })
             .collect();
@@ -3135,6 +3242,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = multi_clip_project(dir.path(), &[2000, 2000, 3000, 2000, 2000, 2000]);
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 5000,
             end_ms: 5600,
@@ -3144,6 +3252,7 @@ mod tests {
             typo_hint: None,
         });
         p.overlays.push(OverlayItem {
+            word_anchor: None,
             overlay_id: "ov1".into(),
             slot_type: "label".into(),
             text: "标题".into(),
@@ -3338,6 +3447,7 @@ mod tests {
 
         let mut ending = multi_clip_project(dir.path(), &[2000, 3000]);
         ending.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "end_sub".into(),
             start_ms: 2100,
             end_ms: 2800,
@@ -3376,6 +3486,7 @@ mod tests {
         let mut p = multi_clip_project(dir.path(), &[3000, 4500, 5000, 2000]);
         // 添加 a4 环境底声、a5 音效锚点、separated a2 干声：均不得一票否决整条时间线
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "amb".into(),
             track_id: "a4".into(),
             label: "风雪".into(),
@@ -3398,6 +3509,7 @@ mod tests {
             waveform_peaks: vec![],
         });
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "sep".into(),
             track_id: "a2".into(),
             label: "分离人声".into(),
@@ -3421,6 +3533,7 @@ mod tests {
         });
         // 镜 2 (7500..12500) 内两句台词相隔 2.5s (8000..8800 与 11300..12100)
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "d1".into(),
             start_ms: 8000,
             end_ms: 8800,
@@ -3430,6 +3543,7 @@ mod tests {
             typo_hint: None,
         });
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "d2".into(),
             start_ms: 11300,
             end_ms: 12100,
@@ -3528,6 +3642,7 @@ mod tests {
         // 1. 声学谷值吸附：镜 0 (0..3000) 对白字幕标为 1200..2000，但 950..1200 仍有高能量发声 -> 不吞字
         let mut p = multi_clip_project(dir.path(), &[3000, 2000]);
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 1200,
             end_ms: 2000,
@@ -3777,11 +3892,11 @@ mod tests {
         let mut p_gap = multi_clip_project(dir.path(), &[5000, 5000, 2000]);
         p_gap.subtitles = vec![
             // 镜 0 (0..5000): 间隔 1300ms (1000..2300) -> 不裁
-            SubtitleCue { cue_id: "g1".into(), start_ms: 400, end_ms: 1000, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
-            SubtitleCue { cue_id: "g2".into(), start_ms: 2300, end_ms: 3000, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "g1".into(), start_ms: 400, end_ms: 1000, text: "甲".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "g2".into(), start_ms: 2300, end_ms: 3000, text: "乙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
             // 镜 1 (5000..10000): 间隔 2000ms (6000..8000) 但内部有运动 0.12 -> 不裁
-            SubtitleCue { cue_id: "g3".into(), start_ms: 5400, end_ms: 6000, text: "丙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
-            SubtitleCue { cue_id: "g4".into(), start_ms: 8000, end_ms: 8800, text: "丁".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "g3".into(), start_ms: 5400, end_ms: 6000, text: "丙".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "g4".into(), start_ms: 8000, end_ms: 8800, text: "丁".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
         ];
         let mut moving_gap = vec![0.01_f32; 50];
         moving_gap[18] = 0.12;
@@ -3819,6 +3934,7 @@ mod tests {
         // 3. 防闪帧吸附绝不推翻声学谷值退让（活跃轻尾音在距镜首 150ms 处仍被保护）
         let mut p_ac = multi_clip_project(dir.path(), &[3000, 2000]);
         p_ac.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "ac1".into(),
             start_ms: 400,
             end_ms: 1500,
@@ -3901,7 +4017,7 @@ mod tests {
             "test script_context must be valid codex context"
         );
         p_pace.subtitles = vec![
-            SubtitleCue { cue_id: "p1".into(), start_ms: 600, end_ms: 1400, text: "说".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
+            SubtitleCue { words: Vec::new(), avoid_margin_bp: None, cue_id: "p1".into(), start_ms: 600, end_ms: 1400, text: "说".into(), role: "dialogue".into(), speaker: None, typo_hint: None },
         ];
         let wp = windows(&p_pace, &agg, &[(600, 1400)]).unwrap();
         let pf0 = resolve_window_pacing(&p_pace, &wp, 0);
@@ -4162,6 +4278,7 @@ mod tests {
         let mut p = multi_clip_project(dir.path(), &[3500, 3500, 2000]);
         p.subtitles = vec![
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "w1".into(),
                 start_ms: 1000,
                 end_ms: 3000,
@@ -4171,6 +4288,7 @@ mod tests {
                 typo_hint: None,
             },
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "w2".into(),
                 start_ms: 4700,
                 end_ms: 6500,
@@ -4241,6 +4359,7 @@ mod tests {
         };
         let mut p = multi_clip_project(dir.path(), &[2800, 2000]);
         p.subtitles = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "b1".into(),
             start_ms: 0,
             end_ms: 150,
@@ -4421,6 +4540,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = multi_clip_project(dir.path(), &[4_000, 4_000]);
         p.subtitles = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 1_200,
             end_ms: 2_200,
@@ -4431,6 +4551,7 @@ mod tests {
         }];
         // Add full-episode MRX separated a5 clip: collect_aggressive_acoustics must NOT treat it as full anchor.
         p.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "sep_a5".into(),
             track_id: "a5".into(),
             label: "分离环境音效 (本地 MRX)".into(),

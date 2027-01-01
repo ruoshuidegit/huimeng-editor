@@ -105,7 +105,7 @@ pub(crate) fn build_original_music_conflict_points(
         .filter_map(|(os, oe)| {
             let lo = clip_start_ms.max(os);
             let hi = c_end.min(oe);
-            (hi > lo.saturating_add(500)).then_some((lo - clip_start_ms, hi - clip_start_ms))
+            (hi > lo.saturating_add(500)).then(|| (lo - clip_start_ms, hi - clip_start_ms))
         })
         .collect();
     raw_ov.sort_by_key(|v| v.0);
@@ -381,7 +381,7 @@ pub(crate) fn apply_scoring_mix_patch(project: &mut ProjectFile, patch: &Scoring
     sync_audio_tracks_from_mix(project);
 }
 
-fn eval_gain_points_at(pts: &[GainPoint], t_ms: u64) -> f64 {
+pub(super) fn eval_gain_points_at(pts: &[GainPoint], t_ms: u64) -> f64 {
     if pts.is_empty() {
         return 1.0;
     }
@@ -2087,6 +2087,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "aaaa".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2109,6 +2110,7 @@ mod tests {
 
         // When explicit subtitles exist, preserve exact subtitle gaps regardless of non_silent_spans.
         proj.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 2_000,
             end_ms: 4_000,
@@ -2170,6 +2172,7 @@ mod tests {
 
         let mut clips = vec![
             crate::editor_core::model::AudioClip {
+                word_anchor: None,
                 clip_id: "b1".into(),
                 track_id: "a3".into(),
                 label: "B1".into(),
@@ -2192,6 +2195,7 @@ mod tests {
                 waveform_peaks: Vec::new(),
             },
             crate::editor_core::model::AudioClip {
+                word_anchor: None,
                 clip_id: "b2".into(),
                 track_id: "a3".into(),
                 label: "B2".into(),
@@ -2281,6 +2285,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "bbbb".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2294,6 +2299,7 @@ mod tests {
         ];
         proj.audio_clips = vec![
             AudioClip {
+                word_anchor: None,
                 clip_id: "auto_unlocked".into(),
                 track_id: "a3".into(),
                 label: "BGM".into(),
@@ -2316,6 +2322,7 @@ mod tests {
                 waveform_peaks: Vec::new(),
             },
             AudioClip {
+                word_anchor: None,
                 clip_id: "auto_locked".into(),
                 track_id: "a3".into(),
                 label: "LOCKED".into(),
@@ -2367,6 +2374,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1024,
                     sha256_prefix: "cccc".into(),
+                    source_clock: None,
                     preview: None,
                 },
             );
@@ -2384,6 +2392,7 @@ mod tests {
                 });
             }
             proj.audio_clips = vec![AudioClip {
+                word_anchor: None,
                 clip_id: "auto_1".into(),
                 track_id: "a3".into(),
                 label: "BGM".into(),

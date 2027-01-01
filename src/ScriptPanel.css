@@ -13,36 +13,53 @@
 .hm-story-entry strong { font-size: 13px; color: #f4f5fe; }
 .hm-story-entry small, .hm-script-dialog small { font-size: 11px; color: var(--hm-muted); line-height: 1.55; }
 .hm-script-dialog {
-  color: #eef0fc; background: var(--hm-surface); width: min(940px, 94vw);
-  max-height: 88vh; padding: 0; border-radius: 14px; border: 1px solid var(--hm-line);
-  box-shadow: 0 24px 86px #03040788; font-size: 13px;
+  color: var(--text-primary);
+  background: var(--overlay-bg);
+  width: min(940px, 94vw);
+  max-height: 88vh;
+  padding: 0;
+  border-radius: var(--radius-lg, 14px);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
 }
+.hm-script-dialog:modal { overscroll-behavior: contain; }
 .hm-script-dialog[open] { display: flex; flex-direction: column; }
-.hm-script-dialog::backdrop { background: #03050acc; backdrop-filter: blur(4px); }
+.hm-script-dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px); }
 .hm-script-dialog :is(header,footer), .hm-script-section { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hm-script-dialog :is(header,footer) { padding: 14px 20px; flex: none; }
 .hm-script-dialog header { border-bottom: 1px solid var(--hm-line); }
 .hm-script-dialog h2 { font-size: 18px; margin: 0 0 3px; }
 .hm-script-dialog h3 { font-size: 13px; flex: none; margin: 0; }
-.hm-script-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: 0; overflow: auto; }
+.hm-script-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
 .hm-script-main > section { min-width: 0; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
 .hm-script-main > section + section { border-left: 1px solid var(--hm-line); }
 .hm-script-pick {
   display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
-  border: 1px dashed #888eb655; border-radius: 10px; padding: 18px 10px; background: #8585fb09;
+  border: 1px dashed var(--border-color); border-radius: 10px; padding: 18px 10px;
+  background: color-mix(in srgb, var(--primary-color) 6%, var(--tint-1));
   color: var(--hm-tint); gap: 7px; cursor: pointer;
 }
 .hm-script-pick b, .hm-script-dialog header small { overflow-wrap: anywhere; }
 .hm-script-guide { display: grid; grid-template-columns: auto 1fr; gap: 18px 12px; padding-block: 8px; }
 .hm-script-guide svg { color: var(--hm-tint); }
 .hm-script-guide p, .hm-script-beat p {
-  line-height: 1.6; font-size: 12px; margin: 4px 0 0; color: #c3cadd; overflow-wrap: anywhere;
+  line-height: 1.6; font-size: 12px; margin: 4px 0 0; color: var(--text-regular); overflow-wrap: anywhere;
 }
 .hm-script-notice {
-  margin-top: auto; padding: 11px 13px; border-radius: 8px; background: #8585fb10;
-  border: 1px solid var(--hm-line); font-size: 12px; color: #c9cfe1; line-height: 1.65;
+  margin-top: auto; padding: 11px 13px; border-radius: 8px;
+  background: color-mix(in srgb, var(--primary-color) 8%, var(--tint-1));
+  border: 1px solid var(--hm-line); font-size: 12px; color: var(--text-regular); line-height: 1.65;
 }
-.hm-script-beat { border: 1px solid var(--hm-line); border-radius: 9px; background: #7376b509; }
+.hm-script-beat { border: 1px solid var(--hm-line); border-radius: 9px; background: var(--tint-1); }
 .hm-script-beat[open] { border-color: color-mix(in srgb, var(--hm-accent) 42%, var(--hm-line)); }
 .hm-script-beat summary { padding: 12px 13px; cursor: pointer; color: var(--hm-tint); overflow-wrap: anywhere; }
 .hm-script-beat summary small { display: block; margin-top: 4px; }
@@ -51,8 +68,20 @@
 .hm-script-beat input[type="range"] { padding: 0; accent-color: var(--hm-accent-bright); }
 @media(min-width: 691px) {
   .hm-script-main.is-review { grid-template-rows: minmax(0,1fr); overflow: hidden; }
-  .hm-script-main.is-review > section { overflow: auto; scrollbar-width: thin; min-height: 0; }
+  .hm-script-main.is-review > section {
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+    min-height: 0;
+  }
   .hm-script-beat { flex: none; }
+}
+@supports not (scrollbar-color: auto) {
+  .hm-script-main, .hm-script-main.is-review > section { scrollbar-width: auto; }
+  .hm-script-main::-webkit-scrollbar, .hm-script-main.is-review > section::-webkit-scrollbar { width: 7px; }
+  .hm-script-main::-webkit-scrollbar-thumb, .hm-script-main.is-review > section::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 999px; }
+  .hm-script-main::-webkit-scrollbar-track, .hm-script-main.is-review > section::-webkit-scrollbar-track { background: transparent; }
 }
 .hm-script-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 12px; }
 .hm-script-wide { grid-column: 1 / -1; overflow-wrap: anywhere; }
@@ -62,7 +91,7 @@
 .hm-script-pack { display: flex; align-items: center; gap: 7px; color: var(--hm-tint); font-size: 12px; }
 .hm-cast-fields { color: var(--hm-tint); font-size: 12px; }
 .hm-cast-fields summary { cursor: pointer; padding-block: 4px; line-height: 1.55; }
-.hm-cast-fields > div { margin-top: 9px; padding: 10px 12px; background: #8084d10a; border: 1px solid var(--hm-line); border-radius: 8px; }
+.hm-cast-fields > div { margin-top: 9px; padding: 10px 12px; background: var(--tint-1); border: 1px solid var(--hm-line); border-radius: 8px; }
 .hm-cast-fields strong, .hm-cast-fields small { display: block; margin-bottom: 5px; }
 .hm-cast-fields .hm-script-fields { grid-template-columns: 1.6fr 1fr; margin-top: 8px; }
 .hm-script-dialog footer { border-top: 1px solid var(--hm-line); }

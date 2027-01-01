@@ -149,6 +149,9 @@ pub fn setup_agents_in_home(
     apply: bool,
     bin_override: Option<&str>,
 ) -> Result<AgentSetupResult, EditorError> {
+    if apply && cfg!(feature="commercial-gui"){
+        return Err(EditorError::invalid_input("商业版只支持统一的 huimeng-cli Skill"))
+    }
     let bin_path = bin_override
         .map(|s| s.to_string())
         .unwrap_or_else(resolve_hm_edit_binary_display);
@@ -167,6 +170,23 @@ pub fn setup_agents_in_home(
             .collect()
     };
 
+    // 开发版也须在首次写入前检查所有目标，不能覆盖用户自定义 Skill。
+    if apply {
+        for target in &normalized_targets{
+            if !matches!(target.as_str(),"codex"|"workbuddy"|"claude"){return Err(EditorError::invalid_input("未知的宿主"))}
+            let base=home.join(format!(".{target}"));
+            let dest=base.join("skills/hm-edit/SKILL.md");
+            let cfg=match target.as_str(){"codex"=>base.join("config.toml"),"workbuddy"=>base.join("mcp.json"),_=>home.join(".claude.json")};
+            let template=built_in_skill_markdown("__HM_BINARY__");
+            let (head,tail)=template.split_once("__HM_BINARY__").ok_or_else(||EditorError::invalid_input("内置 Skill 缺少命令位置"))?;
+            let managed=||fs::read_to_string(&dest).is_ok_and(|old|
+                old.strip_prefix(head).and_then(|s|s.strip_suffix(tail)).is_some_and(|cmd|!cmd.is_empty()&&!cmd.contains(['\n','\r'])));
+            if dest.ancestors().take_while(|p|*p!=home).any(Path::is_symlink)||cfg.is_symlink()
+                ||dest.exists()&&!managed() {
+                return Err(EditorError::invalid_input("存在同名自定义 Skill 或符号链接，请先核对目标"))
+            }
+        }
+    }
     let mut plans = Vec::new();
     for target in normalized_targets {
         match target.as_str() {
@@ -368,6 +388,11 @@ mod tests {
     fn agent_setup_dry_run_never_writes_and_apply_preserves_existing_keys() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
+        if cfg!(feature="commercial-gui"){
+            assert!(setup_agents_in_home(home,&[],true,None).is_err());
+            assert_eq!(fs::read_dir(home).unwrap().count(),0);
+            return;
+        }
         fs::create_dir_all(home.join(".codex")).unwrap();
         fs::write(
             home.join(".codex/config.toml"),
@@ -421,6 +446,14 @@ mod tests {
         )
         .unwrap();
         assert!(same.targets.iter().all(|t| !t.mcp_config_updated));
+
+        let custom=home.join(".claude/skills/hm-edit/SKILL.md");
+        let original=fs::read(&custom).unwrap();
+        fs::write(&custom,"自定义内容").unwrap();
+        assert!(setup_agents_in_home(home,&["codex".into(),"claude".into()],true,Some("/new/hm-edit")).is_err());
+        assert_eq!(fs::read_to_string(&custom).unwrap(),"自定义内容");
+        assert_eq!(fs::read_to_string(home.join(".codex/config.toml")).unwrap(),toml);
+        fs::write(custom,original).unwrap();
 
         // Updates stale binary path while preserving neighboring keys
         let updated = setup_agents_in_home(

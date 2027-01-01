@@ -4139,6 +4139,7 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
                 );
                 imported_clip_ids.push(clip_id.clone());
                 new_clips.push(AudioClip {
+                    word_anchor: None,
                     clip_id,
                     track_id: "a3".to_string(),
                     label: title.chars().take(40).collect(),
@@ -4168,6 +4169,7 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
                 );
                 imported_clip_ids.push(clip_id.clone());
                 new_clips.push(AudioClip {
+                    word_anchor: None,
                     clip_id,
                     track_id: "a3".to_string(),
                     label: title.chars().take(40).collect(),
@@ -4239,6 +4241,7 @@ pub fn run_episode_cloud_score_batch_with_lib_and_root(
                         format!("{}・续{}", title.chars().take(34).collect::<String>(), tile_idx)
                     };
                     new_clips.push(AudioClip {
+                        word_anchor: None,
                         clip_id,
                         track_id: "a3".to_string(),
                         label,
@@ -4656,6 +4659,7 @@ pub fn import_scoring_job_with_library(
             }
         }
         project.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: clip_id.clone(),
             track_id,
             label,
@@ -5688,6 +5692,7 @@ pub fn separate_project_audio_in_dir(
                 &format!("sep:{stem}:{start_ms}:{end_ms}:{}", project.revision),
             );
             let clip = AudioClip {
+                word_anchor: None,
                 clip_id,
                 track_id,
                 label,
@@ -5788,10 +5793,12 @@ mod tests {
                 has_audio: true,
                 size_bytes: 2048,
                 sha256_prefix: "aabb".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         proj.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 2_000,
             end_ms: 6_000,
@@ -5926,7 +5933,7 @@ mod tests {
         let mut project = init_project_from_media(None, MediaAsset {
             media_id: "m1".into(), path: "sample.mp4".into(), duration_ms: 9000,
             width: 1280, height: 720, fps: 24.0, has_audio: true,
-            size_bytes: 1024, sha256_prefix: "abc".into(), preview: None,
+            size_bytes: 1024, sha256_prefix: "abc".into(), source_clock: None, preview: None,
         });
         let tmp = tempfile::tempdir().unwrap();
         let tools = FfmpegTools {
@@ -6032,6 +6039,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "test".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -6139,6 +6147,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "test".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -6193,7 +6202,7 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 })
                 .collect(),
         }];
@@ -6367,6 +6376,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "test".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -6378,7 +6388,7 @@ mod tests {
                 start_ms: (i as u64) * 35_000, duration_ms: 35_000, source_in_ms: 0,
                 speed: 1.0, volume: 1.0, muted: false, locked: false,
                 fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
-                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None, reverse: false,
             })
             .collect();
         let mk_dir = |prof: &str, intensity: u8| super::super::script_context::SceneDirection {
@@ -6437,7 +6447,7 @@ mod tests {
             MediaAsset {
                 media_id: "m1".into(), path: "ep1.mp4".into(), duration_ms: 90_000,
                 width: 854, height: 480, fps: 24.0, has_audio: true, size_bytes: 0,
-                sha256_prefix: "test".into(), preview: None,
+                sha256_prefix: "test".into(), source_clock: None, preview: None,
             },
         );
         p.tracks[0].clips = ["第1场・片段1", "第2场・片段1", "第3场・片段1"]
@@ -6448,7 +6458,7 @@ mod tests {
                 start_ms: (i as u64) * 30_000, duration_ms: 30_000, source_in_ms: 0,
                 speed: 1.0, volume: 1.0, muted: false, locked: false,
                 fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
-                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None, reverse: false,
             })
             .collect();
         let mk_dir = |prof: &str, intensity: u8| super::super::script_context::SceneDirection {
@@ -6517,7 +6527,7 @@ mod tests {
             MediaAsset {
                 media_id: "m1".into(), path: "ep1.mp4".into(), duration_ms: 50_000,
                 width: 854, height: 480, fps: 24.0, has_audio: true, size_bytes: 0,
-                sha256_prefix: "test".into(), preview: None,
+                sha256_prefix: "test".into(), source_clock: None, preview: None,
             },
         );
         p.tracks[0].clips = vec![
@@ -6525,13 +6535,13 @@ mod tests {
                 clip_id: "c0".into(), media_id: "m1".into(), label: "第1场".into(),
                 start_ms: 0, duration_ms: 25_000, source_in_ms: 0, speed: 1.0, volume: 1.0,
                 muted: false, locked: false, fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
-                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None, reverse: false,
             },
             TrackClip {
                 clip_id: "c1".into(), media_id: "m1".into(), label: "第2场".into(),
                 start_ms: 25_000, duration_ms: 25_000, source_in_ms: 0, speed: 1.0, volume: 1.0,
                 muted: false, locked: false, fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
-                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None, reverse: false,
             },
         ];
         let cfg = ScoringConfig::default();
@@ -6799,6 +6809,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -6889,6 +6900,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "p0".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7098,6 +7110,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1000,
             sha256_prefix: "deadbeef".into(),
+            source_clock: None,
             preview: None,
         };
         let mut proj = init_project_from_media(Some("AlignTest".into()), asset);
@@ -7196,6 +7209,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7296,6 +7310,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "b".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7318,7 +7333,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         }];
         ep_b.script_context = Some(super::super::script_context::ScriptContext {
             source_name: "完全不同剧集乙_第1集".into(),
@@ -7444,6 +7459,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "p273".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7711,6 +7727,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "lf".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7734,7 +7751,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             })
             .collect();
 
@@ -7864,7 +7881,12 @@ mod tests {
             title: title.into(),
             aliases: Vec::new(),
             size_bytes: fs::metadata(path).unwrap().len(),
-            mtime_ms: 1,
+            mtime_ms: fs::metadata(path)
+                .unwrap()
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64),
             online: true,
             asset_kind: AssetKind::Music,
             vocal_class: VocalClass::Instrumental,
@@ -7929,6 +7951,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "lp".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -7951,7 +7974,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         }];
         p.script_context = Some(super::super::script_context::ScriptContext {
             source_name: "懒探测测试_第1集".into(),
@@ -8055,6 +8078,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "cl".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -8165,6 +8189,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "ch".into(),
+                source_clock: None,
                 preview: None,
             },
         );

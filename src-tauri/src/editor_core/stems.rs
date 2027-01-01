@@ -317,7 +317,7 @@ fn run_ffmpeg_audio_filter(
     Ok(())
 }
 
-fn sanitize_stem_prefix(name: &str) -> String {
+pub(super) fn sanitize_stem_prefix(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -402,8 +402,9 @@ fn render_audio_track_stem(
             String::new()
         };
         let tag = format!("s_{idx}");
+        let window=super::dialogue_finish::chain(mix,&clip.track_id,&clip.clip_id,clip.source_in_ms,clip.source_in_ms.saturating_add(clip.effective_source_duration_ms()),&tag);
         filters.push(format!(
-            "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{auto_filter},volume={vol:.3}{delay}[{tag}]"
+            "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{window}{tempo},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{auto_filter},volume={vol:.3}{delay}[{tag}]"
         ));
         labels.push(format!("[{tag}]"));
     }
@@ -458,6 +459,7 @@ fn render_original_stem(
     let Some(v_track) = project.primary_video_track() else {
         return Ok(false);
     };
+    super::dialogue_finish::validate(project)?;
     let mix = &project.audio_mix;
     if mix.mute_original_audio
         || mix.original_volume <= 0.001
@@ -498,24 +500,7 @@ fn render_original_stem(
     if v_inputs.is_empty() {
         return Ok(false);
     }
-    let fps = if project.fps > 1.0 { project.fps } else { 30.0 };
-    let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_black_after: HashMap<usize, u64> = HashMap::new();
-    for (idx, tj) in &resolved_jumps {
-        if *idx + 1 >= v_clips.len() {
-            continue;
-        }
-        let gap = v_clips[*idx + 1]
-            .start_ms
-            .saturating_sub(v_clips[*idx].end_ms());
-        if gap < tj.black_duration_ms {
-            let b_frames = ((tj.black_duration_ms as f64) * fps / 1000.0)
-                .round()
-                .max(1.0) as u64;
-            let b_ms = (b_frames as f64 * 1000.0 / fps).round() as u64;
-            jump_black_after.insert(*idx, b_ms);
-        }
-    }
+    let jump_black_after = super::time_map::black_inserts(project);
     let total_s = project.rendered_total_duration_ms().max(100) as f64 / 1000.0;
     let mut filters = Vec::new();
     let mut cat_inputs = String::new();
@@ -534,8 +519,9 @@ fn render_original_stem(
             let asset = project.find_media(&clip.media_id).unwrap();
             let timing = super::render::build_clip_audio_timing_with_declick(&v_clips, i, asset);
             let fb_af = super::render::build_flashback_audio_filter(clip);
+            let window=super::dialogue_finish::chain(mix,"a1",&clip.clip_id,clip.source_in_ms,clip.source_in_ms.saturating_add(clip.source_used_ms()),&format!("v{i}"));
             filters.push(format!(
-                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{timing}[a{i}]"
+                "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{window}{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{timing}[a{i}]"
             ));
         } else {
             let dur_s =
@@ -544,8 +530,8 @@ fn render_original_stem(
         }
         cat_inputs.push_str(&format!("[a{i}]"));
         concat_count += 1;
-        if let Some(&b_ms) = jump_black_after.get(&i) {
-            let b_dur_s = b_ms as f64 / 1000.0;
+        if let Some(jump) = jump_black_after.get(&i) {
+            let b_dur_s = jump.duration_ms() as f64 / 1000.0;
             filters.push(format!("anullsrc=r=48000:cl=stereo:d={b_dur_s:.3}[ab{i}]"));
             cat_inputs.push_str(&format!("[ab{i}]"));
             concat_count += 1;
@@ -556,7 +542,7 @@ fn render_original_stem(
     ));
 
     let af_preset = super::audio_finish::AudioFinishPreset::from_option(mix.audio_finish_preset.as_deref());
-    let cut_denoise = super::audio_finish::build_cut_denoise_chain(af_preset);
+    let cut_denoise = if mix.denoise_backend.is_none(){super::audio_finish::build_cut_denoise_chain(af_preset)}else{String::new()};
     let dub_spans = if apply_ducking && mix.duck_original_on_dub {
         merge_intervals(dub_clips.iter().map(|c| (c.start_ms, c.end_ms())).collect())
     } else {
@@ -639,12 +625,13 @@ pub(super) fn render_original_wav(
 /// 预览只缓存一条按主轨时间排列的原声。音量、静音和配音闪避由播放器实时处理。
 #[derive(Default)]
 pub(crate) struct PreviewAudio {
+    dubs:Option<(String,tempfile::TempDir,std::collections::BTreeMap<String,PathBuf>)>,
     current: Option<(String, tempfile::TempDir)>,
 }
 
 impl PreviewAudio {
     pub(crate) fn clear(&mut self) {
-        self.current = None;
+        self.current = None;self.dubs=None;
     }
 
     fn key(project: &ProjectFile) -> Result<String, EditorError> {
@@ -652,6 +639,10 @@ impl PreviewAudio {
             .ok_or_else(|| EditorError::invalid_input("当前工程没有主视频轨"))?;
         let mut hash = Sha256::new();
         hash.update(project.project_id.as_bytes());
+        if project.audio_mix.denoise_windows.iter().any(|v|v.track_id=="a1"){
+            hash.update(super::workspace::digest(&(&project.audio_mix.audio_finish_preset,&project.audio_mix.denoise_backend,
+                project.audio_mix.denoise_windows.iter().filter(|w|w.track_id=="a1").collect::<Vec<_>>()))?);
+        }
         for clip in &track.clips {
             let media = project.find_media(&clip.media_id)
                 .ok_or_else(|| EditorError::not_found("无法定位原声素材"))?;
@@ -664,6 +655,38 @@ impl PreviewAudio {
         Ok(hex::encode(hash.finalize()))
     }
 
+    pub(crate) fn prepare_dubs(&mut self,p:&ProjectFile,dir:&Path)->Result<std::collections::BTreeMap<String,PathBuf>,EditorError>{
+        use super::dialogue_finish as noise;
+        let mix=noise::for_output(p)?;
+        let clips=p.audio_clips.iter().filter(|a|a.track_id=="a2"&&mix.denoise_windows.iter().any(|w|w.track_id=="a2"&&w.clip_id==a.clip_id)).collect::<Vec<_>>();
+        if noise::backend(&mix)?!="ffmpeg"||clips.is_empty(){self.dubs=None;return Ok(Default::default())}
+        if clips.iter().map(|a|a.effective_source_duration_ms()).fold(0u64,u64::saturating_add)>2_700_000{return Err(EditorError::invalid_input("配音预览超过缓存预算，请分段试听"))}
+        let key=super::workspace::digest(&(&p.project_id,dir,&clips,&mix.denoise_windows,&mix.audio_finish_preset))?;
+        if let Some((prior,_,files))=&self.dubs{if prior==&key&&files.values().all(|v|v.is_file()){return Ok(files.clone())}}
+        super::workspace::dir(dir)?;
+        let folder=tempfile::Builder::new().prefix("preview-dub-").tempdir_in(dir).map_err(super::workspace::io_error)?;
+        let tools=super::ffmpeg::resolve_ffmpeg_tools()?;
+        let mut files=std::collections::BTreeMap::new();
+        for (i,c) in clips.iter().enumerate(){
+            let a=c.source_in_ms;let b=a.saturating_add(c.effective_source_duration_ms());
+            let chain=noise::chain(&mix,"a2",&c.clip_id,a,b,"preview");
+            if chain.is_empty(){continue}
+            let file=folder.path().join(format!("clip-{i}.wav"));
+            // 时间线播放端另行应用剪辑速率、包络和音量，这里只准备等长原速对白。
+            let mut dry=(*c).clone();
+            dry.start_ms=0;dry.speed=1.;dry.duration_ms=b-a;dry.volume=1.;
+            dry.fade_in_ms=0;dry.fade_out_ms=0;dry.gain_points.clear();
+            let duck=super::dialogue::Ducking::new(&mix,vec![],0);
+            if !render_audio_track_stem(&tools,&[dry],&duck,&mix,1.,(b-a)as f64/1000.,
+                &folder.path().join(format!("preview-{i}.filter")),"wav",&file)?{
+                return Err(EditorError::invalid_input("配音预览没有可用区间"))
+            }
+            files.insert(c.clip_id.clone(),file);
+        }
+        noise::validate(p)?;
+        self.dubs=Some((key,folder,files.clone()));
+        Ok(files)
+    }
     pub(crate) fn prepare(
         &mut self, mut project: ProjectFile, dir: &Path,
     ) -> Result<Option<PathBuf>, EditorError> {
@@ -671,6 +694,7 @@ impl PreviewAudio {
         if project.total_duration_ms().saturating_mul(192) > 512 * 1024 * 1024 {
             return Ok(None);
         }
+        super::dialogue_finish::validate(&project)?;
         let key = Self::key(&project)?;
         if let Some((saved, folder)) = &self.current {
             let file = folder.path().join("preview.wav");
@@ -678,7 +702,12 @@ impl PreviewAudio {
                 return Ok(Some(file));
             }
         }
-        project.audio_mix = Default::default();
+        let mix=std::mem::take(&mut project.audio_mix);
+        if mix.denoise_windows.iter().any(|v|v.track_id=="a1"){
+            project.audio_mix.denoise_backend=mix.denoise_backend;
+            project.audio_mix.audio_finish_preset=mix.audio_finish_preset;
+            project.audio_mix.denoise_windows=mix.denoise_windows.into_iter().filter(|v|v.track_id=="a1").collect();
+        }
         project.audio_clips.clear();
         project.time_jumps.clear();
         project.ending_preset = None;
@@ -770,7 +799,7 @@ pub fn export_project_stems(
         let total_ms = project.rendered_total_duration_ms().max(100);
         let total_s = total_ms as f64 / 1000.0;
         let has_time_jumps = !project.time_jump_shifts_ms().is_empty();
-        let mix = project.audio_mix.clone();
+        let mix=super::dialogue_finish::for_output(project)?;
         let mut dub_clips = active_dub_clips(project);
         let mut bgm_clips: Vec<AudioClip> = project
             .audio_clips
@@ -782,7 +811,7 @@ pub fn export_project_stems(
             super::automix::enforce_bgm_seamless_non_overlap(&mut bgm_clips, &mix);
         }
         if has_time_jumps {
-            dub_clips = project.split_audio_clips_across_time_jumps(dub_clips);
+            dub_clips = project.split_dubs_for_mix(dub_clips);
             bgm_clips = project.split_audio_clips_across_time_jumps(bgm_clips);
         }
 
@@ -1156,21 +1185,7 @@ pub fn export_project_stems(
 
         // 5. Subtitle SRT
         if include_subtitles && !project.subtitles.is_empty() {
-            let shifted_subs: Vec<SubtitleCue> = if has_time_jumps {
-                project
-                    .subtitles
-                    .iter()
-                    .filter_map(|cue| {
-                        let (s, e) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms)?;
-                        let mut c = cue.clone();
-                        c.start_ms = s;
-                        c.end_ms = e;
-                        Some(c)
-                    })
-                    .collect()
-            } else {
-                project.subtitles.clone()
-            };
+            let shifted_subs = project.output_subtitles();
             let srt_bytes =
                 format_srt_from_cues_with_packaging(&shifted_subs, &project.packaging)
                     .into_bytes();
@@ -1529,6 +1544,7 @@ mod tests {
     fn srt_formatter_orders_cues_with_standard_clocks() {
         let cues = vec![
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "c2".into(),
                 start_ms: 5_200,
                 end_ms: 7_005,
@@ -1538,6 +1554,7 @@ mod tests {
                 typo_hint: None,
             },
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "c1".into(),
                 start_ms: 500,
                 end_ms: 2_000,
@@ -1554,6 +1571,7 @@ mod tests {
         let mut pkg = super::super::styles::Packaging::default();
         pkg.subtitle_display_replace_preset = Some("short_drama_cn".into());
         let replaced_cues = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "d1".into(),
             start_ms: 0,
             end_ms: 1_000,
@@ -1624,6 +1642,7 @@ mod tests {
             has_audio: true,
             size_bytes: fs::metadata(p).unwrap().len(),
             sha256_prefix: id.into(),
+            source_clock: None,
             preview: None,
         };
         let mut proj = super::super::model::init_project_from_media_list(
@@ -1653,6 +1672,7 @@ mod tests {
         });
         proj.audio_mix.music_duck = true;
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "bgm_post".into(),
             track_id: "a3".into(),
             label: "后段配乐".into(),
@@ -1675,6 +1695,7 @@ mod tests {
             waveform_peaks: Vec::new(),
         });
         proj.subtitles = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 1200,
             end_ms: 1800,
@@ -1783,6 +1804,7 @@ mod tests {
             volume: 1.0,
         });
         proj.audio_clips.push(AudioClip {
+            word_anchor: None,
             clip_id: "bgm1".into(),
             track_id: "a3".into(),
             label: "主旋律".into(),

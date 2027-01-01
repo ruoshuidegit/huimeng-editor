@@ -15,6 +15,9 @@ export interface VerifiedPostFinishReport {
   verified_json_path?: string | null;
   target_fps: number;
   actual_fps: number;
+  target_lufs?: number;
+  integrated_lufs?: number;
+  loudness_passed?: boolean;
   decoded_duration_ms: number;
   expected_duration_ms: number;
   segment_count: number;
@@ -175,7 +178,7 @@ export function StructureAndCastPanel({
         </button>
 
         {timeJumps.length > 0 && (
-          <div className="hm-pane-stack" style={{ marginTop: 8 }}>
+          <div className="hm-pane-stack hm-has-top-gap">
             {timeJumps.map((tj) => {
               const clipIdx = clips.findIndex((c) => c.clip_id === tj.after_clip_id);
               return (
@@ -362,14 +365,13 @@ export function StructureAndCastPanel({
           </button>
         </div>
         {introducedCharacters.length > 0 ? (
-          <div className="hm-rhythm-pills" style={{ marginTop: 8 }}>
+          <div className="hm-rhythm-pills hm-has-top-gap">
             {introducedCharacters.map((name) => (
               <span key={name} className="hm-spec-chip">
                 {name}
                 <button
                   type="button"
                   className="hm-link-btn"
-                  style={{ marginLeft: 4 }}
                   disabled={busy}
                   aria-label={`移除 ${name}`}
                   onClick={() =>
@@ -390,7 +392,7 @@ export function StructureAndCastPanel({
             </button>
           </div>
         ) : (
-          <p className="hm-muted-note" style={{ marginTop: 6 }}>
+          <p className="hm-muted-note hm-has-top-gap-sm">
             暂无跨集已落牌记录（云端拉取分集时会自动同步）。
           </p>
         )}
@@ -489,25 +491,27 @@ export function PostFinishExportCard({
       </button>
 
       {lastRenderHiss?.hf_hiss_warning && (
-        <p className="hm-draft-warn" style={{ marginTop: 8 }}>
+        <p className="hm-draft-warn hm-has-top-gap">
           {lastRenderHiss.hf_hiss_warning}
         </p>
       )}
       {lastRenderHiss?.quiet_hf_hiss_p10_dbfs != null && (
-        <div className="hm-mini-receipt" style={{ marginTop: 6 }}>
+        <div className="hm-mini-receipt hm-has-top-gap-sm">
           <span>安静段高频底噪 (P10)</span>
           <strong>{lastRenderHiss.quiet_hf_hiss_p10_dbfs.toFixed(1)} dBFS</strong>
         </div>
       )}
 
       {lastReport && (
-        <div className="hm-mini-receipt" style={{ marginTop: 8, flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+        <div className="hm-mini-receipt is-column hm-has-top-gap">
           <strong>
-            {lastReport.passed ? "精修验收通过" : "精修已导出，请核对质检项"} · {lastReport.actual_fps} fps
+            {lastReport.passed ? "精修初检通过，待核验成片" : "精修已导出，请核对质检项"} · {lastReport.actual_fps} fps
           </strong>
           <span>
             隔离段 {lastReport.segment_count}（补帧 {lastReport.interpolated_segments} / 保护黑定 {lastReport.frozen_or_black_segments}）· {lastReport.interpolate_mode_used}
           </span>
+          {lastReport.integrated_lufs != null && <span>成片响度 {lastReport.integrated_lufs} LUFS · 目标 {lastReport.target_lufs} LUFS</span>}
+          {lastReport.loudness_passed === false && <span>响度未通过，请检查音轨与增益后重新导出。</span>}
           {lastReport.triage_summary && (
             <span>
               {triageTierLabels.major_reshoot} {lastReport.triage_summary.major_reshoot_count} ·{" "}

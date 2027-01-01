@@ -457,10 +457,11 @@ fn video_filter(
         "(({})*{factor:.15}+max(0,PTS*TB*1000-{end}))/(1000*TB)",
         terms.join("+")
     );
+    let frame_rate=super::time_map::fps_arg(fps);
     let sampling = if interpolate {
-        format!("minterpolate=fps={fps:.3}:mi_mode=mci:me_mode=bidir:mb_size=16:search_param=8:scd=fdiff")
+        format!("minterpolate=fps={frame_rate}:mi_mode=mci:me_mode=bidir:mb_size=16:search_param=8:scd=fdiff")
     } else {
-        format!("fps={fps:.3}:round=near")
+        format!("fps={frame_rate}:round=near")
     };
     // 克隆末帧只用于运动补偿前瞻。真实输出以曲线所需帧数截断。
     // FFmpeg 7.1 按原始时基计算补帧间隔，需在切换到微秒时基前提供前瞻帧。
@@ -641,8 +642,8 @@ pub fn render_curve(
     let segment = window(tools, asset, source_in_ms, length)?;
     let source = Path::new(&asset.path);
     let factor = duration_ms as f64 / elapsed_ms(points, length as f64);
-    let fps = (fps * 1000.0).round() / 1000.0;
-    let frames = (duration_ms * (fps * 1000.0).round() as u64).div_ceil(1_000_000);
+    let (n,d)=super::time_map::rate_pair(fps);
+    let frames=(duration_ms*u64::from(n)).div_ceil(1000*u64::from(d));
     let interpolate = interpolate
         && points
             .iter()
@@ -705,7 +706,7 @@ pub fn render_curve(
     let timescale = if fps.fract() == 0.0 {
         1000 * fps as u64
     } else {
-        (fps * 1000.0).round() as u64
+        u64::from(n)
     };
     let result = cmd
         .args([
@@ -722,7 +723,7 @@ pub fn render_curve(
             "-pix_fmt",
             "yuv420p",
             "-r",
-            &format!("{fps:.3}"),
+            &super::time_map::fps_arg(fps),
             "-fps_mode",
             "cfr",
             "-video_track_timescale",

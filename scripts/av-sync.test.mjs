@@ -186,3 +186,26 @@ test("副本复检通过才显示已修复，并区分初检与复检问题数",
   assert.equal(prior.fixable, true);
   assert.match(prior.detail, /2 项.*断音/);
 });
+
+test("只恢复当前成片的内置逐镜报告，旧回执只展示已有结论", async () => {
+  const { restoreCheck } = await import("../src/avSyncModel.ts");
+  const info = {artifact_id:"b",output_path:"/test/B.mp4",av_passed:true};
+  const report = {video_path:info.output_path,reference_kind:"project",status:"aligned"};
+  assert.equal(restoreCheck({...info,report},"b").report,report);
+  assert.match(restoreCheck(info,"b").history,/旧版/);
+  assert.equal(restoreCheck({...info,missing_report:true},"b").passed,false);
+  assert.equal(restoreCheck({...info,status:"stale"},"b"),null);
+  assert.equal(restoreCheck({...info,report},"a"),null);
+  assert.equal(restoreCheck({...info,report:{...report,reference_kind:"file"}},"b"),null);
+  assert.equal(restoreCheck({...info,report:{...report,video_path:"/test/A.mp4"}},"b"),null);
+});
+
+test("损坏的逐镜明细和空回执不能恢复为通过", async () => {
+  const {restoreCheck} = await import("../src/avSyncModel.ts");
+  assert.equal(restoreCheck(null,"id"),null);
+  const saved = {artifact_id:"id",av_passed:true,output_path:"/test/file.mp4",missing_report:true,
+    report:{video_path:"/test/file.mp4",reference_kind:"project",status:"aligned"}};
+  const info = restoreCheck(saved,"id");
+  assert.equal(info.report,undefined);
+  assert.equal(info.passed,false);
+});

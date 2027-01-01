@@ -45,13 +45,32 @@ fn usage_text() -> &'static str {
   hm-edit rhythm plan [--project <HMPROJ>] [--mode markers|beat_cuts] [--pace fast|natural|calm] [--max-markers 48] [--apply]
   hm-edit marker add [--project <HMPROJ>] --at-ms <MS> [--label <TEXT>] [--color <HEX>] [--marker-id <ID>]
   hm-edit marker remove [--project <HMPROJ>] (<MARKER_ID> | --marker-id <ID>)
-  hm-edit qc check --video <待检成片> (--project <HMPROJ> | --reference <同版参考片>) [--apply]
+  hm-edit qc diff [--project HMPROJ] --before A --after B --expect JSON
+  hm-edit model list|status|download|install|enable|cancel|remove [--id ID] [--input FILE|-] [--confirm]
+  hm-edit audio denoise|compare | beat query|record|detect|evaluate | library tags --input FILE|- [--confirm]
+  hm-edit template inspect|apply | series inspect|plan --input FILE|- [--confirm]
+  hm-edit timeline plan|candidate rank|candidate attach|candidate replace|dialogue reaction|polish select --input FILE|- [--confirm]
+  hm-edit qc joint|record|accept|benchmark|handoff --input FILE|- [--confirm]
+  hm-edit words list|source [--project HMPROJ] [--input FILE|-]
+  hm-edit transcript record|activate [--project HMPROJ] --input FILE|- [--confirm]
+  hm-edit anchor set|detach|remove [--project HMPROJ] --input FILE|- [--confirm]
+  hm-edit layout record|preview|apply|evaluate [--project HMPROJ] [--input FILE|-] [--confirm]
+  hm-edit alignment evaluate --input FILE|-
+  hm-edit version list|seal [--project HMPROJ]
+  hm-edit media inventory|query|relink [--project HMPROJ] [--input FILE|-] [--confirm]
+  hm-edit project upgrade|portable|recover [--project HMPROJ] [--input FILE|-]
+  hm-edit history revert [--project HMPROJ] --input FILE|- [--confirm]
+  hm-edit queue status|resume|cancel [--project HMPROJ] [--input FILE|-]
+  hm-edit qc check --video <待检成片> (--project <HMPROJ> [--expected-revision N] | --reference <同版参考片>) [--apply]
+    项目模式仅回写匹配的当前成片质检结果；--apply 另存修复副本。
   hm-edit sync check --video <剪映成片> (--project <HMPROJ> | --reference <同版参考片>) [--apply]
   hm-edit render mp4 [--project <HMPROJ>] [--output <MP4_FILE>] [--target-lufs -16.0]
   hm-edit render post-finish [--project <HMPROJ>] [--output <MP4_FILE>] [--target-lufs -16.0]
   hm-edit review list [--project <HMPROJ>] [--status open|addressed|dismissed|all]
   hm-edit review add [--project <HMPROJ>] --start-ms <MS> [--end-ms <MS>] [--target-type range|clip|subtitle|score_cue|marker] [--target-id <ID>] [--category pacing|cut|subtitle|audio|music|visual|other] --comment <TEXT>
   hm-edit review resolve [--project <HMPROJ>] --note-id <ID> [--status addressed|dismissed|open]
+  hm-edit clip freeze-frame|reverse|cancel --input FILE|- [--confirm]
+  hm-edit export otio|fcpxml|premiere_xml [--out-dir DIR] [--media-mode copy|link] [--overlay-mode baked_alpha|skip] [--burn-subtitles] [--start-frame N] [--fcpxml-version 1.10|1.11] [--production-fingerprint SHA]
   hm-edit export jianying [--project <HMPROJ>] [--write-local] [--out-dir <DIR>]
   hm-edit export stems [--project <HMPROJ>] [--mode full_zip|jianying_bgm] [--format wav|mp3] [--output <ZIP_FILE>] [--target-lufs -16.0] [--no-duck] [--no-subtitles]
   hm-edit export clips-zip [--project <HMPROJ>] [--output <ZIP_FILE>] [--no-audio]
@@ -133,7 +152,7 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
         }
         let key = arg.trim_start_matches("--");
         match key {
-            "auto-draft" | "confirm" | "write-local" | "no-write-local" | "codex" | "workbuddy"
+            "burn-subtitles" | "auto-draft" | "confirm" | "write-local" | "no-write-local" | "codex" | "workbuddy"
             | "claude" | "apply" | "dry-run" | "duck"
             | "no-duck" | "mute-original" | "unmute-original" | "auto-import" | "no-subtitles"
             | "keep-a3"
@@ -145,8 +164,9 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
                 booleans.insert(key.to_string());
                 i += 1;
             }
-            "project" | "video" | "name" | "reference" | "max-frames" | "out-dir" | "output" | "srt"
+            "application-version" | "version-id" | "start-frame" | "media-mode" | "overlay-mode" | "production-fingerprint" | "fcpxml-version" | "project" | "video" | "name" | "reference" | "max-frames" | "out-dir" | "output" | "srt"
             | "srt-content" | "glossary" | "expected-revision" | "author" | "source"
+            | "id" | "expected-note-seq" | "before" | "after" | "expect" | "plan-digest" | "region" | "idempotency-key" | "turn-id"
             | "summary" | "ops-json" | "ops-file" | "input" | "draft-id" | "target-lufs"
             | "bin" | "provider" | "voice" | "text" | "start-ms" | "end-ms"
             | "mode" | "track" | "file" | "volume" | "label" | "original-volume"
@@ -167,6 +187,9 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
                 }
                 let val = args[i + 1].clone();
+                if key == "format" && flags.contains_key("format") {
+                    return Err(EditorError::invalid_input("参数 --format 不能重复"));
+                }
                 if key == "project" {
                     project = Some(PathBuf::from(val));
                 } else if key == "video" {
@@ -245,27 +268,61 @@ fn run() -> Result<Option<Value>, EditorError> {
     }
 
     let proj_ref = parsed.project.as_deref();
+    if let Some(format) = parsed.flags.get("format") {
+        if matches!(group, "render" | "export") {
+            let method = format!("{group}.{}", sub.replace('-', "_"));
+            huimeng_editor_lib::editor_core::rpc::validate_export_format(&method, &json!({"format":format}))?;
+        }
+    }
     let val = match (group, sub) {
+        ("clip","reverse"|"freeze-frame"|"cancel") |
+        ("model","list"|"status"|"download"|"install"|"enable"|"cancel"|"remove") |
+        ("words","list"|"source") | ("transcript","record"|"activate") |
+        ("layout","record"|"preview"|"apply"|"evaluate") | ("anchor","set"|"detach"|"remove") |
+        ("alignment","evaluate") | ("version","list"|"seal") | ("media","inventory"|"query"|"relink") |
+        ("analysis","request") | ("observation","record") | ("trace","output") | ("cut","evaluate") |
+        ("history","revert") | ("project","recover"|"upgrade"|"portable") |
+        ("review","verify"|"attachment"|"update") | ("queue","submit"|"status"|"resume"|"cancel") |
+        ("audio","denoise"|"compare")|("beat","query"|"detect"|"record"|"evaluate")|("library","tags")|
+        ("template","inspect"|"apply")|("series","inspect"|"plan")|
+        ("timeline","plan") | ("candidate","rank"|"attach"|"replace") | ("dialogue","reaction"|"compare") | ("polish","select") |
+        ("qc","handoff"|"joint"|"record"|"accept"|"benchmark"|"diff") | ("cloud","sync-apply") => {
+            let mut params=if let Some(src)=parsed.flags.get("input"){
+                let raw=if src=="-"{
+                    let mut s=String::new();
+                    io::stdin().read_to_string(&mut s).map_err(|_|EditorError::invalid_input("无法读取输入"))?;
+                    s
+                }else{fs::read_to_string(src).map_err(|_|EditorError::invalid_input("无法读取输入文件"))?};
+                serde_json::from_str::<Value>(&raw).map_err(|_|EditorError::invalid_input("无效的 JSON 参数"))?
+            }else{json!({})};
+            if !params.is_object(){return Err(EditorError::invalid_input("参数应为 JSON 对象"))}
+            if group=="model"&&!matches!(sub,"list"|"status")&&!parsed.booleans.contains("confirm"){
+                return Err(EditorError::invalid_input("请用 --confirm 请求桌面确认本次操作"))
+            }
+            for key in ["id","before","after"] {if let Some(s)=parsed.flags.get(key){params[key]=json!(s);}}
+            if let Some(s)=parsed.flags.get("expect"){params["expect"]=serde_json::from_str(s).map_err(|_|EditorError::invalid_input("无效的对照范围"))?;}
+            params["confirm"]=json!(parsed.booleans.contains("confirm"));
+            let method=if group=="qc"&&sub=="diff"{"qc.diff_regression".into()}else{format!("{group}.{}",sub.replace('-',"_"))};
+            dispatch_smart(&method,&params,proj_ref)?
+        }
         ("sync" | "qc", "check") => {
-            use huimeng_editor_lib::editor_core::{av_sync, model::load_project};
+            use huimeng_editor_lib::editor_core::av_sync;
             let videos = collect_cli_videos(&parsed)?;
             let reference = parsed.flags.get("reference").map(std::path::Path::new);
             if videos.len() != 1 || proj_ref.is_some() == reference.is_some() {
                 return Err(EditorError::invalid_input("请指定一个待测视频，以及 --reference 或 --project 二者之一"));
             }
-            let project = proj_ref.map(load_project).transpose()?;
-            let report = av_sync::run(
-                project.as_ref(), proj_ref, std::path::Path::new(&videos[0]), reference,
-                parsed.booleans.contains("apply"), || {
-                    if let (Some(file), Some(base)) = (proj_ref, project.as_ref()) {
-                        if av_sync::timeline_key(base)? != av_sync::timeline_key(&load_project(file)?)? {
-                            return Err(EditorError::invalid_input("工程版本已变化，请重试"));
-                        }
-                    }
-                    Ok(())
+            let apply = parsed.booleans.contains("apply");
+            if let Some(path) = proj_ref {
+                let mut params=json!({"video_path": videos[0], "expected_project_path":path, "apply":apply});
+                if let Some(rev)=parsed.flags.get("expected-revision"){
+                    params["expected_revision"]=json!(rev.parse::<u64>().map_err(|_|EditorError::invalid_input("工程版本必须为非负整数"))?);
                 }
-            )?;
-            serde_json::to_value(report).map_err(|_| EditorError::io_error("无法读取同步检测结果"))?
+                dispatch_smart(&format!("{group}.check"),&params,Some(path))?
+            } else {
+                let report=av_sync::run(None,None,std::path::Path::new(&videos[0]),reference,apply,||Ok(()))?;
+                serde_json::to_value(report).map_err(|_|EditorError::io_error("无法读取同步检测结果"))?
+            }
         }
         ("project", "init") => {
             let videos = collect_cli_videos(&parsed)?;
@@ -543,6 +600,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                 "source": source,
                 "summary": summary,
                 "ops": ops,
+                "idempotency_key":parsed.flags.get("idempotency-key").map(String::as_str)
+                    .or_else(||raw_payload.as_ref().and_then(|p|p["idempotency_key"].as_str())),
+                "resolves_note_ids":raw_payload.as_ref().and_then(|p|p.get("resolves_note_ids")),
             });
             dispatch_smart("draft.propose", &params, proj_ref)?
         }
@@ -564,6 +624,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                     .parse()
                     .map_err(|_| EditorError::invalid_input("--expected-revision 必须为整数"))?;
                 params["expected_revision"] = json!(rev);
+            }
+            for k in ["idempotency-key","turn-id","plan-digest"]{
+                if let Some(v)=parsed.flags.get(k){params[k.replace('-',"_")]=json!(v);}
             }
             dispatch_smart("draft.apply", &params, proj_ref)?
         }
@@ -915,6 +978,11 @@ fn run() -> Result<Option<Value>, EditorError> {
                     params[key] = json!(v);
                 }
             }
+            if let Some(raw)=parsed.flags.get("region"){
+                params["region"]=serde_json::from_str(raw).map_err(|_|EditorError::invalid_input("框选区域无效"))?;
+                if params["target_type"].is_null(){params["target_type"]=json!("region");}
+            }
+            if let Some(key)=parsed.flags.get("idempotency-key"){params["idempotency_key"]=json!(key);}
             dispatch_smart("review.add", &params, proj_ref)?
         }
         ("review", "resolve") => {
@@ -926,6 +994,9 @@ fn run() -> Result<Option<Value>, EditorError> {
             let mut params = json!({ "note_id": note_id });
             if let Some(st) = parsed.flags.get("status") {
                 params["status"] = json!(st);
+            }
+            if let Some(seq)=parsed.flags.get("expected-note-seq"){
+                params["expected_note_seq"]=json!(seq.parse::<u64>().map_err(|_|EditorError::invalid_input("批注版本必须为非负整数"))?);
             }
             dispatch_smart("review.resolve", &params, proj_ref)?
         }
@@ -954,6 +1025,22 @@ fn run() -> Result<Option<Value>, EditorError> {
                 params["target_lufs"] = json!(lufs);
             }
             dispatch_smart("render.post_finish", &params, proj_ref)?
+        }
+        ("export", "otio"|"fcpxml"|"premiere_xml"|"premiere-xml") => {
+            if parsed.flags.contains_key("output") || parsed.flags.contains_key("target-lufs") || parsed.booleans.iter().any(|v|v!="burn-subtitles"){
+                return Err(EditorError::invalid_input("专业工程请使用 --out-dir，不能指定成片参数"))
+            }
+            let info=dispatch_smart("project.inspect",&json!({}),proj_ref)?;
+            let p=&info["project"];let k=sub.replace('-',"_");
+            let mut params=json!({"format":k,"expected_project_id":p["project_id"],"expected_revision":p["revision"],"expected_write_seq":p["write_seq"],
+                "expected_project_path":info["project_path"],"burn_subtitles":parsed.booleans.contains("burn-subtitles")});
+            for key in ["application-version","version-id","media-mode","overlay-mode","fcpxml-version","out-dir","production-fingerprint"]{
+                if let Some(s)=parsed.flags.get(key){params[key.replace('-',"_")]=json!(s)}
+            }
+            for key in ["start-frame","expected-revision"]{
+                if let Some(s)=parsed.flags.get(key){params[key.replace('-',"_")]=json!(s.parse::<u64>().map_err(|_|EditorError::invalid_input("帧号和版本须为非负整数"))?)}
+            }
+            dispatch_smart(&format!("export.{k}"),&params,proj_ref)?
         }
         ("export", "jianying") => {
             let write_local = !parsed.booleans.contains("no-write-local");

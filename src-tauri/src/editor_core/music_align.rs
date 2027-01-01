@@ -456,6 +456,7 @@ pub fn align_music_file_to_wav(
 
 /// 仅提取参考音频前 90 秒的 BPM 数值线索（不提取频谱质心、不混入任何音频字节）。
 pub fn extract_reference_music_bpm(tools: &FfmpegTools, ref_path: &Path) -> Option<f64> {
+    if let Some(grid)=super::library_tags::for_track(ref_path){return (!grid.ambiguous&&grid.confidence_bp>=8000).then(||grid.bpm())}
     let out = make_command(&tools.ffmpeg_bin)
         .args(["-v", "error", "-t", "90", "-i"])
         .arg(ref_path)

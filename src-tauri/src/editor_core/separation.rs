@@ -816,6 +816,7 @@ pub fn separate_project_audio_local_in_dir(
                     &format!("mrx:{kind}:{start_ms}:{end_ms}:{}", project.revision),
                 );
                 imported_clips.push(AudioClip {
+                    word_anchor: None,
                     clip_id,
                     track_id: track_id.to_string(),
                     label: label.to_string(),
@@ -990,6 +991,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1000,
             sha256_prefix: "deadbeef".into(),
+            source_clock: None,
             preview: None,
         };
         let mut proj = init_project_from_media(None, asset);

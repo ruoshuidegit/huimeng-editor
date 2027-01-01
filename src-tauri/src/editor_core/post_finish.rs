@@ -87,6 +87,8 @@ pub struct FinishSegmentPlan {
     pub end_frame: u64,
     #[serde(default)]
     pub source_fps_milli: u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_rate: Option<(u32,u32)>,
     /// `"clip"`（允许切点隔离降噪/补帧/锐化）| `"planned_black"` | `"planned_freeze"`（严禁插帧融合）
     pub kind: String,
     pub allow_interpolate: bool,
@@ -107,6 +109,14 @@ pub struct VerifiedReport {
     pub height: u32,
     pub decoded_duration_ms: u64,
     pub expected_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_lufs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated_lufs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_dbtp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_passed: Option<bool>,
     pub segment_count: usize,
     pub interpolated_segments: usize,
     pub frozen_or_black_segments: usize,
@@ -139,26 +149,11 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
     }
 
     let fps = if project.fps > 1.0 { project.fps } else { 30.0 };
-    let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_after = std::collections::HashMap::new();
-    for (idx, tj) in resolved_jumps {
-        if idx + 1 < ordered.len() {
-            let gap = ordered[idx + 1]
-                .start_ms
-                .saturating_sub(ordered[idx].end_ms());
-            if gap < tj.black_duration_ms {
-                let b_frames = ((tj.black_duration_ms as f64) * fps / 1000.0)
-                    .round()
-                    .max(1.0) as u64;
-                let b_ms = (b_frames as f64 * 1000.0 / fps).round() as u64;
-                jump_after.insert(idx, b_ms);
-            }
-        }
-    }
-
+    let jump_after = super::time_map::black_inserts(project);
     let mut segments = Vec::new();
     let fps_milli = (fps * 1000.0).round() as u64;
-    let frame_at = |ms: u64| ((ms as f64) * fps / 1000.0).round() as u64;
+    let (n,d)=super::time_map::project_rate(project);
+    let frame_at=|ms:u64|super::time_map::tick_at(ms,n,d).unwrap_or(u64::MAX);
     let ms_of_frame = |f: u64| (f as f64 * 1000.0 / fps).round() as u64;
     let mut cursor_frames = 0u64;
     let mut raw_cursor = 0u64;
@@ -177,7 +172,7 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
                 end_ms: ms_of_frame(cursor_frames),
                 start_frame: sf,
                 end_frame: cursor_frames,
-                source_fps_milli: fps_milli,
+                source_fps_milli: fps_milli, source_rate:Some((n,d)),
                 kind: "planned_black".into(),
                 allow_interpolate: false,
                 clip_id: None,
@@ -199,31 +194,28 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
                 end_ms: ms_of_frame(cursor_frames),
                 start_frame: sf,
                 end_frame: cursor_frames,
-                source_fps_milli: fps_milli,
-                kind: "clip".into(),
-                allow_interpolate: true,
+                source_fps_milli: fps_milli, source_rate:Some((n,d)),
+                kind: if super::picture::frozen(project,clip) {"planned_freeze"}else{"clip"}.into(),
+                allow_interpolate: !super::picture::frozen(project,clip),
                 clip_id: Some(clip.clip_id.clone()),
             });
         }
         raw_cursor = clip.end_ms().max(raw_cursor);
 
-        if let Some(&b_ms) = jump_after.get(&idx) {
-            if b_ms > 0 {
-                let b_frames = ((b_ms as f64) * fps / 1000.0).round().max(1.0) as u64;
-                let sf = cursor_frames;
-                cursor_frames = cursor_frames.saturating_add(b_frames);
-                segments.push(FinishSegmentPlan {
-                    index: segments.len(),
-                    start_ms: ms_of_frame(sf),
-                    end_ms: ms_of_frame(cursor_frames),
-                    start_frame: sf,
-                    end_frame: cursor_frames,
-                    source_fps_milli: fps_milli,
-                    kind: "planned_black".into(),
-                    allow_interpolate: false,
-                    clip_id: None,
-                });
-            }
+        if let Some(jump) = jump_after.get(&idx) {
+            let sf = cursor_frames;
+            cursor_frames = cursor_frames.saturating_add(jump.frames);
+            segments.push(FinishSegmentPlan {
+                index: segments.len(),
+                start_ms: ms_of_frame(sf),
+                end_ms: ms_of_frame(cursor_frames),
+                start_frame: sf,
+                end_frame: cursor_frames,
+                source_fps_milli: fps_milli, source_rate:Some((n,d)),
+                kind: "planned_black".into(),
+                allow_interpolate: false,
+                clip_id: None,
+            });
         }
     }
 
@@ -239,7 +231,7 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
             end_ms: ms_of_frame(cursor_frames),
             start_frame: sf,
             end_frame: cursor_frames,
-            source_fps_milli: fps_milli,
+            source_fps_milli: fps_milli, source_rate:Some((n,d)),
             kind: "planned_freeze".into(),
             allow_interpolate: false,
             clip_id: None,
@@ -248,12 +240,29 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
     segments
 }
 
+/// 与逐镜质检共用累计帧边界，避免分段各自舍入导致镜头错位。
+impl FinishSegmentPlan {
+    pub(super) fn output_frames(&self, fps: f64) -> u64 {
+        let rate = self
+            .source_rate
+            .filter(|&(n, d)| n > 0 && d > 0)
+            .map_or(self.source_fps_milli as f64 / 1000., |(n, d)| {
+                f64::from(n) / f64::from(d)
+            });
+        let at = |frame: u64| ((frame as f64 / rate) * fps).round() as u64;
+        at(self.end_frame)
+            .saturating_sub(at(self.start_frame))
+            .max(1)
+    }
+}
+
 pub fn build_segment_finish_filter(
     seg: &FinishSegmentPlan,
     config: &PostFinishConfig,
     idx: usize,
 ) -> String {
     let fps = config.target_fps;
+    let rate = super::time_map::fps_arg(fps);
     let use_exact_frames = seg.end_frame > seg.start_frame && seg.source_fps_milli > 0;
     let mut chain = if use_exact_frames {
         vec![
@@ -266,10 +275,7 @@ pub fn build_segment_finish_filter(
         vec![format!("trim=start={s:.6}:end={e:.6}"), "setpts=PTS-STARTPTS".into()]
     };
     let out_frames = if use_exact_frames {
-        let src_fps = seg.source_fps_milli as f64 / 1000.0;
-        let out_start = ((seg.start_frame as f64 / src_fps) * fps).round() as u64;
-        let out_end = ((seg.end_frame as f64 / src_fps) * fps).round() as u64;
-        Some(out_end.saturating_sub(out_start).max(1))
+        Some(seg.output_frames(fps))
     } else {
         None
     };
@@ -288,16 +294,16 @@ pub fn build_segment_finish_filter(
                     chain.push("tpad=stop_mode=clone:stop=1".into());
                 }
                 chain.push(format!(
-                    "minterpolate=fps={fps:.3}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                    "minterpolate=fps={rate}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
                 ));
             }
             "blend" => {
                 if out_frames.is_some() {
                     chain.push("tpad=stop_mode=clone:stop=1".into());
                 }
-                chain.push(format!("minterpolate=fps={fps:.3}:mi_mode=blend"));
+                chain.push(format!("minterpolate=fps={rate}:mi_mode=blend"));
             }
-            _ => chain.push(format!("fps={fps:.3}")),
+            _ => chain.push(format!("fps={rate}")),
         }
         if let Some(of) = out_frames {
             chain.push(format!("tpad=stop_mode=clone:stop=-1,trim=end_frame={of},setpts=PTS-STARTPTS"));
@@ -309,7 +315,7 @@ pub fn build_segment_finish_filter(
         chain.push("format=yuv420p".into());
     } else {
         // 黑场与定格严格禁止运动补偿、降噪与锐化。
-        chain.push(format!("fps={fps:.3}"));
+        chain.push(format!("fps={rate}"));
         if let Some(of) = out_frames {
             chain.push(format!("tpad=stop_mode=clone:stop=-1,trim=end_frame={of},setpts=PTS-STARTPTS"));
         }
@@ -332,8 +338,8 @@ pub fn build_finish_filter_graph(
         concat_labels.push_str(&format!("[fin_o{i}]"));
     }
     parts.push(format!(
-        "{concat_labels}concat=n={n}:v=1:a=0,setpts=N/({:.3}*TB),format=yuv420p[vfin]",
-        config.target_fps
+        "{concat_labels}concat=n={n}:v=1:a=0,settb=expr=1/({}),setpts=N,format=yuv420p[vfin]",
+        super::time_map::fps_arg(config.target_fps)
     ));
     parts.join(";\n")
 }
@@ -369,10 +375,23 @@ pub fn run_post_finish(
     work_dir: &Path,
     config: &PostFinishConfig,
 ) -> Result<VerifiedReport, EditorError> {
+    run_with_clock(tools, project, output_path, work_dir, config, None)
+}
+
+pub(super) fn run_with_clock(
+    tools: &FfmpegTools,
+    project: &ProjectFile,
+    output_path: &Path,
+    work_dir: &Path,
+    config: &PostFinishConfig,
+    clock: Option<&Path>,
+) -> Result<VerifiedReport, EditorError> {
     config.validate()?;
     let segments = plan_cut_isolated_segments(project);
     if segments.is_empty() {
-        return Err(EditorError::invalid_input("当前视频轨道为空，无法执行离线精修"));
+        return Err(EditorError::invalid_input(
+            "当前视频轨道为空，无法执行离线精修",
+        ));
     }
 
     let clean_out = dunce::simplified(output_path).to_path_buf();
@@ -380,6 +399,8 @@ pub fn run_post_finish(
         fs::create_dir_all(parent)
             .map_err(|err| EditorError::io_error(format!("创建精修输出目录失败: {err}")))?;
     }
+    // 新工程可能直接精修，普通预览和 MP4 导出均非前置步骤。
+    super::workspace::dir(work_dir)?;
     let stage_temp = tempfile::Builder::new()
         .prefix("post_finish_")
         .tempdir_in(work_dir)
@@ -393,7 +414,7 @@ pub fn run_post_finish(
     let mut stages_completed = Vec::new();
 
     // Stage 1: 导出无字母版（保留黑场、片尾光效/定格与完整混音）
-    render::compose_with_options(
+    let clean_report = render::compose_with_options(
         tools,
         project,
         &clean_master,
@@ -410,17 +431,42 @@ pub fn run_post_finish(
     let run_finish = |mode: &str, enc: &str| -> Result<(), String> {
         let mut eff_cfg = config.clone();
         eff_cfg.interpolate_mode = mode.into();
-        let graph = build_finish_filter_graph(&segments, &eff_cfg);
+        let mut graph = build_finish_filter_graph(&segments, &eff_cfg);
+        if clock.is_some() {
+            graph.push(';');
+            graph.push_str(&render::clock_branch("vfin"));
+        }
         let script_path = stage_dir.join("post_finish_filter.txt");
         fs::write(&script_path, &graph).map_err(|e| e.to_string())?;
         let mut cmd = make_command(&tools.ffmpeg_bin);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-            .arg(&clean_master)
-            .arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
+            .arg(&clean_master);
+        if clock.is_some() {
+            cmd.arg("-i").arg(&basis);
+        }
+        cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
             .arg(&script_path)
-            .args(["-map", "[vfin]", "-map", "0:a?", "-c:a", "copy"]);
-        cmd.args(render::build_encoder_args_for_resolution(enc, project.width, project.height));
+            .args([
+                "-map",
+                if clock.is_some() {
+                    "[hm_final]"
+                } else {
+                    "[vfin]"
+                },
+                "-map",
+                "0:a?",
+                "-c:a",
+                "copy",
+            ]);
+        cmd.args(render::build_encoder_args_for_resolution(
+            enc,
+            project.width,
+            project.height,
+        ));
         cmd.args(["-movflags", "+faststart"]).arg(&enhanced_path);
+        if let Some(out) = clock {
+            render::clock_output(&mut cmd, 1, out);
+        }
         let out = cmd.output().map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(())
@@ -456,6 +502,7 @@ pub fn run_post_finish(
         &clean_out,
         &stage_dir,
         config.target_fps,
+        clock.map(|dest| (basis.as_path(), dest)),
     )?;
     if burn_encoder != "copy" {
         encoder_used = burn_encoder;
@@ -464,12 +511,24 @@ pub fn run_post_finish(
 
     // Stage 6: 验收与写入 verified.json
     let probed = probe_media(tools, &clean_out)?;
+    if let Some(file) = clock {
+        let reference = probe_media(tools, file)?;
+        if (reference.fps - probed.fps).abs() > 0.01
+            || reference.has_audio != probed.has_audio
+            || reference.duration_ms.abs_diff(probed.duration_ms) > 120
+        {
+            return Err(EditorError::invalid_input("精修成片与同阶段参考时钟不一致"));
+        }
+    }
     let video_duration_ms =
         probe_video_stream_duration_ms(tools, &clean_out).unwrap_or(probed.duration_ms);
     let expected_duration_ms = project.rendered_total_duration_ms();
     let duration_ok = video_duration_ms.abs_diff(expected_duration_ms) <= 120
         && probed.duration_ms.abs_diff(expected_duration_ms) <= 350;
     let fps_ok = (probed.fps - config.target_fps).abs() <= 0.6;
+    let (integrated_lufs, true_peak_dbtp) = render::measure_output_loudness(tools, &clean_out, &probed);
+    let loudness_ok = render::loudness_passed(probed.has_audio, integrated_lufs, target_lufs)
+        && (probed.has_audio || clean_report.integrated_lufs.is_none());
     let subtitle_boundary_issues = audit_subtitle_cut_boundaries(project);
     let audio_qc = if probed.has_audio {
         shot_sound::scan_file_audio_qc(tools, &clean_out)
@@ -481,16 +540,30 @@ pub fn run_post_finish(
     let hf_hiss_warning = audio_qc.hf_hiss_warning;
     let mut all_issues = subtitle_boundary_issues.clone();
     for warn in &mono_phase_warnings {
-        all_issues.push(Issue::new("mono_phase_cancellation", 0, probed.duration_ms, warn.clone(), false));
+        all_issues.push(Issue::new(
+            "mono_phase_cancellation",
+            0,
+            probed.duration_ms,
+            warn.clone(),
+            false,
+        ));
     }
     if let Some(ref warn) = hf_hiss_warning {
-        all_issues.push(Issue::new("quiet_hf_hiss", 0, probed.duration_ms, warn.clone(), false));
+        all_issues.push(Issue::new(
+            "quiet_hf_hiss",
+            0,
+            probed.duration_ms,
+            warn.clone(),
+            false,
+        ));
     }
     let triage_summary = summarize_triage(&all_issues);
     let has_cut_error = subtitle_boundary_issues
         .iter()
         .any(|i| i.kind == "word_boundary_cut");
-    let passed = duration_ok && fps_ok && !has_cut_error && triage_summary.major_reshoot_count == 0;
+    let passed = clean_report.audit_passed && loudness_ok && duration_ok && fps_ok
+        && !has_cut_error && triage_summary.major_reshoot_count == 0;
+    stages_completed.push("output_loudness".into());
     stages_completed.push("qc_verify".into());
     let music_audit = if probed.has_audio {
         Some(super::music_audit::audit_project(
@@ -528,11 +601,15 @@ pub fn run_post_finish(
         output_path: clean_out.display().to_string(),
         verified_json_path: verified_json_path.clone(),
         target_fps: config.target_fps,
-        actual_fps: (probed.fps * 100.0).round() / 100.0,
+        actual_fps: probed.fps,
         width: probed.width,
         height: probed.height,
         decoded_duration_ms: probed.duration_ms,
         expected_duration_ms,
+        target_lufs: Some(target_lufs),
+        integrated_lufs,
+        true_peak_dbtp,
+        loudness_passed: Some(loudness_ok),
         segment_count: segments.len(),
         interpolated_segments,
         frozen_or_black_segments,
@@ -584,6 +661,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "x".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -607,7 +685,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             },
             TrackClip {
                 clip_id: "c2".into(),
@@ -628,7 +706,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             },
         ];
         p.time_jumps.push(TimeJumpInsert {
@@ -671,6 +749,10 @@ mod tests {
         };
         let graph = build_finish_filter_graph(&segs, &cfg);
         assert!(graph.contains("split=4"));
+        let ntsc = PostFinishConfig { target_fps: 30000. / 1001., ..cfg.clone() };
+        let ntsc_graph = build_finish_filter_graph(&segs, &ntsc);
+        assert!(ntsc_graph.contains("minterpolate=fps=30000/1001:"));
+        assert!(ntsc_graph.contains("settb=expr=1/(30000/1001),setpts=N"));
         let lines: Vec<&str> = graph.lines().collect();
         assert!(lines[1].contains("minterpolate") && lines[1].contains("hqdn3d") && lines[1].contains("unsharp"));
         assert!(!lines[2].contains("minterpolate") && !lines[2].contains("hqdn3d") && !lines[2].contains("unsharp"));
@@ -724,7 +806,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             },
             TrackClip {
                 clip_id: "c2".into(),
@@ -745,7 +827,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             },
         ];
         p.time_jumps.push(TimeJumpInsert {
@@ -770,6 +852,7 @@ mod tests {
             ending_sfx_gain_db: 0.0,
         });
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 100,
             end_ms: 700,
@@ -859,7 +942,7 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 }
             })
             .collect();

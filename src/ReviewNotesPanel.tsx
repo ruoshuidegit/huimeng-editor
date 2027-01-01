@@ -1,7 +1,12 @@
+import type { ProjectFile } from "./LocalEditor";
+import { ReviewThumbnail, type Box } from "./ReviewWorkspace";
 import { useMemo, useState } from "react";
-import { parseExecutableReviewNote, type ExecutableReviewAction } from "./reviewNoteParser";
+import { parseExecutableReviewNote, reviewNoteTime, type ExecutableReviewAction } from "./reviewNoteParser";
 
 export interface ReviewNote {
+  region?: { rect: Box; frame_ms: number; version_id: string; crop_id: string };
+  update_seq?: number;
+  verification?: string;
   note_id: string;
   created_revision: number;
   target_type: "range" | "clip" | "subtitle" | "score_cue" | "marker" | string;
@@ -18,7 +23,8 @@ export interface ReviewNote {
 }
 
 interface ReviewNotesPanelProps {
-  projectPath: string | null;
+  project: ProjectFile;
+  onRegion: (note: ReviewNote) => void;
   notes: ReviewNote[];
   playheadMs: number;
   totalDurationMs?: number;
@@ -34,7 +40,7 @@ interface ReviewNotesPanelProps {
     targetId: string | null;
     category: string;
     comment: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onResolveNote: (noteId: string, status: "open" | "addressed" | "dismissed") => Promise<void>;
   onApplyExecutableNotes?: (
     items: Array<{ note: ReviewNote; action: ExecutableReviewAction }>,
@@ -68,7 +74,7 @@ function fmtMs(ms: number): string {
 }
 
 export function ReviewNotesPanel({
-  projectPath,
+  project, onRegion,
   notes,
   playheadMs,
   totalDurationMs = 0,
@@ -96,6 +102,8 @@ export function ReviewNotesPanel({
   const parsedById = useMemo(() => {
     const map = new Map<string, ReturnType<typeof parseExecutableReviewNote>>();
     for (const n of notes) {
+      // 封存帧使用成片时钟，不能把黑场或旧版本中的时间直接当作当前配乐位置。
+      if (n.region) continue;
       map.set(
         n.note_id,
         parseExecutableReviewNote(n.comment, {
@@ -122,17 +130,24 @@ export function ReviewNotesPanel({
     setSubmitting(true);
     try {
       const startMs = defaultRange ? defaultRange.startMs : Math.max(0, Math.round(playheadMs));
-      const endMs = defaultRange ? Math.max(startMs, defaultRange.endMs) : startMs;
-      await onAddNote({
-        startMs,
-        endMs,
+      const cue = defaultTarget?.type === "subtitle" ? project.subtitles.find(v=>v.cue_id===defaultTarget.id) : undefined;
+      const endMs = defaultRange ? Math.max(startMs, defaultRange.endMs)
+        : cue && startMs === cue.start_ms ? cue.end_ms : startMs;
+      const parsed = parseExecutableReviewNote(clean,{startMs,endMs,durationMs:totalDurationMs});
+      const range = parsed.ok && (parsed.action.startMs > 0 || parsed.action.endMs < totalDurationMs)
+        ? parsed.action : {startMs,endMs};
+      const saved = await onAddNote({
+        startMs:range.startMs,
+        endMs:range.endMs,
         targetType: defaultTarget?.type || "range",
         targetId: defaultTarget?.id || null,
         category,
         comment: clean,
       });
-      setComment("");
-      onCloseQuick();
+      if (saved) {
+        setComment("");
+        onCloseQuick();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -141,7 +156,7 @@ export function ReviewNotesPanel({
   const handleCopy = () => {
     const ids = openNotes.map((n) => n.note_id).join(", ");
     onCopyPendingSummary(
-      `请使用 huimeng edit review list --status open 读取以下未处理批注并按 ID 提交返修草案：工程=${projectPath || "-"}，note_ids=[${ids}]`,
+      `请使用 huimeng edit review list --status open 读取以下未处理批注并按 ID 提交返修草案：note_ids=[${ids}]`,
     );
   };
 
@@ -150,22 +165,10 @@ export function ReviewNotesPanel({
   }
 
   return (
-    <section
-      aria-label="审片批注"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
-        padding: "8px 10px",
-        background: "#111216",
-        border: "1px solid #2b2f3a",
-        borderRadius: "8px",
-        fontSize: "12px",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+    <section aria-label="审片批注" className="hm-review-notes">
+      <div className="hm-review-notes__head">
         <strong>审片批注（{openNotes.length} 待处理）</strong>
-        <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+        <div className="hm-review-notes__controls">
           {onApplyExecutableNotes && executableOpen.length > 0 && (
             <button
               type="button"
@@ -182,7 +185,7 @@ export function ReviewNotesPanel({
               disabled={!openNotes.length}
               onClick={() => onSendToAi(openNotes)}
             >
-              一键交给 AI 协同返修
+              复制返修说明（不含图片）
             </button>
           )}
           <button type="button" className="hm-btn hm-btn-sm" disabled={!openNotes.length} onClick={handleCopy}>
@@ -190,9 +193,9 @@ export function ReviewNotesPanel({
           </button>
           <select
             aria-label="筛选批注状态"
+            className="hm-review-notes__select"
             value={filter}
             onChange={(e) => setFilter(e.target.value as typeof filter)}
-            style={{ background: "#181a20", color: "#dce1ea", border: "1px solid #2b2f3a", borderRadius: "4px" }}
           >
             <option value="open">待处理</option>
             <option value="addressed">已处理</option>
@@ -203,17 +206,17 @@ export function ReviewNotesPanel({
       </div>
 
       {quickOpen && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px", padding: "6px", background: "#181a20", borderRadius: "6px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", color: "#a7afbe" }}>
+        <div className="hm-review-note-editor">
+          <div className="hm-review-note-editor__meta">
             <span>
               打标位置：{fmtMs(defaultRange ? defaultRange.startMs : playheadMs)}
               {defaultRange && defaultRange.endMs > defaultRange.startMs ? ` - ${fmtMs(defaultRange.endMs)}` : ""}
             </span>
             <select
               aria-label="批注分类"
+              className="hm-review-notes__select"
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              style={{ background: "#111216", color: "#dce1ea", border: "1px solid #2b2f3a", borderRadius: "4px" }}
             >
               {Object.entries(CATEGORY_LABELS).map(([k, v]) => (
                 <option key={k} value={k}>
@@ -224,6 +227,7 @@ export function ReviewNotesPanel({
           </div>
           <input
             type="text"
+            className="hm-review-note-editor__input"
             autoFocus
             maxLength={500}
             value={comment}
@@ -238,15 +242,8 @@ export function ReviewNotesPanel({
                 onCloseQuick();
               }
             }}
-            style={{
-              padding: "6px 8px",
-              background: "#090a0d",
-              color: "#f5f7fa",
-              border: "1px solid #5ea1ff",
-              borderRadius: "4px",
-            }}
           />
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: "6px" }}>
+          <div className="hm-review-note-editor__actions">
             <button type="button" className="hm-btn hm-btn-sm" onClick={onCloseQuick}>
               取消
             </button>
@@ -263,38 +260,32 @@ export function ReviewNotesPanel({
       )}
 
       {visibleNotes.length > 0 && (
-        <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "6px", maxHeight: "180px", overflowY: "auto" }}>
+        <ul className="hm-review-notes__list">
           {visibleNotes.map((n) => (
-            <li
-              key={n.note_id}
-              style={{
-                padding: "6px 8px",
-                background: "#181a20",
-                borderRadius: "6px",
-                display: "flex",
-                flexDirection: "column",
-                gap: "4px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+            <li key={n.note_id} className="hm-review-note-item">
+              <div className="hm-review-note-item__head">
                 <button
                   type="button"
-                  onClick={() => onJumpMs(n.start_ms)}
-                  style={{ background: "none", border: "none", color: "#5ea1ff", cursor: "pointer", padding: 0, fontSize: "12px" }}
+                  className="hm-review-note-jump"
+                  onClick={() => n.region ? onRegion(n) : onJumpMs(reviewNoteTime(n,totalDurationMs))}
                 >
-                  {fmtMs(n.start_ms)} · {CATEGORY_LABELS[n.category] || n.category}
+                  {n.region && <ReviewThumbnail project={project} note={n} />}
+                  {n.target_id && <small>{n.target_id} · </small>}
+                  {fmtMs(reviewNoteTime(n,totalDurationMs))} · {CATEGORY_LABELS[n.category] || n.category}
                 </button>
-                <span style={{ color: n.status === "open" ? "#f5b544" : "#858d9d" }}>
+                <span className={`hm-review-note-status${n.status === "open" ? " is-open" : ""}`}>
                   {STATUS_LABELS[n.status] || n.status}
                 </span>
               </div>
-              <div style={{ color: "#dce1ea", lineHeight: 1.4 }}>{n.comment}</div>
+              <div className="hm-review-note-comment">{n.comment}</div>
               {n.status === "open" && parsedById.get(n.note_id)?.ok && (
-                <div style={{ color: "#75e4c0", fontSize: "11px" }}>
+                <div className="hm-review-note-exec">
                   可执行 · {(parsedById.get(n.note_id) as { ok: true; summary: string }).summary}
                 </div>
               )}
-              <div style={{ display: "flex", gap: "6px" }}>
+              <div className="hm-review-note-actions">
+                {n.status === "addressed" && <button type="button" className="hm-btn hm-btn-sm"
+                  onClick={() => onRegion(n)}>查看封存版并复核</button>}
                 {n.status === "open" ? (
                   <>
                     {onApplyExecutableNotes && parsedById.get(n.note_id)?.ok && (

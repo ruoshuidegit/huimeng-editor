@@ -152,14 +152,9 @@
       "match_keywords": [
         "现代",
         "都市",
-        "霸总",
         "职场",
-        "商战",
-        "甜宠",
-        "豪门",
-        "言情",
-        "轻喜剧",
-        "恋爱",
+        "医疗",
+        "律政",
         "写实",
         "真人",
         "实拍",
@@ -167,8 +162,8 @@
         "胶片",
         "电影",
         "校园",
-        "喜剧",
-        "动作"
+        "动作",
+        "生活流"
       ],
       "config": {
         "version": 1,
@@ -305,7 +300,6 @@
         "复仇",
         "暗黑",
         "犯罪",
-        "末世",
         "恐怖"
       ],
       "config": {
@@ -831,6 +825,1121 @@
             "orientation": "horizontal",
             "scale": 1.0,
             "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "sweet_romance": {
+      "pack_code": "sweet_romance",
+      "name": "绯色甜宠",
+      "name_en": "Sweet Blossom Romance",
+      "category": "甜宠言情",
+      "description": "樱白衬线与玫瑰金丝带，柔和微光衬底。适合甜宠、言情、恋爱与青春校园。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 45,
+      "match_keywords": [
+        "甜宠",
+        "言情",
+        "恋爱",
+        "暗恋",
+        "先婚后爱",
+        "校园恋爱",
+        "偶像剧",
+        "少女",
+        "初恋",
+        "浪漫",
+        "纯爱",
+        "蜜恋"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#FFF7FA",
+          "secondary_color": "#FCDCE8",
+          "accent_color": "#F472B6",
+          "bg_color": "#2B1422",
+          "bg_alpha": 0.74,
+          "border_color": "#F9B4CE",
+          "shadow_color": "#1A0812"
+        },
+        "typography": {
+          "title_font": "serif_bold",
+          "body_font": "sans_bold",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "petal_ribbon",
+        "animation_default": "soft_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#240D1B",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFB8D4",
+            "outline_color": "#240D1B",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFF0F5",
+            "outline_color": "#240D1B",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "sweet_romance.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "sweet_romance.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "sweet_romance.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "sweet_romance.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "luxury_gold": {
+      "pack_code": "luxury_gold",
+      "name": "黑金豪门",
+      "name_en": "Gilded Obsidian Estate",
+      "category": "豪门商战",
+      "description": "曜石黑底配香槟鎏金与双线菱徽，沉稳静奢。适合豪门、霸总、商战与名利场。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 40,
+      "match_keywords": [
+        "豪门",
+        "霸总",
+        "财阀",
+        "商战",
+        "千金",
+        "名利场",
+        "老钱",
+        "静奢",
+        "总裁",
+        "晚宴",
+        "家族继承",
+        "复仇千金"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#FFF6DE",
+          "secondary_color": "#E5D2A6",
+          "accent_color": "#C99B3B",
+          "bg_color": "#0E0D0B",
+          "bg_alpha": 0.84,
+          "border_color": "#E2BE6B",
+          "shadow_color": "#050403"
+        },
+        "typography": {
+          "title_font": "serif_bold",
+          "body_font": "sans_bold",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "gilded_crest",
+        "animation_default": "soft_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#0A0907",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#F0C76B",
+            "outline_color": "#0A0907",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#F5EAD2",
+            "outline_color": "#0A0907",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "luxury_gold.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "luxury_gold.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "luxury_gold.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "luxury_gold.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "xianxia_jade": {
+      "pack_code": "xianxia_jade",
+      "name": "青瓷仙韵",
+      "name_en": "Celadon Cloud Xianxia",
+      "category": "清雅古偶",
+      "description": "月白青玉与祥云游丝，竖排人物卡配青玉小印。适合宋韵古偶、清雅仙侠与江南诗意。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 35,
+      "match_keywords": [
+        "古偶",
+        "宋韵",
+        "青瓷",
+        "江南",
+        "清穿",
+        "清雅古风",
+        "仙门",
+        "灵境",
+        "修真仙途",
+        "剑仙",
+        "诗意古装"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#F4FFFC",
+          "secondary_color": "#CBEBE4",
+          "accent_color": "#2A9D8F",
+          "bg_color": "#0F2124",
+          "bg_alpha": 0.74,
+          "border_color": "#9ADFD3",
+          "shadow_color": "#061114"
+        },
+        "typography": {
+          "title_font": "serif_bold",
+          "body_font": "serif_bold",
+          "subtitle_font": "serif_bold"
+        },
+        "ornament": "jade_cloud",
+        "animation_default": "ink_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#081619",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#8CE3D4",
+            "outline_color": "#081619",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#E8FBF7",
+            "outline_color": "#081619",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "xianxia_jade.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "vertical",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "xianxia_jade.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "xianxia_jade.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "xianxia_jade.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "folk_occult": {
+      "pack_code": "folk_occult",
+      "name": "幽冥志怪",
+      "name_en": "Crimson Lantern Folklore",
+      "category": "民俗诡谈",
+      "description": "幽墨青底衬苍白旧宣与血朱符印，双竖排牌面。适合中式志怪、民俗怪谈与灵异惊悚。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 30,
+      "match_keywords": [
+        "志怪",
+        "民俗",
+        "灵异",
+        "怪谈",
+        "中式恐怖",
+        "纸人",
+        "祠堂",
+        "道法",
+        "捉鬼",
+        "诡异",
+        "阴婚",
+        "鬼怪"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#ECEAE0",
+          "secondary_color": "#B6C2B5",
+          "accent_color": "#B8251E",
+          "bg_color": "#0B1410",
+          "bg_alpha": 0.86,
+          "border_color": "#8C9B8A",
+          "shadow_color": "#030605"
+        },
+        "typography": {
+          "title_font": "serif_bold",
+          "body_font": "serif_bold",
+          "subtitle_font": "serif_bold"
+        },
+        "ornament": "talisman_seal",
+        "animation_default": "ink_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#060A08",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#E88878",
+            "outline_color": "#060A08",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "serif_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#DCE6DC",
+            "outline_color": "#060A08",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "folk_occult.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "vertical",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.48,
+            "max_width_ratio_16_9": 0.28
+          },
+          "plot_caption": {
+            "template_id": "folk_occult.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "middle_left",
+            "default_duration_ms": 3000,
+            "orientation": "vertical",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.4,
+            "max_width_ratio_16_9": 0.24
+          },
+          "chapter_card": {
+            "template_id": "folk_occult.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "folk_occult.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "ink_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "scifi_hud": {
+      "pack_code": "scifi_hud",
+      "name": "星际终端",
+      "name_en": "Orbital Telemetry HUD",
+      "category": "硬核科幻",
+      "description": "深空冷黑与全息青蓝取景准星，精密刻度标尺。适合硬核科幻、星际未来与真人系统流。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 25,
+      "match_keywords": [
+        "硬核科幻",
+        "星际",
+        "太空",
+        "未来都市",
+        "近未来",
+        "人工智能",
+        "系统流",
+        "穿书系统",
+        "规则怪谈",
+        "实验室",
+        "宇宙",
+        "数字终端"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#F0FAFF",
+          "secondary_color": "#B8E3F8",
+          "accent_color": "#00D4FF",
+          "bg_color": "#071321",
+          "bg_alpha": 0.82,
+          "border_color": "#5ED3F3",
+          "shadow_color": "#020810"
+        },
+        "typography": {
+          "title_font": "sans_bold",
+          "body_font": "sans_bold",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "hud_bracket",
+        "animation_default": "typewriter_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#040C16",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#72E5FF",
+            "outline_color": "#040C16",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#D8F0FF",
+            "outline_color": "#040C16",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "scifi_hud.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "typewriter_fade",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "scifi_hud.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "typewriter_fade",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "scifi_hud.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "typewriter_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "scifi_hud.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "typewriter_fade",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "wasteland_grit": {
+      "pack_code": "wasteland_grit",
+      "name": "废土燃沙",
+      "name_en": "Wasteland Iron & Dust",
+      "category": "末世战争",
+      "description": "焦土铁黑与砂白粗黑体，配锈橙警示斜纹标尺。适合末世废土、丧尸求生与边塞硬核战争。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 20,
+      "match_keywords": [
+        "末世",
+        "废土",
+        "丧尸",
+        "边塞战争",
+        "硬核战争",
+        "铁血",
+        "荒漠",
+        "雇佣兵",
+        "特种兵",
+        "生存战",
+        "战损"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#FAF3E3",
+          "secondary_color": "#DEC59E",
+          "accent_color": "#EA6A20",
+          "bg_color": "#1C1510",
+          "bg_alpha": 0.84,
+          "border_color": "#D99B52",
+          "shadow_color": "#0A0705"
+        },
+        "typography": {
+          "title_font": "sans_bold",
+          "body_font": "sans_bold",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "hazard_stripe",
+        "animation_default": "pop_slash",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#100B07",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFB067",
+            "outline_color": "#100B07",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#F0E2CC",
+            "outline_color": "#100B07",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "wasteland_grit.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "wasteland_grit.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "wasteland_grit.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "wasteland_grit.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "variety_pop": {
+      "pack_code": "variety_pop",
+      "name": "活力轻喜",
+      "name_en": "Pop Comedy Burst",
+      "category": "喜剧漫剧",
+      "description": "明黄星爆与珊瑚橙立体叠影，高饱和弹幕质感。适合搞笑喜剧、沙雕漫剧、吐槽与萌娃日常。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 15,
+      "match_keywords": [
+        "搞笑",
+        "沙雕",
+        "轻喜剧",
+        "爆笑",
+        "吐槽",
+        "萌娃",
+        "萌宠",
+        "综艺感",
+        "反差萌",
+        "日常喜剧",
+        "欢脱"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#FFFDF2",
+          "secondary_color": "#FFE999",
+          "accent_color": "#FF5C39",
+          "bg_color": "#241738",
+          "bg_alpha": 0.8,
+          "border_color": "#FFD43B",
+          "shadow_color": "#140B22"
+        },
+        "typography": {
+          "title_font": "sans_bold",
+          "body_font": "sans_bold",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "comic_burst",
+        "animation_default": "pop_slash",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#1A0E2E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFE169",
+            "outline_color": "#1A0E2E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFD0C2",
+            "outline_color": "#1A0E2E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "variety_pop.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "variety_pop.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "variety_pop.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "variety_pop.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "pop_slash",
+            "max_width_ratio_9_16": 0.54,
+            "max_width_ratio_16_9": 0.34
+          }
+        }
+      }
+    },
+    "cinema_minimal": {
+      "pack_code": "cinema_minimal",
+      "name": "院线极简",
+      "name_en": "Minimalist Arthouse",
+      "category": "院线纪实",
+      "description": "银幕留白衬线与极细银丝分栏，轻柔低存在感压暗。适合院线文艺、纪实写实与克制高级感。",
+      "is_builtin": true,
+      "is_enabled": true,
+      "sort_order": 10,
+      "match_keywords": [
+        "院线",
+        "文艺片",
+        "极简",
+        "纪实",
+        "纪录片",
+        "高质感电影",
+        "留白",
+        "艺术片",
+        "克制写实",
+        "胶片文艺"
+      ],
+      "config": {
+        "version": 1,
+        "palette": {
+          "primary_color": "#F7F8FA",
+          "secondary_color": "#CFD6DE",
+          "accent_color": "#A7B4C4",
+          "bg_color": "#111317",
+          "bg_alpha": 0.62,
+          "border_color": "#DCE2EA",
+          "shadow_color": "#050608"
+        },
+        "typography": {
+          "title_font": "serif",
+          "body_font": "sans",
+          "subtitle_font": "sans_bold"
+        },
+        "ornament": "cinema_hairline",
+        "animation_default": "soft_fade",
+        "subtitle_styles": {
+          "dialogue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#090B0E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "monologue": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#D8E2EE",
+            "outline_color": "#090B0E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          },
+          "narration": {
+            "font": "sans_bold",
+            "size_ratio": 0.05,
+            "primary_color": "#EFEAD8",
+            "outline_color": "#090B0E",
+            "outline_width": 3.15,
+            "shadow_depth": 1.8,
+            "bg_box": false,
+            "bg_color": "#000000",
+            "bg_alpha": 0.55,
+            "bold": true,
+            "italic": false,
+            "margin_v_ratio": 0.06,
+            "alignment": 2
+          }
+        },
+        "slots": {
+          "character_intro": {
+            "template_id": "cinema_minimal.character_intro_v1",
+            "slot_type": "character_intro",
+            "label": "人物登场卡",
+            "default_anchor": "lower_left",
+            "default_duration_ms": 2800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.62,
+            "max_width_ratio_16_9": 0.36
+          },
+          "plot_caption": {
+            "template_id": "cinema_minimal.plot_caption_v1",
+            "slot_type": "plot_caption",
+            "label": "时空剧情条",
+            "default_anchor": "upper_left",
+            "default_duration_ms": 3000,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.72,
+            "max_width_ratio_16_9": 0.42
+          },
+          "chapter_card": {
+            "template_id": "cinema_minimal.chapter_card_v1",
+            "slot_type": "chapter_card",
+            "label": "集标章节卡",
+            "default_anchor": "center",
+            "default_duration_ms": 2600,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
+            "max_width_ratio_9_16": 0.84,
+            "max_width_ratio_16_9": 0.62
+          },
+          "callout_badge": {
+            "template_id": "cinema_minimal.callout_badge_v1",
+            "slot_type": "callout_badge",
+            "label": "重点情绪花字",
+            "default_anchor": "middle_right",
+            "default_duration_ms": 1800,
+            "orientation": "horizontal",
+            "scale": 1.0,
+            "animation": "soft_fade",
             "max_width_ratio_9_16": 0.54,
             "max_width_ratio_16_9": 0.34
           }

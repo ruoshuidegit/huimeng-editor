@@ -1,7 +1,7 @@
 //! 逐镜质检使用零基、左闭右开的真实帧区间。只在参考版本匹配后提出局部修复。
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Shot {
     pub index: usize,
     pub start_frame: usize,
@@ -375,6 +375,14 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
     let mut clips = track.clips.clone();
     clips.sort_by_key(|c| c.start_ms);
     let total_dur = project.total_duration_ms();
+    let actual=super::words::cuts(project);
+    for &at in &actual{
+        issues.push(Issue::new("word_boundary_cut",at,at.saturating_add(1),"实际发声轨在已确认原词内中断".to_string(),false));
+    }
+    let speech=super::words::spoken(project);
+    let continuous=|at|actual.contains(&at)||speech.iter().any(|w|w.trusted&&w.start_ms<=at&&at<=w.end_ms)||
+        project.audio_clips.iter().any(|c|c.track_id=="a2"&&c.start_ms<at&&at<c.end_ms()&&
+            speech.iter().any(|w|w.clip_instance_id==c.clip_id&&w.trusted&&w.start_ms.abs_diff(at)<1500));
     let mut seen_cuts: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
     for clip in &clips {
         let clip_start = clip.start_ms;
@@ -385,25 +393,25 @@ pub fn audit_subtitle_cut_boundaries(project: &ProjectFile) -> Vec<Issue> {
             }
             if cue.start_ms < clip_start
                 && clip_start < cue.end_ms
-                && seen_cuts.insert((cue.cue_id.clone(), clip_start))
+                && !continuous(clip_start) && seen_cuts.insert((cue.cue_id.clone(), clip_start))
             {
                 issues.push(Issue::new(
-                    "word_boundary_cut",
+                    "word_boundary_unknown",
                     clip_start,
                     clip_start.saturating_add(1),
-                    format!("入点切在字幕「{}」内部", cue.text.chars().take(12).collect::<String>()),
+                    format!("发声边界待核，入点位于字幕「{}」内部", cue.text.chars().take(12).collect::<String>()),
                     false,
                 ));
             }
             if cue.start_ms < clip_end
                 && clip_end < cue.end_ms
-                && seen_cuts.insert((cue.cue_id.clone(), clip_end))
+                && !continuous(clip_end) && seen_cuts.insert((cue.cue_id.clone(), clip_end))
             {
                 issues.push(Issue::new(
-                    "word_boundary_cut",
+                    "word_boundary_unknown",
                     clip_end,
                     clip_end.saturating_add(1),
-                    format!("出点切在字幕「{}」内部", cue.text.chars().take(12).collect::<String>()),
+                    format!("发声边界待核，出点位于字幕「{}」内部", cue.text.chars().take(12).collect::<String>()),
                     false,
                 ));
             }
@@ -468,7 +476,7 @@ use super::{
 };
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Audit {
     pub fps: f64,
     pub shots: Vec<Shot>,
@@ -502,18 +510,21 @@ impl Audit {
 }
 
 fn spans(project: &ProjectFile) -> Vec<Span> {
+    let (muted, volume, _) = super::model::effective_audio_track_export_state(project, "a2");
     project
         .subtitles
         .iter()
-        .filter_map(|c| project.shift_interval_for_time_jumps(c.start_ms, c.end_ms))
-        .map(|(start_ms, end_ms)| Span { start_ms, end_ms })
+        .flat_map(|c| project.project_interval_across_time_jumps(c.start_ms, c.end_ms))
+        .map(|(start_ms, end_ms, _)| Span { start_ms, end_ms })
         .chain(
             project
                 .audio_clips
                 .iter()
-                .filter(|c| c.track_id == "a2" && !c.muted && c.volume > 0.)
-                .filter_map(|c| project.shift_interval_for_time_jumps(c.start_ms, c.end_ms()))
-                .map(|(start_ms, end_ms)| Span { start_ms, end_ms }),
+                .filter(|c| {
+                    !muted && volume > 0. && c.track_id == "a2" && !c.muted && c.volume > 0.
+                })
+                .flat_map(|c| project.project_interval_across_time_jumps(c.start_ms, c.end_ms()))
+                .map(|(start_ms, end_ms, _)| Span { start_ms, end_ms }),
         )
         .filter(|s| s.end_ms > s.start_ms)
         .collect()
@@ -637,6 +648,39 @@ fn project_shots(p: &ProjectFile, audit: &mut Audit) -> Result<(), EditorError> 
     Ok(())
 }
 
+/// 即使同场相邻素材没有视觉突变，也要保留工程切点。补齐跳时、轨道空隙和片尾。
+fn complete_shots(p: &ProjectFile, audit: &mut Audit, detected: Vec<usize>) {
+    let mut edges = vec![0];
+    let mut end = 0;
+    for segment in super::post_finish::plan_cut_isolated_segments(p) {
+        end += segment.output_frames(audit.fps) as usize;
+        edges.push(end);
+    }
+    if end == 0 {
+        return;
+    }
+    edges.extend(detected.into_iter().filter(|&f| f < end));
+    let planned = std::mem::take(&mut audit.shots);
+    edges.extend(
+        planned
+            .iter()
+            .flat_map(|s| [s.start_frame, s.end_frame])
+            .filter(|&f| f < end),
+    );
+    edges.sort_unstable();
+    edges.dedup();
+    let mut plan = planned.iter().peekable();
+    for interval in edges.windows(2) {
+        let (a, b) = (interval[0], interval[1]);
+        while plan.peek().is_some_and(|s| s.end_frame <= a) {
+            plan.next();
+        }
+        let mut shot = Shot::new(audit.shots.len() + 1, a, b, audit.fps);
+        shot.retimed = plan.peek().is_some_and(|s| s.start_frame < b && s.retimed);
+        audit.shots.push(shot);
+    }
+}
+
 fn overlaps(shot: &Shot, interval: Span) -> bool {
     shot.start_ms < interval.end_ms && interval.start_ms < shot.end_ms
 }
@@ -687,6 +731,20 @@ fn reference_speech(
         .collect())
 }
 
+pub(super) fn planned_scan(tools:&FfmpegTools,file:&Path,p:&ProjectFile)->Result<Vec<Issue>,EditorError>{
+    let output=super::ffmpeg::make_command(&tools.ffmpeg_bin).args(["-nostdin","-hide_banner","-nostats","-i"]).arg(file)
+        .args(["-vf","freezedetect=n=-60dB:d=0.5,blackdetect=d=0.15:pix_th=0.10","-an","-f","null","-"])
+        .output().map_err(super::workspace::io_error)?;
+    if !output.status.success(){return Err(EditorError::io_error("成片画面复核失败"))}
+    let log=String::from_utf8_lossy(&output.stderr);
+    let mut issues=Vec::new();
+    for (kind,rows) in [("freeze_frame",super::ffmpeg::parse_freeze_intervals(&log,p.rendered_total_duration_ms())),
+        ("black_frame",super::ffmpeg::parse_black_intervals(&log))]{
+        for (start_ms,end_ms) in rows{issues.push(Issue{kind:kind.into(),start_ms,end_ms,detail:"计划区间外画面异常，请复核".into(),..Default::default()})}
+    }
+    Ok(filter_planned_picture_issues(issues,&p.planned_picture_spans()))
+}
+
 pub(super) fn scan(
     tools: &FfmpegTools,
     reference: &Path,
@@ -707,6 +765,12 @@ pub(super) fn scan(
     };
     if let Some(p) = project {
         project_shots(p, &mut audit)?;
+        let detected = if audit.from_plan {
+            Vec::new()
+        } else {
+            super::shot_picture::reference_cuts(&pictures)
+        };
+        complete_shots(p, &mut audit, detected);
     }
     progress("逐帧核对重帧、掉帧和跨镜重影");
     let picture = super::shot_picture::inspect(pictures, fps, &mut audit.shots)?;
@@ -754,8 +818,9 @@ pub(super) fn scan(
                     shot.retimed = track.clips.iter().any(|c| {
                         (c.speed != 1. || c.media_id.starts_with("speed_"))
                             && proj
-                                .shift_interval_for_time_jumps(c.start_ms, c.end_ms())
-                                .is_some_and(|(s, e)| s < shot.end_ms && shot.start_ms < e)
+                                .project_interval_across_time_jumps(c.start_ms, c.end_ms())
+                                .iter()
+                                .any(|&(s, e, _)| s < shot.end_ms && shot.start_ms < e)
                     });
                 }
             }
@@ -846,6 +911,12 @@ pub(super) fn scan(
             ));
         }
     }
+    if let Some(p)=project{
+        if !p.workspace.edits.picture.is_empty(){
+            audit.issues.extend(planned_scan(tools,video,p)?);
+        }
+        audit.issues=filter_planned_picture_issues(audit.issues,&p.planned_picture_spans());
+    }
     audit.issues.sort_by_key(|i| i.start_ms);
     audit.passed = trustworthy
         && audit.issues.is_empty()
@@ -911,10 +982,12 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "12345".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "line".into(),
             start_ms: 2500,
             end_ms: 4500,
@@ -1008,6 +1081,45 @@ mod tests {
         assert!(!b.from_plan && b.shots.is_empty());
     }
     #[test]
+    fn black_insert_splits_dialogue_and_keeps_the_ending_on_the_delivery_clock() {
+        let mut p = edited();
+        p.subtitles[0].start_ms = 800;
+        p.subtitles[0].end_ms = 1200;
+        p.time_jumps.push(serde_json::from_value(serde_json::json!({
+            "insert_id":"black", "after_clip_id":p.tracks[0].clips[0].clip_id, "black_duration_ms":500
+        })).unwrap());
+        p.ending_preset = Some(super::super::model::EpisodeEndingPreset {
+            enabled: true,
+            freeze_duration_ms: 500,
+            ..Default::default()
+        });
+        assert_eq!(
+            spans(&p),
+            [
+                Span {
+                    start_ms: 800,
+                    end_ms: 1000
+                },
+                Span {
+                    start_ms: 1500,
+                    end_ms: 1700
+                },
+            ]
+        );
+        let mut a = Audit {
+            fps: 30.,
+            ..Default::default()
+        };
+        complete_shots(&p, &mut a, vec![75]);
+        let ranges: Vec<_> = a
+            .shots
+            .iter()
+            .map(|s| (s.start_frame, s.end_frame))
+            .collect();
+        assert_eq!(ranges, [(0, 30), (30, 45), (45, 75), (75, 165), (165, 180)]);
+    }
+
+    #[test]
     fn independent_clock_needs_consensus_across_the_whole_film() {
         let mut data = Measurements {
             reference_duration_ms: 10000.,
@@ -1038,6 +1150,7 @@ mod tests {
         let mut p = edited();
         // 第一镜 0..1000，第二镜 1000..5000；构造一条被切开在 1000ms 的字幕。
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "cut_mid".into(),
             start_ms: 800,
             end_ms: 1200,
@@ -1049,10 +1162,11 @@ mod tests {
         let issues = audit_subtitle_cut_boundaries(&p);
         let cut_hits: Vec<_> = issues
             .iter()
-            .filter(|i| i.kind == "word_boundary_cut" && i.start_ms == 1000)
+            .filter(|i| i.kind == "word_boundary_unknown" && i.start_ms == 1000)
             .collect();
         assert_eq!(cut_hits.len(), 1, "internal cut must be deduped: {issues:?}");
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "tight_in".into(),
             start_ms: 1020,
             end_ms: 1500,

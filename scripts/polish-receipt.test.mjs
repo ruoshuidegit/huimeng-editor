@@ -103,3 +103,22 @@ test("自动人物卡的缩放参数按 Rust 精度对拍，但不能接受名�
   event.design.theme_overrides.scale = 1.06;
   assert.equal(receive(state(snapshot)), "stale");
 });
+
+test("成片热刷新按产物过滤，迟到的同版通过事件不能让新文件变绿", async () => {
+  const { currentLivePointer } = await import("../src/polishReceipt.ts");
+  const project = { project_id: "ep", revision: 9, last_delivery: {
+    project_id: "ep", revision: 9, artifact_id: "new", technical_passed: true,
+    music_passed: true, av_passed: true,
+  } };
+  const ptr = { project_id: "ep", project_path: "p", active_revision: 9,
+    delivery_artifact_id: "new", audit_status: "passed", phase: "finalized" };
+  assert.equal(currentLivePointer(ptr, project, "p"), ptr);
+  for (const changed of [{project_path:"other"}, {project_id:"other"}, {active_revision:8},
+    {delivery_artifact_id:"old"}, {delivery_artifact_id:undefined}, {current_job:{job_id:"other"}}]) {
+    assert.notEqual(currentLivePointer({...ptr,...changed},project,"p")?.audit_status,"passed");
+  }
+  for (const key of ["av_passed","technical_passed","music_passed"]) {
+    const next = {...project, last_delivery: {...project.last_delivery, [key]: false}};
+    assert.notEqual(currentLivePointer(ptr, next, "p")?.audit_status,"passed");
+  }
+});

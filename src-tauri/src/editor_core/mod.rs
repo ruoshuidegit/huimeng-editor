@@ -1,4 +1,4 @@
-//! Zero-Tauri, zero-local-ML core engine for Huimeng Local Auto Editor.
+//! 慧梦剪辑内核。可选本地分析须经应用级独立授权。
 //!
 //! All media probing, deterministic waste detection, 9-grid contact sheet
 //! generation, 2x supersampled PNG rasterization, transactional draft edits,
@@ -6,11 +6,12 @@
 //! MCP server, and agent setup live here without any dependency on Tauri.
 
 pub mod agent_setup;
+pub mod agent_status;
 pub mod artwork;
 pub mod audio_finish;
 pub mod cast_intro;
 pub mod cloud;
-mod intro_faces;
+pub(crate) mod intro_faces;
 pub mod automix;
 mod av_measure;
 mod av_remux;
@@ -19,7 +20,10 @@ pub mod shot_qc;
 mod shot_picture;
 mod shot_sound;
 mod shot_repair;
+pub(crate) mod delivery;
 pub mod draft;
+#[cfg(test)]
+mod phase_zero;
 pub mod dialogue;
 pub mod dubbing;
 pub mod entitlement;
@@ -57,4 +61,45 @@ pub mod styles;
 pub mod subtitles;
 pub(crate) mod tls_pinning;
 pub mod toolbox;
+pub mod time_map;
 pub mod trim;
+
+pub mod workspace;
+pub mod review;
+pub mod media_index;
+pub mod regression;
+pub mod queue;
+pub mod sync_preview;
+#[cfg(test)]
+mod phase_one;
+
+pub mod words;
+pub mod hard_sub_detect;
+#[cfg(test)]
+mod phase_two;
+
+pub mod model_hub;
+
+pub mod speech_timing;
+pub(crate) mod local_analysis;
+
+pub mod editorial;
+pub mod review_windows;
+pub mod joint_qc;
+#[cfg(test)]
+mod phase_three;
+
+pub mod sound_style;
+pub mod dialogue_finish;
+pub mod beat_evidence;
+pub mod library_tags;
+pub mod series;
+pub mod templates;
+#[cfg(test)]
+mod phase_four;
+pub mod picture;
+pub mod nle_export;
+#[cfg(test)]
+mod phase_five;
+#[cfg(test)]
+mod phase_integration;

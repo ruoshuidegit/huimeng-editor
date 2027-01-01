@@ -371,7 +371,13 @@ pub fn resolve_ffmpeg_tools() -> Result<FfmpegTools, EditorError> {
     })
 }
 
-pub fn compute_sha256_prefix(path: &Path) -> Result<(u64, String), EditorError> {
+pub fn compute_sha256_prefix(path: &Path) -> Result<(u64,String), EditorError> {
+    let sha=super::delivery::fingerprint(path)?;
+    Ok((fs::metadata(path).map_err(super::workspace::io_error)?.len(),sha))
+}
+
+/// 只用于检查旧版工程升级前的弱标识，不能作为去重依据。
+pub(super) fn legacy_prefix(path: &Path) -> Result<(u64, String), EditorError> {
     let meta = fs::metadata(path)
         .map_err(|err| EditorError::io_error(format!("无法读取媒体信息 {}: {err}", path.display())))?;
     let mut file = File::open(path)
@@ -387,19 +393,55 @@ pub fn compute_sha256_prefix(path: &Path) -> Result<(u64, String), EditorError> 
     Ok((meta.len(), hex::encode(&digest[..12])))
 }
 
-fn parse_fps(raw: Option<&str>) -> f64 {
-    let Some(s) = raw else {
-        return 30.0;
-    };
-    let s = s.trim();
-    if let Some((num, den)) = s.split_once('/') {
-        let n: f64 = num.parse().unwrap_or(30.0);
-        let d: f64 = den.parse().unwrap_or(1.0);
-        if d > 0.0 && n > 0.0 {
-            return (n / d * 1000.0).round() / 1000.0;
-        }
-    }
-    s.parse::<f64>().ok().filter(|v| *v > 0.0).unwrap_or(30.0)
+pub(super) fn ratio(raw: &str) -> Option<(u32, u32)> {
+    let (n, d) = raw.trim().split_once('/')?;
+    let pair = (n.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
+    (pair.0 > 0 && pair.1 > 0).then_some(pair)
+}
+pub(super) fn selected_video(streams: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+}
+fn stream_clock(v: &serde_json::Value) -> Result<super::model::StreamClock, EditorError> {
+    let missing = || EditorError::invalid_input("无法核对媒体流编号或时基");
+    let first_pts = v["start_pts"].as_i64().map(|t| t.to_string()).or_else(|| {
+        v["start_pts"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|t| t.to_string())
+    });
+    Ok(super::model::StreamClock {
+        stream_index: v["index"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .ok_or_else(missing)?,
+        time_base: v["time_base"]
+            .as_str()
+            .filter(|s| ratio(s).is_some())
+            .ok_or_else(missing)?
+            .into(),
+        first_pts,
+    })
+}
+pub(super) fn source_clock(
+    streams: &[serde_json::Value],
+) -> Result<super::model::SourceClock, EditorError> {
+    let video = selected_video(streams)
+        .ok_or_else(|| EditorError::invalid_input("媒体中没有有效视频流，请检查是否只有封面图"))?;
+    let rate = ["avg_frame_rate", "r_frame_rate"]
+        .iter()
+        .find_map(|k| video[*k].as_str().and_then(ratio));
+    Ok(super::model::SourceClock {
+        fps_num: rate.map(|v| v.0),
+        fps_den: rate.map(|v| v.1),
+        video: stream_clock(video)?,
+        audio: streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .map(stream_clock)
+            .transpose()?,
+    })
 }
 
 pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaAsset, EditorError> {
@@ -410,6 +452,7 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaAsset, Edito
             clean.display()
         )));
     }
+    let before=super::av_sync::stamp(clean)?;
     let (size_bytes, sha256_prefix) = compute_sha256_prefix(clean)?;
 
     let out = make_command(&tools.ffprobe_bin)
@@ -437,23 +480,12 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaAsset, Edito
         .map_err(|err| EditorError::invalid_input(format!("解析 ffprobe JSON 失败: {err}")))?;
 
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
-    let video_stream = streams
-        .iter()
-        .find(|s| s["codec_type"].as_str() == Some("video"))
-        .ok_or_else(|| EditorError::invalid_input("媒体文件中不包含视频流"))?;
-    let has_audio = streams
-        .iter()
-        .any(|s| s["codec_type"].as_str() == Some("audio"));
-
+    let clock=source_clock(&streams)?;
+    let video_stream=selected_video(&streams).ok_or_else(||EditorError::invalid_input("媒体中没有有效视频流"))?;
+    let has_audio=clock.audio.is_some();
     let width = video_stream["width"].as_u64().unwrap_or(1080) as u32;
     let height = video_stream["height"].as_u64().unwrap_or(1920) as u32;
-    let fps = parse_fps(
-        video_stream["avg_frame_rate"]
-            .as_str()
-            .filter(|s| *s != "0/0")
-            .or_else(|| video_stream["r_frame_rate"].as_str()),
-    );
-
+    let fps=clock.fps_num.zip(clock.fps_den).map_or(30.,|(n,d)|f64::from(n)/f64::from(d));
     let duration_sec = json["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
@@ -468,8 +500,10 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaAsset, Edito
         .map(|p| dunce::simplified(&p).display().to_string())
         .unwrap_or_else(|_| clean.display().to_string());
 
+    if super::av_sync::stamp(clean)?!=before{return Err(super::workspace::conflict())}
     Ok(MediaAsset {
-        media_id: format!("m_{}", &sha256_prefix[..12]),
+        source_clock:Some(clock),
+        media_id: format!("m_{sha256_prefix}"),
         path: canonical_path,
         duration_ms,
         width,
@@ -522,6 +556,14 @@ pub fn compute_waveform_peaks(samples: &[i16], bars: usize) -> Vec<f32> {
 }
 
 /// Lazily generate and cache poster frame, 16-tile filmstrip sprite, and normalized audio waveform.
+pub(crate) fn preview_proof(preview:&super::model::PreviewAssets,source:&str)->Option<String>{
+    let mut hashes=vec![source.to_string()];
+    for f in preview.poster_path.iter().chain(preview.filmstrip_path.iter()){
+        hashes.push(super::delivery::fingerprint(Path::new(f)).ok()?);
+    }
+    super::workspace::digest(&(hashes,&preview.waveform_peaks,preview.filmstrip_frames)).ok()
+}
+
 pub fn ensure_preview_assets(
     tools: &FfmpegTools,
     project: &mut ProjectFile,
@@ -537,7 +579,15 @@ pub fn ensure_preview_assets(
             continue;
         }
 
+        let Ok(sha)=super::delivery::fingerprint(media_path) else{continue};
+        if sha!=asset.sha256_prefix || super::workspace::checked_id(&asset.media_id).is_err(){
+            changed |= asset.preview.take().is_some();
+            continue;
+        }
         let mut preview = asset.preview.clone().unwrap_or_default();
+        if preview.proof.is_none()||preview.proof!=preview_proof(&preview,&sha){
+            preview=Default::default();
+        }
         let has_poster = preview
             .poster_path
             .as_deref()
@@ -626,6 +676,7 @@ pub fn ensure_preview_assets(
             }
         }
 
+        preview.proof=preview_proof(&preview,&sha);
         asset.preview = Some(preview);
     }
 
@@ -1240,6 +1291,8 @@ pub fn analyze_project_media(
         let src_used = clip
             .source_used_ms()
             .min(asset.duration_ms.saturating_sub(clip.source_in_ms));
+        let hold=super::picture::frozen(project,clip);
+        if hold {super::media_index::identity(project,&asset)?;}
         let analysis = analyze_source(tools, &asset, clip.source_in_ms, src_used, &mut origins)?;
         let local_shots = analysis.shots;
         let local_shot_count = local_shots.len();
@@ -1257,7 +1310,7 @@ pub fn analyze_project_media(
                 duration_ms: dur,
                 mid_ms: tl_start + dur / 2,
             });
-            if dur < 200 && (local_shot_count > 1 || ordered_clips.len() > 1) {
+            if !hold && dur < 200 && (local_shot_count > 1 || ordered_clips.len() > 1) {
                 raw_glitches.push((tl_start, tl_end, dur, asset.media_id.clone()));
             }
         }
@@ -1269,7 +1322,8 @@ pub fn analyze_project_media(
                 raw_blacks.push((tl_s, tl_e, asset.media_id.clone()));
             }
         }
-        for (s, e) in analysis.frozen {
+        // 定格本身不是废片。仅屏蔽当前定格实例的冻结检测，保留相邻真实异常和黑场诊断。
+        for (s, e) in analysis.frozen.into_iter().filter(|_|!hold) {
             let tl_s = to_timeline_offset_ms(s, clip);
             let tl_e = to_timeline_offset_ms(e, clip);
             if tl_e > tl_s {
@@ -1496,6 +1550,7 @@ pub fn analyze_project_media(
         }
     }
 
+    super::draft::guard_auto_findings(project, &mut findings);
     findings.sort_by_key(|f| (f.start_ms, f.end_ms));
     let safe_waste_count = findings
         .iter()
@@ -1739,6 +1794,7 @@ pub fn parse_srt(
         };
         let typo_hint = detect_typo_in_text(&text, glossary_terms);
         cues.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: stable_uuid(project_id, &format!("srt:{idx}:{start_ms}:{end_ms}")),
             start_ms,
             end_ms,

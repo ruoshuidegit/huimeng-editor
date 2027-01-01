@@ -1,3 +1,8 @@
+import { reviewGain } from "./reviewNoteParser";
+import { alreadyLoaded, analysisMessage } from "./projectUpdates";
+import type { WordAnchor } from "./TimedTools";
+import { Interchange, AgentStatus, targets, type Operation } from "./Interchange";
+import { ReviewWorkspace, workspaceAction, proposeFix, acceptFix, type Workspace } from "./ReviewWorkspace";
 import {
   lazy, Suspense,
   useCallback,
@@ -28,6 +33,7 @@ import { usePreviewAudio } from "./usePreviewAudio";
 import { playbackError, playbackRuns, positionVideo, primeDeferredVideo } from "./timelinePlayback";
 import { MAX_ZOOM, MIN_ZOOM } from "./timelineViewport";
 import { AudioLaneHeader, ClipBin, LaneTitle, PlayerControls, ProjectOverview, clipTitle, useTimelineFollow } from "./StudioPanels";
+import StyleGallery from "./StyleGallery";
 import { ScoreRail } from "./ScoreRail";
 import { ProjectScoreCard, ScoreInspector } from "./ScoreInspector";
 import { SoundLibraryDrawer } from "./SoundLibraryDrawer";
@@ -77,7 +83,7 @@ import {
   SmartDraftDetail, SmartDraftRanges, SpeedSettings, initialSpeed, polishNoticeFor, smartPlan, speedTitle,
   type PolishResult, type SpeedStrategy,
 } from "./SmartPolish";
-import { resolvePolishReceipt } from "./polishReceipt";
+import { currentLivePointer, resolvePolishReceipt } from "./polishReceipt";
 
 import {
   ANCHOR_GRID, Artwork, Options, OverlayForm, ThemeSettings, roles,
@@ -185,6 +191,9 @@ function AudioFinishControls({
   );
 }
 
+const SoundStyleTools = lazy(() => import("./SoundStyleTools"));
+const EditorialTools = lazy(() => import("./EditorialTools"));
+const TimedTools = lazy(() => import("./TimedTools"));
 const ProjectHub = lazy(() => import("./ProjectHub"));
 
 export type LeftTab = "media" | "audio" | "overlay" | "subtitle" | "tools";
@@ -237,7 +246,13 @@ interface PreviewAssets {
   waveform_peaks: number[];
 }
 
+interface StreamClock {
+  stream_index: number;
+  time_base: string;
+  first_pts: string | null;
+}
 interface MediaAsset {
+  source_clock?: { fps_num: number | null; fps_den: number | null; video: StreamClock; audio: StreamClock | null };
   media_id: string;
   path: string;
   duration_ms: number;
@@ -250,6 +265,7 @@ interface MediaAsset {
 }
 
 export interface TrackClip {
+  reverse?: boolean;
   clip_id: string;
   media_id: string;
   label: string;
@@ -294,6 +310,7 @@ interface TempoCandidate {
 }
 
 interface TempoSummary {
+  source_clip_id?:string;
   analyzed_at: string;
   source_used: string;
   bpm?: number | null;
@@ -459,6 +476,7 @@ interface TimelineMarker {
 }
 
 interface AudioClip {
+  word_anchor?: WordAnchor;
   clip_id: string;
   track_id: string;
   label: string;
@@ -505,6 +523,8 @@ export interface EpisodeEndingPreset {
 }
 
 export interface AudioMixSettings {
+  denoise_backend?:"auto"|"ffmpeg"|"ai";
+  denoise_windows?:{track_id:string;clip_id:string;start_ms:number;end_ms:number;sha256:string;reviewer:string;reason:string;protected:[number,number][]}[];
   music_duck: boolean;
   music_duck_db: number;
   music_attack_ms?: number | null;
@@ -529,6 +549,9 @@ export interface AudioMixSettings {
 }
 
 export interface ProjectFile {
+  main_track_magnet?: boolean;
+  write_seq?: number;
+  workspace?: Workspace;
   script_context?: ScriptContext | null;
   schema_version: string;
   project_id: string;
@@ -580,6 +603,18 @@ export interface ProjectFile {
   undo_stack: Array<{ revision: number; label: string }>;
   redo_stack?: Array<{ revision: number; label: string }>;
   last_render?: RenderReport | null;
+  last_delivery?: {
+    project_id: string;
+    revision: number;
+    artifact_id: string;
+    output_path: string;
+    kind: string;
+    technical_passed: boolean;
+    av_passed: boolean | null;
+    av_report_digest?: string;
+    technical_evidence?: {integrated_lufs?:number|null;target_lufs?:number|null;tolerance_lu?:number;hiss_warning?:boolean;quiet_hf_hiss_p10_dbfs?:number|null};
+    music_passed: boolean | null;
+  } | null;
   last_jianying_export?: JianyingExportReport | null;
   last_stems_export?: StemsExportReport | null;
   last_clips_zip_export?: ClipsZipExportReport | null;
@@ -1066,6 +1101,8 @@ export default function LocalEditor() {
   const [tlViewportWidth, setTlViewportWidth] = useState<number>(960);
   const [tlZoom, setTlZoom] = useState(MIN_ZOOM);
   const [scaleDuration, setScaleDuration] = useState<number | null>(null);
+  const [soundStyleOpen,setSoundStyleOpen]=useState(false);
+  const [editorialOpen,setEditorialOpen] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
 
   const [libraryItem, setLibraryItem] = useState<{ id: string; item: OverlayItem }>();
@@ -1200,19 +1237,44 @@ export default function LocalEditor() {
   const [clipsZipIncludeAudio, setClipsZipIncludeAudio] = useState<boolean>(true);
   const [auditionMode, setAuditionMode] = useState<"original" | "mix">("mix");
   const [mixPopoverOpen, setMixPopoverOpen] = useState<boolean>(false);
+  const [interchange,setInterchange]=useState<{action:Operation;project:ProjectFile;at:number;clipId?:string}|null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
-  const [lastPostFinish, setLastPostFinish] = useState<VerifiedPostFinishReport | null>(null);
+  const [lastPostFinish, setLastPostFinish] = useState<(VerifiedPostFinishReport & { artifactId?: string }) | null>(null);
   const [postFinishConfig, setPostFinishConfig] = useState<PostFinishConfigInput>(
     DEFAULT_POST_FINISH_CONFIG,
   );
+  const [askVision,setAskVision]=useState(false);
+  const [timedOpen,setTimedOpen]=useState(false);
+  const [review, setReview] = useState<{note?: ReviewNote}>();
+  const [syncEpisode, setSyncEpisode] = useState<number>();
+  const [syncPreview, setSyncPreview] = useState<EditorActionResult>();
+  useEffect(() => {
+    setSyncEpisode(undefined);
+    setTimedOpen(false);
+    setAskVision(false);
+    setSyncPreview(undefined);
+    setReview(undefined);
+  }, [projectPath]);
   const [syncMenuOpen, setSyncMenuOpen] = useState<boolean>(false);
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
+  const [showStyleGallery, setShowStyleGallery] = useState<boolean>(false);
   const [cloudAuth, setCloudAuth] = useState<CloudAuthStatus | null>(null);
   const [deepLinkTarget, setDeepLinkTarget] = useState<DeepLinkTargetState | null>(null);
   const [deepLinkOpenSeq, setDeepLinkOpenSeq] = useState<number>(0);
   const deepLinkSeqRef = useRef<number>(0);
   const handledDeepLinkIdsRef = useRef<Set<string>>(new Set());
   const [livePointer, setLivePointer] = useState<LivePointer | null>(null);
+  useEffect(() => {
+    if (livePointer?.audit_status !== "passed" || !projectPath) return;
+    // 用户在其他程序中可能覆盖了同名文件。只更新发起复核时看到的那份状态。
+    const recheck = () => {
+      void invoke<LivePointer | null>("editor_get_live_pointer")
+        .then(next => setLivePointer(prev => prev === livePointer ? next : prev))
+        .catch(() => setLivePointer(prev => prev === livePointer ? null : prev));
+    };
+    window.addEventListener("focus", recheck);
+    return () => window.removeEventListener("focus", recheck);
+  }, [livePointer, projectPath]);
   const [selectedLiveVersionId, setSelectedLiveVersionId] = useState<string | null>(null);
   const [liveVersionPreview, setLiveVersionPreview] = useState<{ entry: LiveVersionEntry; path: string } | null>(null);
   const liveVersionDialogRef = useRef<HTMLDialogElement>(null);
@@ -1474,8 +1536,9 @@ export default function LocalEditor() {
         const busyInteracting =
           Boolean(dragOpRef.current) || Boolean(mixDraftRef.current) || trimActiveRef.current;
         const sameProject = incomingPath && cur.projectPath && incomingPath === cur.projectPath;
+        if (alreadyLoaded({ project: cur.project, project_path: cur.projectPath }, event.payload)) return;
         if (incoming && (cur.viewMode === "home" || busyInteracting || (cur.project && !sameProject))) {
-          setPendingExternalUpdate(event.payload);
+          setPendingExternalUpdate(prev => prev && alreadyLoaded(prev, event.payload) ? prev : event.payload);
           void refreshProjects();
           return;
         }
@@ -1652,7 +1715,18 @@ export default function LocalEditor() {
   const music = useStoryMusic(project, effectiveMix);
   const { ducking } = music;
   const { clock, startOriginal } = usePreviewAudio(project, bootstrap,
-    viewMode === "studio" && videoClips.length > 1 && !!project?.source_media.some(m => m.has_audio));
+    viewMode === "studio" && (videoClips.length > 1 || !!project?.audio_mix?.denoise_windows?.some(w=>w.track_id==="a1")) && !!project?.source_media.some(m => m.has_audio));
+
+  const [processedDubs,setProcessedDubs]=useState<Record<string,string>>({});
+  useEffect(()=>{
+    let active=true;
+    setProcessedDubs({});
+    if(viewMode!=="studio"||!project?.audio_mix?.denoise_windows?.some(w=>w.track_id==="a2"))return;
+    void invoke<Record<string,string>>("editor_preview_dubs",{projectId:project.project_id,expectedRevision:project.revision})
+      .then(data=>{if(active)setProcessedDubs(data)})
+      .catch(()=>{if(active)setToast({kind:"error",text:"对白处理预览不可用，正在监听未处理的音轨，请检查素材或重新确认窗口"})});
+    return ()=>{active=false;};
+  },[viewMode,project?.project_id,project?.revision]);
 
   const syncAudioPool = useCallback(
     (atMs: number, playing: boolean) => {
@@ -1742,7 +1816,7 @@ export default function LocalEditor() {
           continue;
         }
 
-        const url = buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, clip.path);
+        const url = processedDubs[clip.clip_id] || buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, clip.path);
         if (!el) {
           el = new Audio();
           el.crossOrigin = "anonymous";
@@ -1795,7 +1869,7 @@ export default function LocalEditor() {
 
         if (isActive) {
           const targetSec =
-            (clip.source_in_ms + Math.max(0, atMs - clip.start_ms) * spd) / 1000;
+            ((processedDubs[clip.clip_id]?0:clip.source_in_ms) + Math.max(0, atMs - clip.start_ms) * spd) / 1000;
           if (!playing || Math.abs(el.currentTime - targetSec) > 0.16) {
             try {
               el.currentTime = Math.max(0, Math.min(targetSec, el.duration || targetSec));
@@ -1813,7 +1887,7 @@ export default function LocalEditor() {
           }
         } else {
           if (!el.paused) el.pause();
-          const preSec = Math.max(0, clip.source_in_ms / 1000);
+          const preSec = Math.max(0, (processedDubs[clip.clip_id]?0:clip.source_in_ms) / 1000);
           if (Math.abs(el.currentTime - preSec) > 0.05) {
             try {
               el.currentTime = preSec;
@@ -1824,7 +1898,7 @@ export default function LocalEditor() {
         }
       }
     },
-    [audioClips, dubClips, bootstrap, effectiveMix, activeClipIndex, videoClips, vTrack, ducking, clock, project?.audio_tracks, project?.last_analysis?.measured_lufs, auditionMode],
+    [processedDubs, audioClips, dubClips, bootstrap, effectiveMix, activeClipIndex, videoClips, vTrack, ducking, clock, project?.audio_tracks, project?.last_analysis?.measured_lufs, auditionMode],
   );
 
   // 在备用播放器接管、开始出声前应用新片段的静音与音量。
@@ -2111,8 +2185,10 @@ export default function LocalEditor() {
     }
   }, [project, selection, videoClips, audioClips]);
 
+  const actionSeq = useRef(0);
   const runAction = useCallback(
     async <T,>(label: string, fn: () => Promise<T>, onSuccess?: (res: T) => void) => {
+      const seq = ++actionSeq.current;
       setBusyTask(label);
       setToast(null);
       try {
@@ -2121,7 +2197,7 @@ export default function LocalEditor() {
       } catch (err) {
         notifyError(formatSecurityErrorHint(publicErr(err, `${label}失败`)));
       } finally {
-        setBusyTask(null);
+        if (seq === actionSeq.current) setBusyTask(null);
       }
     },
     [notifyError],
@@ -2129,6 +2205,11 @@ export default function LocalEditor() {
 
   const applyResult = useCallback(
     (res: EditorActionResult, message: string) => {
+      const cur = currentEditor.current;
+      if (cur.project && cur.projectPath === res.project_path && cur.project.project_id === res.project.project_id &&
+          (cur.project.write_seq ?? 0) > (res.project.write_seq ?? 0)) return;
+      currentEditor.current = { project: res.project, projectPath: res.project_path, viewMode: "studio" };
+      setPendingExternalUpdate(prev => prev && alreadyLoaded(res, prev) ? null : prev);
       registerMediaHandles(res.media_handles);
       setProject(res.project);
       setProjectPath(res.project_path);
@@ -2165,18 +2246,18 @@ export default function LocalEditor() {
             action: EditorActionResult;
             message: string;
           }>("editor_cloud_sync_episode", {
-            episodeId: null,
+            episodeId: syncEpisode ?? project.cloud_binding!.episode_ids[0],
             refreshScorePlan: true,
             refreshSubtitles,
           });
           return { ...res.action, data: { ...res.action.data, sync_message: res.message } };
         },
         (res) => {
-          applyResult(res, String(res.data.sync_message || "同步完成"));
+          setSyncPreview(res);
         },
       );
     },
-    [project?.cloud_binding, busyTask, runAction, applyResult],
+    [project?.cloud_binding, syncEpisode, busyTask, runAction],
   );
 
   const handleCloudPullFromEditor = useCallback(
@@ -2721,7 +2802,9 @@ export default function LocalEditor() {
       "准备精剪草案",
       async () => {
         try {
+          setAskVision(false);
           return await invoke<EditorActionResult>("editor_smart_polish", {
+            askSystemVision: askVision,
             strategy, projectId: project.project_id, expectedRevision: project.revision,
           });
         } catch (err) {
@@ -3028,6 +3111,13 @@ export default function LocalEditor() {
         return;
       }
       if (e.isComposing) return;
+      if (e.code === "KeyN" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
+        e.preventDefault();
+        setPreviewExpanded(false);
+        setIsPlaying(false);
+        setReview({});
+        return;
+      }
       const isBareKeyN =
         e.code === "KeyN" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat;
       if (isBareKeyN) {
@@ -3203,29 +3293,36 @@ export default function LocalEditor() {
     );
   }
 
+  async function runAutoClean(opened: ProjectFile) {
+    await runAction(
+      "分析片段并生成去废草案",
+      () => invoke<EditorActionResult>("editor_analyze", {
+        autoDraft: true, projectId: opened.project_id,
+        expectedRevision: opened.revision, expectedWriteSeq: opened.write_seq,
+      }),
+      (result) => applyResult(result, analysisMessage(result)),
+    );
+  }
+
   async function handleAutoCleanCreation() {
     await runAction(
       "智能粗剪向导",
       async () => {
         const picked = await invoke<string[]>("editor_pick_videos");
-        if (picked.length === 0) return null;
-        const opened =
-          picked.length === 1
-            ? await invoke<EditorActionResult>("editor_open_video", { videoPath: picked[0] })
-            : await invoke<EditorActionResult>("editor_open_videos", {
-                videoPaths: picked,
-                name: null,
-              });
-        return invoke<EditorActionResult>("editor_analyze_media", { autoDraft: true }).catch(
-          () => opened,
-        );
+        if (!picked.length) return null;
+        return invoke<EditorActionResult>("editor_open_videos", {
+          videoPaths: picked, name: null, createNew: true,
+        });
       },
-      (res) => {
-        if (!res) return;
+      (opened) => {
+        if (!opened) return;
         setPlayheadMs(0);
         setSelection(null);
+        setLoopRange(null);
+        setLoopEnabled(false);
         setRightTab("ai");
-        applyResult(res, `已加载并完成去废片质检「${res.project.name}」`);
+        applyResult(opened, "已导入原片，正在分析");
+        void runAutoClean(opened.project);
       },
     );
   }
@@ -3390,6 +3487,54 @@ export default function LocalEditor() {
     );
   }
 
+  function applyStyleFromGallery(packaging: Packaging, insertItem?: OverlayItem) {
+    if (!project) return;
+    const nextPackaging: Packaging = {
+      ...project.packaging,
+      pack_code: packaging.pack_code,
+      theme_overrides: {},
+    };
+    const safeZone = project.platform_safe_zone;
+    void runAction(
+      "套用样式库主题",
+      async () => {
+        const res = await invoke<EditorActionResult>("editor_set_packaging", {
+          packaging: nextPackaging,
+          platformSafeZone: safeZone,
+        });
+        if (!insertItem) return { res, insertedId: null as string | null, fallbackItem: null as OverlayItem | null };
+        const dur = Math.max(300, insertItem.end_ms - insertItem.start_ms);
+        const startMs = Math.max(0, Math.round(playheadMs));
+        const endMs = Math.min(res.project.tracks[0]?.clips.reduce((m, c) => Math.max(m, c.start_ms + c.duration_ms), 0) || totalDurationMs, startMs + dur);
+        if (endMs - startMs < 300) {
+          return { res, insertedId: null, fallbackItem: insertItem };
+        }
+        const before = new Set(res.project.overlays.map((o) => o.overlay_id));
+        const withCard = await invoke<EditorActionResult>("editor_upsert_overlay", {
+          item: { ...insertItem, overlay_id: "", start_ms: startMs, end_ms: endMs },
+        });
+        const added = withCard.project.overlays.find((o) => !before.has(o.overlay_id));
+        return { res: withCard, insertedId: added?.overlay_id ?? null, fallbackItem: null };
+      },
+      ({ res, insertedId, fallbackItem }) => {
+        setShowStyleGallery(false);
+        if (insertedId) {
+          applyResult(res, "已套用主题并插入包装「" + (insertItem?.text ?? "") + "」");
+          setSelection({ kind: "overlay", id: insertedId });
+          setRightTab("inspector");
+          const added = res.project.overlays.find((o) => o.overlay_id === insertedId);
+          if (added) seekToTimelineMs(Math.min(added.end_ms - 1, added.start_ms + 350));
+        } else if (fallbackItem) {
+          setLeftTab("overlay");
+          setLibraryItem({ id: res.project.project_id, item: fallbackItem });
+          applyResult(res, "已套用工程主题，当前位置不足 0.3 秒，已填入左侧表单供调整");
+        } else {
+          applyResult(res, "已更新工程主题");
+        }
+      },
+    );
+  }
+
   function startWithStyle(choice: StyleChoice) {
     void runAction(
       "使用样式新建工程",
@@ -3547,7 +3692,7 @@ export default function LocalEditor() {
       previewAudioRef.current.pause();
       previewAudioRef.current = null;
     }
-    const url = buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, clip.path);
+    const url = processedDubs[clip.clip_id] || buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, clip.path);
     const el = new Audio(url);
     const trackGain =
       clip.track_id === "a3"
@@ -3556,10 +3701,10 @@ export default function LocalEditor() {
           ? effectiveMix.dub_volume
           : (project?.audio_tracks?.find((t) => t.track_id === clip.track_id)?.volume ?? 1);
     el.playbackRate = Math.max(0.25, Math.min(4, clip.speed || 1));
-    el.currentTime = clip.source_in_ms / 1000;
+    el.currentTime = (processedDubs[clip.clip_id]?0:clip.source_in_ms) / 1000;
     const follow = () => {
       if (el !== previewAudioRef.current || el.paused) return;
-      const t = Math.max(0, (el.currentTime * 1000 - clip.source_in_ms) / el.playbackRate);
+      const t = Math.max(0, (el.currentTime * 1000 - (processedDubs[clip.clip_id]?0:clip.source_in_ms)) / el.playbackRate);
       if (t >= clip.duration_ms) {
         el.pause();
         return;
@@ -4064,14 +4209,18 @@ export default function LocalEditor() {
     [project, playheadMs],
   );
 
+  const delivery = project?.last_delivery;
+  const currentDelivery = delivery && delivery.revision === project?.revision && delivery.project_id === project.project_id;
+  const latestMovie = delivery?.output_path || project?.last_render?.output_path;
+  const currentRender = currentDelivery && delivery.kind === "render.mp4" ? project?.last_render : null;
   const pendingDrafts = useMemo(() => {
     const drafts = (project?.pending_drafts || []).filter((d) => d.status === "pending");
     return [...drafts.filter(smartPlan).reverse(), ...drafts.filter(d => !smartPlan(d))];
   }, [project]);
 
   const activePreviewDraft = useMemo(
-    () => pendingDrafts.find((d) => d.draft_id === (pinnedDraftId || hoveredDraftId)) ?? null,
-    [pendingDrafts, pinnedDraftId, hoveredDraftId],
+    () => pendingDrafts.find((d) => d.base_revision === project?.revision && d.draft_id === (pinnedDraftId || hoveredDraftId)) ?? null,
+    [pendingDrafts, pinnedDraftId, hoveredDraftId, project?.revision],
   );
   const introPreview = activePreviewDraft && activePreviewDraft.base_revision === project?.revision
     ? [
@@ -4192,6 +4341,43 @@ export default function LocalEditor() {
               {project && <>
                 <span className="hm-divider" aria-hidden="true" />
                 <span className="hm-project-name" title={projectPath || project.name}>{project.name}</span>
+                <button type="button" disabled={!!busyTask} className="hm-btn hm-btn-sm" title="框选批注 (Shift+N)" onClick={() => {setIsPlaying(false); setReview({});}}>
+                  {project.schema_version === "1.0" ? "只读 · 升级" : "封存审片"}
+                </button>
+                {project.schema_version==="1.1" && <button className="hm-btn hm-btn-sm" type="button"
+                  disabled={!!busyTask} onClick={()=>{setIsPlaying(false);setTimedOpen(true);}}>
+                  词锚与避让{project.workspace?.guidance?.warnings.length ? " · "+project.workspace.guidance.warnings.length : ""}
+                </button>}
+                {project.schema_version==="1.1"&&<button type="button" className="hm-btn hm-btn-sm" disabled={!!busyTask} onClick={()=>{cancelPlayback();setSoundStyleOpen(true)}}>声音与整剧</button>}
+                {soundStyleOpen&&<Suspense fallback={<span role="status">正在打开…</span>}>
+                  <SoundStyleTools key={projectPath} p={project} apply={applyResult} seek={seekToTimelineMs} close={()=>setSoundStyleOpen(false)} />
+                </Suspense>}
+                {editorialOpen && <Suspense fallback={<span role="status">正在打开…</span>}>
+                  <EditorialTools key={projectPath} p={project} at={playheadMs} apply={applyResult} close={()=>setEditorialOpen(false)}
+                    url={path=>bootstrap?buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token,path):""} />
+                </Suspense>}
+                {timedOpen && <Suspense fallback={<span role="status">正在打开…</span>}>
+                  <TimedTools key={projectPath} p={project} askVision={askVision} setAskVision={setAskVision} apply={applyResult} close={()=>setTimedOpen(false)} />
+                </Suspense>}
+                {review && <ReviewWorkspace key={projectPath} project={project} at={playheadMs} initialNote={review.note}
+                  close={() => setReview(undefined)} apply={applyResult} />}
+                {syncPreview && <dialog ref={el => { if (el && !el.open) el.showModal(); }} className="hm-review" aria-labelledby="hm-sync-preview-title" onCancel={() => setSyncPreview(undefined)}>
+                  <header>
+                    <strong id="hm-sync-preview-title">逐集同步预览</strong>
+                    <button type="button" onClick={() => setSyncPreview(undefined)}>关闭</button>
+                  </header>
+                  <div className="hm-review-body">
+                    <p>请核对新旧选片、缺镜与保留的本地修改。确认前不会变更工程。</p>
+                    <pre>{JSON.stringify(syncPreview.data.changes, null, 2)}</pre>
+                  </div>
+                  <footer>
+                    <button type="button" className="hm-btn" onClick={() => setSyncPreview(undefined)}>取消</button>
+                    <button type="button" className="hm-btn hm-btn-primary" disabled={!!busyTask} onClick={() => runAction("采纳同步", () => workspaceAction(syncPreview.project,
+                      "cloud.sync_apply", {plan:syncPreview.data.plan,confirm:true}), r => {
+                        setSyncPreview(undefined); applyResult(r, "已采纳本集更新");
+                      })}>确认采纳本集</button>
+                  </footer>
+                </dialog>}
                 {project.cloud_binding && (
                   <div className="hm-popover-anchor" onPointerDown={(e) => e.stopPropagation()}>
                     <button
@@ -4213,6 +4399,9 @@ export default function LocalEditor() {
                     </button>
                     {syncMenuOpen && (
                       <div className="hm-topbar-menu" role="menu" aria-label="云端分集同步">
+                        <select aria-label="本次刷新分集" value={syncEpisode ?? project.cloud_binding.episode_ids[0]} onChange={e => setSyncEpisode(+e.target.value)}>
+                          {project.cloud_binding.episode_ids.map((id,i) => <option key={id} value={id}>第 {project.cloud_binding!.episode_numbers[i]} 集</option>)}
+                        </select>
                         <button
                           type="button"
                           role="menuitem"
@@ -4415,18 +4604,21 @@ export default function LocalEditor() {
                         }),
                       (res) => {
                         const rep = res.data as unknown as VerifiedPostFinishReport;
-                        setLastPostFinish(rep);
+                        setLastPostFinish({ ...rep, artifactId: res.project.last_delivery?.artifact_id });
+                        if (res.project.project_id === project?.project_id && res.project.revision === project.revision && rep.output_path) {
+                          avSyncRef.current?.rendered(rep.output_path);
+                        }
                         applyResult(
                           res,
                           rep?.passed
-                            ? `精修验收通过（${rep.actual_fps} fps · verified.json 已写出）`
+                            ? `已导出 ${rep.actual_fps} fps 精修文件，待核验声音和画面`
                             : "精修已导出，请核对质检项",
                         );
                       },
                     );
                   }}
                 >
-                  <span>30 fps 切点隔离精修</span>
+                  <span>{postFinishConfig.targetFps} fps 切点隔离精修</span>
                   <small>verified.json</small>
                 </button>
                 <div className="hm-menu-field">
@@ -4467,6 +4659,10 @@ export default function LocalEditor() {
                   <span>导出剪映草稿</span>
                   <small>本地直写</small>
                 </button>
+                {Object.entries(targets).map(([k,name])=><button type="button" key={k} className="hm-menu-item" role="menuitem"
+                  disabled={!!busyTask} onClick={()=>{setExportMenuOpen(false);setInterchange({action:k as Operation,project,at:playheadMs});}}>
+                  <span>{name}</span><small>{k==="premiere_xml"?"FCP7 XML":k.toUpperCase()}</small>
+                </button>)}
                 <div className="hm-menu-field">
                   <span>包装方式</span>
                   <select value={exportMode} onChange={(e) => setExportMode(e.target.value)}>
@@ -4516,7 +4712,7 @@ export default function LocalEditor() {
         </div>
       </header>
       <LiveProgressBar
-        pointer={livePointer}
+        pointer={currentLivePointer(livePointer, project, projectPath)}
         hasPendingExternalUpdate={Boolean(pendingExternalUpdate)}
         pendingRevision={pendingExternalUpdate?.project?.revision ?? null}
         selectedVersionId={selectedLiveVersionId}
@@ -4536,6 +4732,10 @@ export default function LocalEditor() {
         }}
         onApplyPendingUpdate={() => {
           if (!pendingExternalUpdate) return;
+          if (alreadyLoaded({ project, project_path: projectPath }, pendingExternalUpdate)) {
+            setPendingExternalUpdate(null);
+            return;
+          }
           registerMediaHandles(pendingExternalUpdate.media_handles);
           if (pendingExternalUpdate.project) {
             setProject(pendingExternalUpdate.project);
@@ -4950,6 +5150,8 @@ export default function LocalEditor() {
                 <section className="hm-tool-card">
                   <div className="hm-inspector-head">
                     <h3>整集云端配乐</h3>
+                  </div>
+                  <div className="hm-ep-score-controls">
                     <select
                       aria-label="整集配乐段数"
                       value={epScoreMaxCues}
@@ -5080,7 +5282,7 @@ export default function LocalEditor() {
                     </div>
                   )}
                 </section>
-                <StoryPanel state={music} mix={effectiveMix} time={playheadMs}
+                <StoryPanel state={music} delivery={currentDelivery ? delivery : null} mix={effectiveMix} time={playheadMs}
                   seek={seekToTimelineMs} change={applyAudioMix} apply={arrangeMusic}
                   busy={!!busyTask} locked={bgmClips.some((c) => c.locked)}
                   refreshKey={libraryRefreshKey}
@@ -5415,7 +5617,8 @@ export default function LocalEditor() {
             {leftTab === "overlay" && project && (
               <div className="hm-pane-stack">
                 <ThemeSettings key={project.project_id + JSON.stringify(project.packaging) + project.platform_safe_zone}
-                  frame={project} busy={!!busyTask} save={savePackaging} />
+                  frame={project} busy={!!busyTask} save={savePackaging}
+                  onOpenGallery={() => setShowStyleGallery(true)} />
                 <OverlayForm key={project.project_id} frame={project} time={playheadMs} duration={totalDurationMs}
                   initial={libraryItem?.id === project.project_id ? libraryItem.item : undefined}
                   busy={!!busyTask} save={saveOverlay} onGrid={setHoveringGrid} />
@@ -5751,12 +5954,13 @@ export default function LocalEditor() {
                   busy={Boolean(busyTask)}
                   config={postFinishConfig}
                   onChangeConfig={setPostFinishConfig}
-                  lastReport={lastPostFinish}
+                  lastReport={lastPostFinish?.artifactId && lastPostFinish.artifactId === project.last_delivery?.artifact_id
+                    && project.last_delivery.revision === project.revision ? lastPostFinish : null}
                   lastRenderHiss={
-                    project.last_render
+                    currentRender
                       ? {
-                          quiet_hf_hiss_p10_dbfs: project.last_render.quiet_hf_hiss_p10_dbfs,
-                          hf_hiss_warning: project.last_render.hf_hiss_warning,
+                          quiet_hf_hiss_p10_dbfs: currentRender.quiet_hf_hiss_p10_dbfs,
+                          hf_hiss_warning: currentRender.hf_hiss_warning,
                         }
                       : null
                   }
@@ -5775,11 +5979,14 @@ export default function LocalEditor() {
                         }),
                       (res) => {
                         const rep = res.data as unknown as VerifiedPostFinishReport;
-                        setLastPostFinish(rep);
+                        setLastPostFinish({ ...rep, artifactId: res.project.last_delivery?.artifact_id });
+                        if (res.project.project_id === project?.project_id && res.project.revision === project.revision && rep.output_path) {
+                          avSyncRef.current?.rendered(rep.output_path);
+                        }
                         applyResult(
                           res,
                           rep?.passed
-                            ? `精修验收通过（${rep.actual_fps} fps · verified.json 已写出）`
+                            ? `已导出 ${rep.actual_fps} fps 精修文件，待核验声音和画面`
                             : "精修已导出，请核对质检项",
                         );
                       },
@@ -6141,7 +6348,8 @@ export default function LocalEditor() {
               <div className="hm-pane-stack">
                 {project && (
                   <ReviewNotesPanel
-                    projectPath={projectPath}
+                    project={project}
+                    onRegion={note => setReview({note})}
                     notes={project.review_notes || []}
                     playheadMs={playheadMs}
                     totalDurationMs={totalDurationMs}
@@ -6156,88 +6364,52 @@ export default function LocalEditor() {
                     onJumpMs={(ms) => seekToTimelineMs(ms)}
                     onApplyExecutableNotes={async (items) => {
                       if (!project) return;
-                      await runAction("秒级应用配乐批注", async () => {
-                        let currentProj = project;
-                        let lastRes: EditorActionResult | null = null;
-                        for (const { note, action } of items) {
-                          const overlapping = (currentProj.audio_clips || []).filter(
-                            (c) =>
-                              c.track_id === "a3" &&
-                              !c.locked &&
-                              c.start_ms < action.endMs &&
-                              c.start_ms + c.duration_ms > action.startMs,
-                          );
-                          for (const clip of overlapping) {
-                            if (action.kind === "bgm_shift_ms") {
-                              const nextStart = Math.max(0, clip.start_ms + action.deltaMs);
-                              lastRes = await invoke<EditorActionResult>("editor_trim_audio_clip", {
-                                clipId: clip.clip_id,
-                                newStartMs: nextStart,
-                                newSourceInMs: clip.source_in_ms,
-                                newDurationMs: clip.duration_ms,
-                                projectId: currentProj.project_id,
-                                expectedRevision: currentProj.revision,
-                              });
-                              currentProj = lastRes.project;
-                            } else {
-                              const factor = action.kind === "bgm_mute_range" ? 0 : Math.pow(10, action.deltaDb / 20);
-                              const relS = Math.max(0, action.startMs - clip.start_ms);
-                              const relE = Math.min(clip.duration_ms, action.endMs - clip.start_ms);
-                              const basePts = [...(clip.gain_points || [])].filter(
-                                (p) => p.time_ms < relS || p.time_ms > relE,
-                              );
-                              const ramp = 60;
-                              basePts.push({ time_ms: Math.max(0, relS - ramp), level: 1 });
-                              basePts.push({ time_ms: relS, level: Math.max(0, Math.min(2, factor)) });
-                              basePts.push({ time_ms: relE, level: Math.max(0, Math.min(2, factor)) });
-                              basePts.push({ time_ms: Math.min(clip.duration_ms, relE + ramp), level: 1 });
-                              basePts.sort((a, b) => a.time_ms - b.time_ms);
-                              const deduped: typeof basePts = [];
-                              for (const pt of basePts) {
-                                if (deduped.length && deduped[deduped.length - 1].time_ms === pt.time_ms) {
-                                  deduped[deduped.length - 1] = pt;
-                                } else {
-                                  deduped.push(pt);
-                                }
-                              }
-                              lastRes = await invoke<EditorActionResult>("editor_set_audio_envelope", {
-                                clipId: clip.clip_id,
-                                gainPoints: deduped.slice(0, 32),
-                              });
-                              currentProj = lastRes.project;
-                            }
+                      await runAction("应用配乐批注", async () => {
+                        const clips = (project.audio_clips || []).map(c => ({...c}));
+                        const ops: Record<string, unknown>[] = [];
+                        for (const { action } of items) {
+                          const matches = clips.filter(c => c.track_id === "a3" && c.start_ms < action.endMs &&
+                            c.start_ms + c.duration_ms > action.startMs);
+                          if (matches.length !== 1 || matches[0].locked) throw new Error("请先选择唯一且未锁定的配乐片段");
+                          const clip = matches[0];
+                          if (action.kind === "bgm_shift_ms") {
+                            clip.start_ms = Math.max(0, clip.start_ms + action.deltaMs);
+                            ops.push({op:"trim_audio_clip", clip_id:clip.clip_id, new_start_ms:clip.start_ms,
+                              new_source_in_ms:clip.source_in_ms, new_duration_ms:clip.duration_ms});
+                            continue;
                           }
-                          lastRes = await invoke<EditorActionResult>("editor_review_resolve", {
-                            noteId: note.note_id,
-                            status: "addressed",
-                          });
-                          currentProj = lastRes.project;
+                          const factor = action.kind === "bgm_mute_range" ? 0 : Math.pow(10, action.deltaDb / 20);
+                          const a = Math.max(0, action.startMs-clip.start_ms);
+                          const b = Math.min(clip.duration_ms, action.endMs-clip.start_ms);
+                          clip.gain_points = reviewGain(clip.gain_points || [],clip.duration_ms,a,b,factor);
+                          ops.push({op:"set_audio_envelope",clip_id:clip.clip_id,gain_points:clip.gain_points});
                         }
-                        return lastRes;
+                        return acceptFix(await proposeFix(project, ops, items.map(i=>i.note), "批量配乐返修"));
                       }, (res) => {
-                        if (res) applyResult(res, `已秒级应用 ${items.length} 条配乐意见`);
+                        applyResult(res, `已应用 ${items.length} 条配乐意见`);
                       });
                     }}
                     onAddNote={async (payload) => {
+                      if (!project) return false;
+                      let saved = false;
                       await runAction(
                         "保存审片批注",
-                        () =>
-                          invoke<EditorActionResult>("editor_review_add", {
-                            startMs: payload.startMs,
-                            endMs: payload.endMs,
-                            targetType: payload.targetType,
-                            targetId: payload.targetId,
-                            category: payload.category,
-                            comment: payload.comment,
-                            author: "human",
-                          }),
-                        (res) => applyResult(res, "审片批注已保存"),
+                        () => workspaceAction(project,"review.add", {
+                          start_ms: payload.startMs, end_ms: payload.endMs,
+                          target_type: payload.targetType, target_id: payload.targetId,
+                          category: payload.category, comment: payload.comment, author: "human",
+                          idempotency_key: crypto.randomUUID(),
+                        }),
+                        (res) => { saved = true; applyResult(res, "审片批注已保存"); },
                       );
+                      return saved;
                     }}
                     onResolveNote={async (noteId, status) => {
+                      if (!project) return;
+                      const note = project.review_notes?.find(n => n.note_id === noteId);
                       await runAction(
                         "更新批注状态",
-                        () => invoke<EditorActionResult>("editor_review_resolve", { noteId, status }),
+                        () => workspaceAction(project,"review.resolve",{note_id:noteId,status,expected_note_seq:note?.update_seq}),
                         (res) => applyResult(res, "批注状态已更新"),
                       );
                     }}
@@ -6246,9 +6418,9 @@ export default function LocalEditor() {
                     }}
                     onSendToAi={(openNotes) => {
                       const ids = openNotes.map((n) => n.note_id).join(", ");
-                      const prompt = `请使用 huimeng edit review list --status open 读取以下未处理批注并按 ID 提交返修草案：工程=${projectPath || "-"}，note_ids=[${ids}]`;
+                      const prompt = `请使用 huimeng edit review list --status open 读取以下未处理批注并按 ID 提交返修草案：note_ids=[${ids}]`;
                       void copySnippet("review-notes", prompt);
-                      notifyOk(`已复制 ${openNotes.length} 条待改批注并打开 AI 协同入口`);
+                      notifyOk(`已复制 ${openNotes.length} 条返修说明，未附图或发送`);
                       agentDialogRef.current?.showModal();
                     }}
                   />
@@ -6311,6 +6483,10 @@ export default function LocalEditor() {
                     onSaveProfile={handleSaveProjectScore}
                   />
                 )}
+                {project && !pendingDrafts.some(d => d.source === "local_rule" && d.base_revision === project.revision) && (
+                  <button type="button" className="hm-btn hm-btn-sm" disabled={!!busyTask || !!vTrack?.locked}
+                    onClick={() => void runAutoClean(project)}>分析并生成去废草案</button>
+                )}
                 {polishFailure && <div className="hm-draft-card" role="alert">
                   <p className="hm-draft-warn">{polishFailure}</p>
                   <button type="button" className="hm-btn hm-btn-sm" disabled={!!busyTask}
@@ -6366,12 +6542,12 @@ export default function LocalEditor() {
                             seekToTimelineMs(ms);
                           }} />
                           )}
-                          {plan && outdated && <p className="hm-draft-warn">时间轴已改变，请重新运行一键精剪。</p>}
+                          {outdated && <p className="hm-draft-warn">时间轴已改变，{plan ? "请重新运行一键精剪" : "请重新生成草案"}。</p>}
                           <div className="hm-draft-actions">
                             <button
                               type="button"
                               className={`hm-btn hm-btn-sm ${!plan && isPinned ? "hm-btn-accent" : ""}`}
-                              disabled={!!busyTask || (!!plan && outdated)}
+                              disabled={!!busyTask || outdated}
                               aria-pressed={plan ? undefined : isPinned}
                               onClick={() => plan ? previewPolish(draft) :
                                 setPinnedDraftId((cur) =>
@@ -6390,13 +6566,13 @@ export default function LocalEditor() {
                             ) : <button
                               type="button"
                               className="hm-btn hm-btn-sm hm-btn-primary hm-flex-1"
-                              disabled={Boolean(busyTask)}
+                              disabled={!!busyTask || outdated}
                               onClick={() =>
                                 void runAction(
                                   "采纳草案",
                                   () =>
                                     invoke<EditorActionResult>("editor_apply_draft", {
-                                      draftId: draft.draft_id,
+                                      draftId: draft.draft_id, projectId: project?.project_id, expectedRevision: draft.base_revision,
                                     }),
                                   (res) =>
                                     applyResult(
@@ -6482,28 +6658,38 @@ export default function LocalEditor() {
                   </section>
                 )}
 
-                {(project?.last_render || project?.last_jianying_export) && (
+                {project && (latestMovie || project.last_jianying_export) && (
                   <section className="hm-sub-section">
                     <h3>最近导出</h3>
-                    {project.last_render?.audit_passed === false && (
+                    {latestMovie && !currentDelivery && <p className="hm-draft-warn">时间轴已修改，以下为历史成片。请重新导出后再封存或质检。</p>}
+                    {currentDelivery && delivery.technical_evidence?.integrated_lufs != null && (
+                      <p>实测 {delivery.technical_evidence.integrated_lufs} LUFS · 目标 {delivery.technical_evidence.target_lufs} LUFS（±{delivery.technical_evidence.tolerance_lu} LU）</p>
+                    )}
+                    {currentDelivery && delivery.kind === "render.post_finish" && !delivery.technical_passed && (
+                      <p className="hm-draft-warn">精修技术初检未通过，请核对响度、时长、帧率与对白边界。</p>
+                    )}
+                    {currentDelivery && delivery.kind === "render.post_finish" && !delivery.technical_evidence && (
+                      <p className="hm-draft-warn">历史精修缺少最终响度核验，请重新精修后再签收。</p>
+                    )}
+                    {currentRender?.audit_passed === false && (
                       <p className="hm-draft-warn">成片时长或响度需要复核，请查看下方质检数据。</p>
                     )}
-                    {project.last_render?.hf_hiss_warning && (
-                      <p className="hm-draft-warn">{project.last_render.hf_hiss_warning}</p>
+                    {currentRender?.hf_hiss_warning && (
+                      <p className="hm-draft-warn">{currentRender.hf_hiss_warning}</p>
                     )}
                     <div className="hm-receipt-stack">
-                      {project.last_render && (
+                      {latestMovie && (
                         <div className="hm-receipt-card">
                           <div>
-                            <strong>成片 MP4</strong>
-                            <p title={project.last_render.output_path}>{baseName(project.last_render.output_path)}</p>
+                            <strong>{delivery?.kind === "render.post_finish" ? "精修成片" : "成片"} MP4{delivery ? " · r" + delivery.revision : ""}</strong>
+                            <p title={latestMovie}>{baseName(latestMovie)}</p>
                           </div>
                           <button
                             type="button"
                             className="hm-btn hm-btn-sm"
                             onClick={() =>
                               void invoke("editor_reveal_path", {
-                                path: project.last_render!.output_path,
+                                path: latestMovie,
                               })
                             }
                           >
@@ -6568,26 +6754,26 @@ export default function LocalEditor() {
                           </div>
                         </div>
                       )}
-                      {project.last_render && (
+                      {currentRender && (
                         <div className="hm-metrics-strip">
                           <div className="hm-metric-cell">
                             <span>成片时长</span>
-                            <strong>{formatClock(project.last_render.decoded_duration_ms)}</strong>
+                            <strong>{formatClock(currentRender.decoded_duration_ms)}</strong>
                           </div>
                           <div className="hm-metric-cell">
                             <span>成片响度</span>
-                            <strong>{project.last_render.integrated_lufs != null
-                              ? `${project.last_render.integrated_lufs.toFixed(1)} LUFS`
+                            <strong>{currentRender.integrated_lufs != null
+                              ? `${currentRender.integrated_lufs.toFixed(1)} LUFS`
                               : "未测得"}</strong>
                           </div>
                           <div className="hm-metric-cell hm-span-2">
                             <span>编码器</span>
-                            <strong>{project.last_render.encoder_used}</strong>
+                            <strong>{currentRender.encoder_used}</strong>
                           </div>
-                          {project.last_render.quiet_hf_hiss_p10_dbfs != null && (
+                          {currentRender.quiet_hf_hiss_p10_dbfs != null && (
                             <div className="hm-metric-cell hm-span-2">
                               <span>安静段底噪</span>
-                              <strong>{project.last_render.quiet_hf_hiss_p10_dbfs.toFixed(1)} dBFS</strong>
+                              <strong>{currentRender.quiet_hf_hiss_p10_dbfs.toFixed(1)} dBFS</strong>
                             </div>
                           )}
                         </div>
@@ -6742,6 +6928,12 @@ export default function LocalEditor() {
                       <span className="hm-meta-chip">{selectedClip.clip_id}</span>
                     </div>
 
+                    {project && <div style={{display:"flex",gap:8}}>
+                      {(["freeze_frame","reverse"] as const).map(action=><button type="button" className="hm-btn" key={action}
+                        disabled={!!busyTask||selectedClip.locked||!!vTrack?.locked}
+                        onClick={()=>setInterchange({action,project,at:Math.round(playheadMs),clipId:selectedClip.clip_id})}>
+                        {action==="freeze_frame"?"插入定格":selectedClip.reverse?"再次倒放":"倒放"}</button>)}
+                    </div>}
                     <TrimInspector key={selectedClip.clip_id + ":" + project?.revision}
                       target={makeTrimTarget("video", selectedClip, project?.source_media.find((m) => m.media_id === selectedClip.media_id)?.duration_ms)}
                       disabled={!!busyTask || selectedClip.locked || !!vTrack?.locked} commit={commitTrim} />
@@ -7000,7 +7192,8 @@ export default function LocalEditor() {
                 )}
 
                 {!selection && project && (
-                  <ProjectOverview project={project} duration={totalDurationMs} videoCount={videoClips.length} onTab={openOverviewPanel} />
+                  <ProjectOverview project={project} duration={totalDurationMs} videoCount={videoClips.length}
+                    onTab={openOverviewPanel} onOpenGallery={() => setShowStyleGallery(true)} />
                 )}
               </div>
             )}
@@ -7150,6 +7343,10 @@ export default function LocalEditor() {
             </div>
           ) : null}
           <div className="hm-tl-tools-right">
+            {project?.schema_version==="1.1" && <button type="button" className="hm-btn hm-btn-sm" disabled={!!busyTask}
+              title="主轨磁吸、按镜采纳、候选换片与联合质检" onClick={()=>{cancelPlayback();setEditorialOpen(true)}}>
+              剪辑与质检 · 磁吸{project.main_track_magnet==null?"未设":project.main_track_magnet?"开":"关"}
+            </button>}
             <button type="button" className="hm-icon-btn hm-magnet" aria-pressed={snapEnabled}
               title="对齐相邻切点、字幕和播放头，不自动合拢空隙 · 按 Alt 临时关闭" onClick={() => setSnapEnabled((v) => !v)}>
               <Icon name="magnet" size={15} />吸附
@@ -7941,7 +8138,6 @@ export default function LocalEditor() {
       {smartSplitOpen && smartSplitTargetClip && (
         <div
           className="hm-smart-split-pop"
-          style={{ left: 260, bottom: 260 }}
           role="dialog"
           aria-label="智能分割候选切点"
           onPointerDown={(e) => e.stopPropagation()}
@@ -8096,6 +8292,7 @@ export default function LocalEditor() {
         </div>
       )}
 
+      {interchange && <Interchange {...interchange} close={()=>setInterchange(null)} apply={applyResult}/>}
       {/* SHARED AGENT & DIAGNOSTICS MODAL */}
       <dialog
         ref={agentDialogRef}
@@ -8104,7 +8301,7 @@ export default function LocalEditor() {
       >
         <div className="hm-dialog-inner">
           <div className="hm-dialog-head">
-            <h1 id="agent-dialog-title">接入 Codex / WorkBuddy / Claude Code</h1>
+            <h1 id="agent-dialog-title">本机 Agent 联动与诊断</h1>
             <button
               type="button"
               className="hm-btn hm-btn-sm"
@@ -8136,6 +8333,7 @@ export default function LocalEditor() {
             {bridgeMsg && <p className="hm-install-feedback">{bridgeMsg}</p>}
           </section>
 
+          <AgentStatus dialog={agentDialogRef} enabled={bootstrap?.agent_bridge_enabled}/>
           {bootstrap?.agent_setup.targets.length ? (
             <div className="hm-agent-quick-install">
               <button
@@ -8241,6 +8439,23 @@ export default function LocalEditor() {
         onClose={() => setCloudModalOpen(false)}
         onPullComplete={handleCloudPullFromEditor}
       />
+      {showStyleGallery && project && (
+        <div className="hs-gallery-modal" role="dialog" aria-modal="true" aria-label="剪辑样式库">
+          <StyleGallery
+            mode="editor"
+            busy={Boolean(busyTask)}
+            initialCode={project.packaging.pack_code}
+            initialRatio={
+              project.aspect_ratio === "9:16" || project.aspect_ratio === "1:1"
+                ? project.aspect_ratio
+                : "16:9"
+            }
+            onApplyTheme={(pkg) => applyStyleFromGallery(pkg)}
+            onUse={(choice) => applyStyleFromGallery(choice.packaging, choice.item)}
+            onClose={() => setShowStyleGallery(false)}
+          />
+        </div>
+      )}
     </>
   );
 }

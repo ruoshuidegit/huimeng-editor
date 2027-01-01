@@ -37,21 +37,30 @@ impl Ripple {
         Some(self.map(t, false))
     }
 
-    fn linked(&self, p: &mut ProjectFile) -> Result<(), EditorError> {
+    fn linked(&self, p: &mut ProjectFile,before:&[super::model::TrackClip]) -> Result<(), EditorError> {
+        let independent=super::editorial::independent_cues(p);
+        let is_independent=|kind:&str,id:&str|p.workspace.edits.links.get(&format!("{kind}:{id}")).is_some_and(|v|v=="independent");
+        for event in &mut p.workspace.edits.protected{
+            if !self.range(&mut event.start_ms,&mut event.end_ms){return Err(EditorError::speech_protected("不能修剪必保事件"))}
+        }
         p.subtitles
-            .retain_mut(|v| self.range(&mut v.start_ms, &mut v.end_ms));
+            .retain_mut(|v| independent.contains(&v.cue_id)||self.range(&mut v.start_ms, &mut v.end_ms));
         p.overlays
-            .retain_mut(|v| self.range(&mut v.start_ms, &mut v.end_ms));
+            .retain_mut(|v| v.word_anchor.is_some()||is_independent("overlay",&v.overlay_id)||self.range(&mut v.start_ms, &mut v.end_ms));
+        if let Some(plan)=&mut p.score_plan{
+            plan.cues.retain_mut(|c|self.range(&mut c.start_ms,&mut c.end_ms));
+        }
         p.findings
             .retain_mut(|v| self.range(&mut v.start_ms, &mut v.end_ms));
         p.markers.retain_mut(|v| {
-            self.point(v.at_ms).is_some_and(|t| {
+            is_independent("marker",&v.marker_id)||self.point(v.at_ms).is_some_and(|t| {
                 v.at_ms = t;
                 true
             })
         });
         // 长配乐跨过切点时保持音频连续，不重启或拉伸；切点之后的音频整体跟随。
         for audio in &mut p.audio_clips {
+            if audio.word_anchor.is_some()||p.workspace.edits.links.get(&format!("audio:{}",audio.clip_id)).is_some_and(|v|v=="independent"){continue}
             let start = audio.start_ms;
             let end = audio.end_ms();
             let next = self.map(start, false);
@@ -59,11 +68,17 @@ impl Ripple {
             if audio.track_id == "a3" && (start < self.start && end > self.start || audio.locked) {
                 continue;
             }
-            let duration = stop.saturating_sub(next).min(audio.duration_ms);
+            if super::editorial::cross_bed(before,audio)&&!p.workspace.edits.links.contains_key(&format!("audio:{}",audio.clip_id)){continue}
+            let duration=if matches!(audio.track_id.as_str(),"a5"|"a6")&&audio.stem_origin.as_deref()!=Some("separated")&&stop>next{
+                audio.duration_ms
+            }else{stop.saturating_sub(next).min(audio.duration_ms)};
+            if audio.track_id=="a2"&&audio.stem_origin.as_deref()!=Some("separated")&&!audio.muted&&audio.volume>0.001&&duration<audio.duration_ms{
+                return Err(EditorError::speech_protected("修边将截断独立对白，请先核对音频配对"))
+            }
             if next == start && duration == audio.duration_ms {
                 continue;
             }
-            if audio.locked {
+            if audio.locked || p.audio_tracks.iter().any(|t|t.track_id==audio.track_id&&t.locked){
                 return Err(EditorError::locked_target("关联音频已锁定，无法跟随修剪"));
             }
             let removed = self
@@ -173,6 +188,11 @@ pub fn trim_main(
         project.overlays.clone_from(&old.overlays);
         project.markers.clone_from(&old.markers);
         project.audio_clips.clone_from(&old.audio_clips);
+        // 反复拖动同一手柄以第一帧快照为准，不能将上次已经平移的事件或截短的对白窗再映射一次。
+        project.workspace.edits.clone_from(&old.edits);
+        project.workspace.guidance.restore(old.guidance.clone());
+        project.audio_mix.clone_from(&old.audio_mix);
+        project.score_plan.clone_from(&old.score_plan);
         if let Some(timing) = &old.timing {
             project.findings.clone_from(&timing.findings);
             project.last_analysis.clone_from(&timing.analysis);
@@ -192,6 +212,15 @@ pub fn trim_main(
         return Err(EditorError::locked_target("片段或主轨已锁定，无法修剪"));
     }
     let source = source_in.unwrap_or(clip.source_in_ms);
+    let shift=((source as f64-clip.source_in_ms as f64)/clip.speed.max(0.1)).round() as i64;
+    let left=clip.start_ms.saturating_add_signed(shift);
+    let right=left.saturating_add(duration);
+    if new_start.is_none() && super::words::spoken(project).iter().any(|w|w.trusted&&w.clip_instance_id==id&&(w.start_ms<left||w.end_ms>right)){
+        return Err(EditorError::speech_protected("修边会移除已确认原词，请先核对对白"))
+    }
+    if project.workspace.edits.protected.iter().any(|v|v.clip_id==id&&(v.start_ms<left||v.end_ms>right)){
+        return Err(EditorError::speech_protected("不能修剪必保事件"))
+    }
     let rate = clip.speed.max(0.1);
     let asset = project
         .find_media(&clip.media_id)
@@ -235,8 +264,10 @@ pub fn trim_main(
         target.fade_out_ms = target.fade_out_ms.min(duration - target.fade_in_ms);
         // 字幕、配乐、标记、其他画面均保留绝对时码；A1 直接使用主轨的源区间。
         project.last_contact_sheets.clear();
-        return Ok(());
+        return super::words::reanchor_linked_items(project);
     }
+    let baseline_for_windows=(!project.audio_mix.denoise_windows.is_empty()).then(||project.clone());
+    let before=track.clips.clone();
     let ripple = Ripple {
         start: clip.start_ms,
         old_end: clip.end_ms(),
@@ -262,7 +293,11 @@ pub fn trim_main(
             c.start_ms = ripple.map(c.start_ms, false);
         }
     }
-    ripple.linked(project)
+    ripple.linked(project,&before)?;
+    if let Some(old)=baseline_for_windows{
+        super::dialogue_finish::remap(&old,project)?;
+    }
+    super::words::reanchor_linked_items(project)
 }
 
 #[cfg(test)]
@@ -290,6 +325,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 4,
                     sha256_prefix: "test".into(),
+                    source_clock: None,
                     preview: None,
                 })
                 .collect(),
@@ -304,6 +340,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(s, e)| SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: s.to_string(),
             text: "对白".into(),
             role: "dialogue".into(),

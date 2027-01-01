@@ -721,6 +721,12 @@ pub enum PullMode {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TakeBoardResponse {
+    #[serde(default)]
+    pub production_fingerprint: Option<String>,
+    #[serde(default)]
+    pub edition_id: serde_json::Value,
+    #[serde(default,deserialize_with="null_default")]
+    pub missing:Vec<serde_json::Value>,
     #[allow(dead_code)]
     pub episode_id: i64,
     #[serde(default, deserialize_with = "null_default")]
@@ -740,6 +746,19 @@ pub struct TakeBoardResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TakeBoardItem {
+    pub eligible: Option<bool>,
+    pub sha256: Option<String>,
+    pub approval_kind: Option<String>,
+    pub take_id: Option<String>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    #[serde(default,deserialize_with="null_default")]
+    pub reasons: Vec<String>,
+    pub selection_revision: Option<i64>,
+    pub current_draft_version_id: Option<String>,
+    pub take_origin_draft_version_id: Option<String>,
+    pub approved_current_draft_version_id: Option<String>,
+    pub approval_event_id: Option<String>,
     pub draft_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub status: String,
@@ -768,6 +787,8 @@ pub struct TakeBoardSelection {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TakeBoardCandidate {
+    #[serde(default)]
+    pub draft_version_id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -786,7 +807,7 @@ pub struct TakeBoardCandidate {
 }
 
 impl TakeBoardCandidate {
-    fn effective_take_id(&self) -> &str {
+    pub(super) fn effective_take_id(&self) -> &str {
         if !self.take_id.trim().is_empty() {
             self.take_id.trim()
         } else {
@@ -794,7 +815,7 @@ impl TakeBoardCandidate {
         }
     }
 
-    fn usable_video_url(&self) -> Option<&str> {
+    pub(super) fn usable_video_url(&self) -> Option<&str> {
         if self.status != "ready" {
             return None;
         }
@@ -842,6 +863,7 @@ pub enum ResolvedBoardEntry {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedEpisodeBoard {
+    pub delivery_fingerprint: Option<String>,
     pub entries: Vec<ResolvedBoardEntry>,
     pub clip_count: usize,
     pub skipped_count: usize,
@@ -888,6 +910,7 @@ pub struct CloudPullOutcome {
 }
 
 pub struct CloudPullRequest {
+    pub expected_delivery_fingerprint: Option<String>,
     pub project_id: i64,
     pub project_title: String,
     pub episodes: Vec<CloudEpisodeItem>,
@@ -955,11 +978,15 @@ fn is_loopback_host(host: &str) -> bool {
     clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
 }
 
-fn build_http_client(
+fn build_http_client(target_url:&str,proxy_url:Option<&Url>,timeout_secs:u64)->Result<reqwest::Client,EditorError>{
+    http_client_builder(target_url,proxy_url,timeout_secs)?.build()
+        .map_err(|_|EditorError::io_error("初始化网络客户端失败"))
+}
+pub(super) fn http_client_builder(
     target_url: &str,
     proxy_url: Option<&Url>,
     timeout_secs: u64,
-) -> Result<reqwest::Client, EditorError> {
+) -> Result<reqwest::ClientBuilder, EditorError> {
     ensure_rustls_ring_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(CLOUD_USER_AGENT)
@@ -984,16 +1011,14 @@ fn build_http_client(
             .map_err(|_| EditorError::invalid_input("网络代理配置无效，请检查网络代理设置"))?;
         builder = builder.proxy(req_proxy);
     }
-    builder
-        .build()
-        .map_err(|e| EditorError::io_error(format!("初始化云端网络客户端失败: {e}")))
+    Ok(builder)
 }
 
 fn cloud_session_path_in(root: &Path) -> PathBuf {
     root.join(SESSION_FILE_NAME)
 }
 
-fn cloud_session_path() -> Result<PathBuf, EditorError> {
+pub(super) fn cloud_session_path() -> Result<PathBuf, EditorError> {
     Ok(cloud_session_path_in(&editor_data_root()?))
 }
 
@@ -2522,6 +2547,74 @@ async fn cloud_list_episodes_at(
     Ok(episodes)
 }
 
+
+/// 客户端给出的指纹只能用于比对，缺失的选片证明不能由调用方补写。
+pub(super) fn verify_board_source(
+    board: &TakeBoardResponse,
+    episode_id: i64,
+    expected: Option<&str>,
+) -> Result<(), EditorError> {
+    if board.episode_id != episode_id {
+        return Err(EditorError::new(
+            "ACTIVE_PROJECT_MISMATCH",
+            409,
+            "候选板分集与请求不一致",
+        ));
+    }
+    if let Some(fp) = expected {
+        if fp.trim().is_empty()
+            || board.delivery_fingerprint.as_deref().map(str::trim) != Some(fp.trim())
+        {
+            return Err(EditorError::new(
+                "CLOUD_SOURCE_DRIFTED",
+                409,
+                "选片指纹缺失或已变化，请重新核对选片",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ResolvedEpisodeBoard {
+    /// 续签只替换已选定条目的临时地址，不得改选或把未请求的分镜带入本次拉取。
+    pub(super) fn renew_urls(&mut self, fresh: &Self) -> Result<(), EditorError> {
+        let mut renewed = self.entries.clone();
+        for entry in &mut renewed {
+            let ResolvedBoardEntry::Clip(old) = entry else {
+                continue;
+            };
+            let replacement = fresh
+                .entries
+                .iter()
+                .find_map(|next| match next {
+                    ResolvedBoardEntry::Clip(c)
+                        if c.episode_id == old.episode_id
+                            && c.draft_id == old.draft_id
+                            && c.take_id == old.take_id
+                            && c.media_id == old.media_id
+                            && c.sha256 == old.sha256
+                            && c.selection_start_ms == old.selection_start_ms
+                            && c.selection_end_ms == old.selection_end_ms
+                            && c.from_selection == old.from_selection =>
+                    {
+                        Some(&c.video_url)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    EditorError::new(
+                        "CLOUD_SOURCE_DRIFTED",
+                        409,
+                        "刷新下载地址时选片已变化，请重新核对",
+                    )
+                })?;
+            old.video_url.clone_from(replacement);
+        }
+        self.entries = renewed;
+        Ok(())
+    }
+}
+
 pub fn resolve_board_clips(
     episode_id: i64,
     episode_number: i64,
@@ -2546,13 +2639,18 @@ pub fn resolve_board_clips(
         };
 
         let selected_match = item.selection.as_ref().and_then(|sel| {
+            if item.take_id.as_ref().is_some_and(|id|*id!=sel.take_id)
+                || item.start_ms.is_some_and(|s|Some(s)!=sel.start_ms)
+                || item.end_ms.is_some_and(|e|Some(e)!=sel.end_ms){return None}
             item.candidates
                 .iter()
                 .find(|c| c.effective_take_id() == sel.take_id && c.usable_video_url().is_some())
                 .map(|cand| (sel, cand))
         });
 
-        let chosen = match scope {
+        let blocked = item.reasons.iter().any(|reason|matches!(reason.as_str(),"billing_pending"|"selected_media_unavailable"|"forbidden"|"permission_denied"|"invalid_duration"))
+            || item.selection.as_ref().is_some_and(|s|s.start_ms.zip(s.end_ms).is_some_and(|(a,b)|a>=b));
+        let chosen = if blocked || (item.eligible==Some(false) && scope==ClipScope::Selected) {None}else{match scope {
             ClipScope::Selected => selected_match.map(|(sel, cand)| {
                 let (s_in, s_out) = match (sel.start_ms, sel.end_ms) {
                     (Some(s), Some(e)) if e > s => (Some(s), Some(e)),
@@ -2574,7 +2672,7 @@ pub fn resolve_board_clips(
                         .map(|cand| (cand, None, None, false))
                 }
             }
-        };
+        }};
 
         if let Some((cand, sel_start, sel_end, from_selection)) = chosen {
             if let Some(video_url) = cand.usable_video_url() {
@@ -2589,9 +2687,8 @@ pub fn resolve_board_clips(
                     position: item.position,
                     label,
                     video_url: video_url.to_string(),
-                    sha256: cand
-                        .sha256
-                        .as_deref()
+                    sha256: item.sha256.as_deref().filter(|_|from_selection)
+                        .or(cand.sha256.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_ascii_lowercase()),
@@ -2622,22 +2719,10 @@ pub fn resolve_board_clips(
     }
 
     ResolvedEpisodeBoard {
+        delivery_fingerprint: board.delivery_fingerprint.clone(),
         entries,
         clip_count,
         skipped_count,
-    }
-}
-
-fn sanitize_ascii_token(raw: &str, max_len: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(max_len)
-        .collect();
-    if cleaned.is_empty() {
-        "clip".to_string()
-    } else {
-        cleaned
     }
 }
 
@@ -2678,21 +2763,11 @@ fn cache_path_for_clip(
     let project_dir = cache_root
         .join(cache_host_slug(base_url))
         .join(format!("p{project_id}"));
-    let filename = match (clip.media_id, clip.sha256.as_deref()) {
-        (Some(mid), Some(sha)) if !sha.is_empty() => {
-            format!("m{mid}_{}.mp4", sanitize_ascii_token(sha, 8))
-        }
-        (Some(mid), _) => {
-            format!("m{mid}_t{}.mp4", sanitize_ascii_token(&clip.take_id, 8))
-        }
-        (None, Some(sha)) if !sha.is_empty() => {
-            format!(
-                "t{}_{}.mp4",
-                sanitize_ascii_token(&clip.take_id, 8),
-                sanitize_ascii_token(sha, 8)
-            )
-        }
-        (None, _) => format!("t{}.mp4", sanitize_ascii_token(&clip.take_id, 16)),
+    let filename = if let Some(sha)=clip.sha256.as_deref().filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())){
+        format!("{}.mp4",sha.to_ascii_lowercase())
+    }else{
+        let source=format!("{}:{}:{:?}",clip.episode_id,clip.take_id,clip.media_id);
+        format!("take-{}.mp4",super::workspace::hash(source.as_bytes()))
     };
     project_dir.join(filename)
 }
@@ -2758,7 +2833,11 @@ async fn download_clip_to_cache(
     if cancel_flag.load(Ordering::Relaxed) {
         return Ok(DownloadOutcome::Cancelled);
     }
-    let final_path = cache_path_for_clip(cache_root, base_url, project_id, clip);
+    let mut final_path = cache_path_for_clip(cache_root, base_url, project_id, clip);
+    // 缺少服务端摘要时重新获取，不能把历史同名缓存当成已核实选片。
+    if clip.sha256.is_none() || final_path.is_symlink(){
+        final_path.set_file_name(format!("candidate-{}.mp4",uuid::Uuid::new_v4()));
+    }
     let check_path = final_path.clone();
     let check_sha = clip.sha256.clone();
     let cache_hit = tokio::task::spawn_blocking(move || {
@@ -2888,8 +2967,8 @@ async fn download_clip_to_cache(
                 ));
             }
         }
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
+        if final_path.exists(){
+            final_path.set_file_name(format!("verified-{}.mp4",uuid::Uuid::new_v4()));
         }
         fs::rename(&part_path, &final_path)
             .map_err(|e| EditorError::io_error(format!("保存缓存视频失败: {e}")))?;
@@ -2946,7 +3025,8 @@ fn build_markers_and_clip_inputs(
     for entry in entries {
         match entry {
             ResolvedBoardEntry::Clip(clip) => {
-                let Some((asset, _)) = downloaded_assets.get(&clip.draft_id) else {
+                let Some((asset, _)) = downloaded_assets.get(&format!("{}:{}",clip.episode_id,clip.draft_id))
+                    .or_else(||downloaded_assets.get(&clip.draft_id).filter(|(_,other)|other.episode_id==clip.episode_id)) else {
                     continue;
                 };
                 if include_episode_markers && last_episode_id != Some(clip.episode_id) {
@@ -3243,13 +3323,9 @@ async fn download_episode_clips(
             let bp = format!("/api/v1/drama/episodes/{}/video-draft-take-board", ep.id);
             let (_, fresh_board) =
                 authed_get_json_at::<TakeBoardResponse>(session_path, &bp, proxy_url).await?;
-            board = resolve_board_clips(
-                ep.id,
-                ep.episode_number,
-                &fresh_board,
-                scope,
-                include_episode_prefix,
-            );
+            verify_board_source(&fresh_board, ep.id, board.delivery_fingerprint.as_deref())?;
+            let fresh = resolve_board_clips(ep.id, ep.episode_number, &fresh_board, scope, include_episode_prefix);
+            board.renew_urls(&fresh)?;
             continue;
         }
         break;
@@ -3266,7 +3342,7 @@ async fn probe_assets_map(
     let mut to_probe: Vec<(PlannedCloudClip, PathBuf)> = Vec::new();
     for entry in entries {
         if let ResolvedBoardEntry::Clip(clip) = entry {
-            if let Some(p) = paths_by_draft.get(&clip.draft_id) {
+            if let Some(p) = paths_by_draft.get(&format!("{}:{}",clip.episode_id,clip.draft_id)).or_else(||paths_by_draft.get(&clip.draft_id)) {
                 to_probe.push((clip.clone(), p.clone()));
             }
         }
@@ -3282,7 +3358,10 @@ async fn probe_assets_map(
                 probed_by_path.insert(path.clone(), a.clone());
                 a
             };
-            map.insert(clip.draft_id.clone(), (asset, clip));
+            if clip.sha256.as_ref().is_some_and(|sha|sha.len()==64&&!sha.eq_ignore_ascii_case(&asset.sha256_prefix)){
+                return Err(super::workspace::conflict())
+            }
+            map.insert(format!("{}:{}",clip.episode_id,clip.draft_id), (asset, clip));
         }
         Ok::<_, EditorError>(map)
     })
@@ -3435,6 +3514,10 @@ pub(crate) struct CloudEditingCharacterItem {
     pub visual_clue: String,
     #[serde(default)]
     pub portrait_url: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub presence_modes: Vec<String>,
+    #[serde(default)]
+    pub intro_card_eligible: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3453,6 +3536,10 @@ pub(crate) struct CloudEditingDraftItem {
     pub speakers: Vec<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub shot_framings: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub character_presences: Vec<super::model::CloudClipCharacterPresence>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub shot_timelines: Vec<super::model::CloudClipShotTimeline>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3595,6 +3682,16 @@ pub(crate) fn apply_editing_context_to_project(
                     cr.shot_framings = info.shot_framings.clone();
                     changed = true;
                 }
+                if !info.character_presences.is_empty()
+                    && cr.character_presences != info.character_presences
+                {
+                    cr.character_presences = info.character_presences.clone();
+                    changed = true;
+                }
+                if !info.shot_timelines.is_empty() && cr.shot_timelines != info.shot_timelines {
+                    cr.shot_timelines = info.shot_timelines.clone();
+                    changed = true;
+                }
             }
         }
     }
@@ -3624,6 +3721,16 @@ pub(crate) fn apply_editing_context_to_project(
                     existing.visual_clue = ch.visual_clue.trim().to_string();
                     changed = true;
                 }
+                if !ch.presence_modes.is_empty() && existing.presence_modes != ch.presence_modes {
+                    existing.presence_modes = ch.presence_modes.clone();
+                    changed = true;
+                }
+                if ch.intro_card_eligible.is_some()
+                    && existing.intro_card_eligible != ch.intro_card_eligible
+                {
+                    existing.intro_card_eligible = ch.intro_card_eligible;
+                    changed = true;
+                }
                 continue;
             }
             if seen.insert(k) {
@@ -3635,6 +3742,8 @@ pub(crate) fn apply_editing_context_to_project(
                     badge: ch.badge.trim().to_string(),
                     visual_clue: ch.visual_clue.trim().to_string(),
                     portrait_path,
+                    presence_modes: ch.presence_modes.clone(),
+                    intro_card_eligible: ch.intro_card_eligible,
                 });
                 changed = true;
             }
@@ -4199,6 +4308,11 @@ async fn cloud_pull_episodes_at(
     }
     let session = load_session_from(session_path)
         .ok_or_else(|| EditorError::new("AUTH_REQUIRED", 401, "请先登录慧梦云端账号"))?;
+    if req.expected_delivery_fingerprint.is_some() && req.episodes.len() != 1 {
+        return Err(EditorError::invalid_input("选片指纹只能用于对应单集"));
+    }
+    let scoped_cache=cache_root.join(format!("account-{}",session.user.id));
+    let cache_root=scoped_cache.as_path();
     let mut episodes = req.episodes;
     episodes.sort_by_key(|ep| (ep.episode_number, ep.id));
     let mut seen_ep_ids = HashSet::new();
@@ -4225,6 +4339,7 @@ async fn cloud_pull_episodes_at(
             let mut total_cached_clips = 0usize;
             let mut included_episodes: Vec<CloudEpisodeItem> = Vec::new();
             let mut merged_delivery_fp: Option<String> = None;
+            let mut boards=super::sync_preview::Boards::new();
 
             for (idx, ep) in episodes.iter().enumerate() {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -4247,6 +4362,7 @@ async fn cloud_pull_episodes_at(
                 let bp = format!("/api/v1/drama/episodes/{}/video-draft-take-board", ep.id);
                 let (_, board) =
                     authed_get_json_at::<TakeBoardResponse>(session_path, &bp, proxy_url).await?;
+                verify_board_source(&board, ep.id, req.expected_delivery_fingerprint.as_deref())?;
                 if let Some(fp) = board
                     .delivery_fingerprint
                     .as_deref()
@@ -4262,6 +4378,7 @@ async fn cloud_pull_episodes_at(
                     req.scope,
                     ep_total > 1,
                 );
+                boards.insert(ep.id.to_string(), super::sync_preview::board(&board,&resolved));
                 if resolved.clip_count == 0 {
                     skipped_episodes.push(CloudPullEpisodeReport {
                         episode_id: ep.id,
@@ -4331,7 +4448,7 @@ async fn cloud_pull_episodes_at(
                 };
                 episode_headers.insert(ep.id, header);
                 all_entries.extend(entries);
-                all_paths.extend(paths_map);
+                all_paths.extend(paths_map.into_iter().map(|(id,path)|(format!("{}:{id}",ep.id),path)));
                 total_clips += actual_clips;
                 total_skipped_clips += actual_skipped;
                 total_cached_clips += cached_n;
@@ -4564,18 +4681,21 @@ async fn cloud_pull_episodes_at(
                     .join("project.hmproj.json"),
                 None => cloud_project_path(req.project_id, &proj_name)?,
             };
+            for board in boards.values_mut(){board["account"]=serde_json::json!(session.user.id);}
+            super::sync_preview::init(&mut project,boards)?;
+            if let Some(b)=project.cloud_binding.as_mut(){if b.episode_ids.len()>1{b.delivery_fingerprint=None;}}
             save_project_atomic(&proj_path, &project)?;
 
             let tools_preview = Arc::clone(&tools);
             let proj_path_preview = proj_path.clone();
             project = tokio::task::spawn_blocking(move || {
                 if ensure_preview_assets(&tools_preview, &mut project, &project_work_dir(&proj_path_preview)) {
-                    let _ = save_project_atomic(&proj_path_preview, &project);
+                    save_project_atomic(&proj_path_preview, &project)?;
                 }
-                project
+                Ok::<_,EditorError>(project)
             })
             .await
-            .map_err(|e| EditorError::io_error(format!("生成预览资源异常: {e}")))?;
+            .map_err(|e| EditorError::io_error(format!("生成预览资源异常: {e}")))??;
 
             let path_str = dunce::simplified(&proj_path).display().to_string();
             let created_projects = vec![CloudPullEpisodeReport {
@@ -4636,8 +4756,11 @@ async fn cloud_pull_episodes_at(
                 let bp = format!("/api/v1/drama/episodes/{}/video-draft-take-board", ep.id);
                 let (_, board) =
                     authed_get_json_at::<TakeBoardResponse>(session_path, &bp, proxy_url).await?;
+                verify_board_source(&board, ep.id, req.expected_delivery_fingerprint.as_deref())?;
                 let resolved =
                     resolve_board_clips(ep.id, ep.episode_number, &board, req.scope, false);
+                let mut accepted=super::sync_preview::board(&board,&resolved);
+                accepted["account"]=serde_json::json!(session.user.id);
                 if resolved.clip_count == 0 {
                     skipped_episodes.push(CloudPullEpisodeReport {
                         episode_id: ep.id,
@@ -4843,6 +4966,7 @@ async fn cloud_pull_episodes_at(
                         .join("project.hmproj.json"),
                     None => cloud_project_path(req.project_id, &proj_name)?,
                 };
+                super::sync_preview::init(&mut project,[(ep.id.to_string(),accepted)].into())?;
                 save_project_atomic(&proj_path, &project)?;
 
                 let is_first = first_opened.is_none();
@@ -4855,7 +4979,7 @@ async fn cloud_pull_episodes_at(
                             &mut project,
                             &project_work_dir(&proj_path_preview),
                         ) {
-                            let _ = save_project_atomic(&proj_path_preview, &project);
+                            save_project_atomic(&proj_path_preview, &project)?;
                         }
                     } else if let Some(first_media) = project.source_media.first().cloned() {
                         // 非首集仅预先生成首镜缩略图，兼顾首页卡片展示与批量拉取速度。
@@ -4868,14 +4992,14 @@ async fn cloud_pull_episodes_at(
                         ) {
                             if let Some(updated_first) = temp_proj.source_media.into_iter().next() {
                                 project.source_media[0] = updated_first;
-                                let _ = save_project_atomic(&proj_path_preview, &project);
+                                save_project_atomic(&proj_path_preview, &project)?;
                             }
                         }
                     }
-                    project
+                    Ok::<_,EditorError>(project)
                 })
                 .await
-                .map_err(|e| EditorError::io_error(format!("生成预览资源异常: {e}")))?;
+                .map_err(|e| EditorError::io_error(format!("生成预览资源异常: {e}")))??;
 
                 let path_str = dunce::simplified(&proj_path).display().to_string();
                 created_projects.push(CloudPullEpisodeReport {
@@ -5205,30 +5329,7 @@ fn merge_synced_score_plan(
     }
 }
 
-pub async fn cloud_sync_project_episodes(
-    project_path: &Path,
-    episode_id: Option<i64>,
-    refresh_score_plan: bool,
-    refresh_subtitles: bool,
-    proxy_url: Option<Url>,
-) -> Result<CloudSyncEpisodeOutcome, EditorError> {
-    let session_path = cloud_session_path()?;
-    let cache_root = editor_data_root()?.join("cloud-cache");
-    cloud_sync_project_episodes_inner(
-        &session_path,
-        &cache_root,
-        project_path,
-        episode_id,
-        refresh_score_plan,
-        refresh_subtitles,
-        proxy_url.as_ref(),
-        None,
-        true,
-    )
-    .await
-}
-
-/// 后台异步同步专用：不直接覆盖磁盘工程文件，由调用方持状态锁校验活动工程与版本后再原子落盘。
+/// 仅生成候选工程，接纳时统一校验工程和素材。
 pub async fn cloud_sync_project_episodes_staged(
     project_path: &Path,
     episode_id: Option<i64>,
@@ -5252,7 +5353,8 @@ pub async fn cloud_sync_project_episodes_staged(
     .await
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn cloud_sync_project_episodes_at(
     session_path: &Path,
     cache_root: &Path,
@@ -5291,10 +5393,16 @@ async fn cloud_sync_project_episodes_inner(
 ) -> Result<CloudSyncEpisodeOutcome, EditorError> {
     let session = load_session_from(session_path)
         .ok_or_else(|| EditorError::new("AUTH_REQUIRED", 401, "请先登录慧梦云端账号"))?;
+    let scoped_cache=cache_root.join(format!("account-{}",session.user.id));
+    let cache_root=scoped_cache.as_path();
     let mut project = load_project(project_path)?;
     let Some(binding) = project.cloud_binding.clone() else {
         return Err(EditorError::invalid_input("当前工程未绑定云端分集"));
     };
+    if !is_same_origin(&binding.base_url,&session.base_url)||
+        project.workspace.episodes.values().any(|v|v["account"].as_i64().is_some_and(|id|id!=session.user.id)){
+        return Err(EditorError::new("ACTIVE_PROJECT_MISMATCH",409,"分集来源与当前登录身份不符"))
+    }
     let scope = match binding.clip_scope.as_str() {
         "prefer_selected" => ClipScope::PreferSelected,
         _ => ClipScope::Selected,
@@ -5315,26 +5423,16 @@ async fn cloud_sync_project_episodes_inner(
         return Err(EditorError::invalid_input("未在当前工程绑定中找到目标分集"));
     }
 
-    let existing_keys: HashSet<(String, String)> = project
-        .primary_video_track()
-        .map(|vt| {
-            vt.clips
-                .iter()
-                .filter_map(|c| {
-                    c.cloud_ref
-                        .as_ref()
-                        .map(|r| (r.draft_id.clone(), r.take_id.clone()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    super::workspace::editable(&project)?;
+    let original=project.clone();
+    let mut boards=super::sync_preview::Boards::new();
+    let partial=target_pairs.len()!=binding.episode_ids.len();
     let mut new_entries: Vec<ResolvedBoardEntry> = Vec::new();
     let mut new_paths: HashMap<String, PathBuf> = HashMap::new();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let noop_progress: Arc<dyn Fn(CloudPullProgress) + Send + Sync> = Arc::new(|_| {});
-    let multi_ep = target_pairs.len() > 1;
+    let multi_ep = binding.episode_ids.len() > 1;
     let mut latest_board_fp: Option<String> = None;
 
     for (idx, (ep_id, ep_num)) in target_pairs.iter().enumerate() {
@@ -5349,13 +5447,18 @@ async fn cloud_sync_project_episodes_inner(
         {
             latest_board_fp = Some(fp.to_string());
         }
+        verify_board_source(&board,*ep_id,None)?;
         let resolved = resolve_board_clips(*ep_id, *ep_num, &board, scope, multi_ep);
+        let mut proof=super::sync_preview::board(&board,&resolved);
+        proof["account"]=serde_json::json!(session.user.id);
+        boards.insert(ep_id.to_string(),proof);
         let filtered_entries: Vec<ResolvedBoardEntry> = resolved
             .entries
             .into_iter()
             .filter(|e| match e {
                 ResolvedBoardEntry::Clip(c) => {
-                    !existing_keys.contains(&(c.draft_id.clone(), c.take_id.clone()))
+                    !project.primary_video_track().into_iter().flat_map(|v|&v.clips).filter_map(|v|v.cloud_ref.as_ref())
+                        .any(|r|r.episode_id==*ep_id && r.draft_id==c.draft_id && r.take_id==c.take_id && (c.media_id.is_none()||c.media_id==r.media_id) && (c.sha256.is_none()||c.sha256==r.sha256))
                 }
                 ResolvedBoardEntry::Skipped(_) => false,
             })
@@ -5365,6 +5468,7 @@ async fn cloud_sync_project_episodes_inner(
         }
         let filtered_count = filtered_entries.len();
         let filtered_board = ResolvedEpisodeBoard {
+            delivery_fingerprint: board.delivery_fingerprint.clone(),
             entries: filtered_entries,
             clip_count: filtered_count,
             skipped_count: 0,
@@ -5398,14 +5502,15 @@ async fn cloud_sync_project_episodes_inner(
         )
         .await?;
         new_entries.extend(entries_out);
-        new_paths.extend(paths_out);
+        new_paths.extend(paths_out.into_iter().map(|(id,path)|(format!("{ep_id}:{id}"),path)));
     }
 
-    let mut added_clips = 0usize;
+    let mut downloads = vec![];
     let mut snapshot_taken = false;
     let ensure_snapshot = |proj: &mut ProjectFile, taken: &mut bool| {
         if !*taken {
             push_project_snapshot(proj, "云端增量同步");
+            proj.undo_stack.last_mut().unwrap().source_state=Some(super::workspace::SourceState::capture(&original));
             *taken = true;
         }
     };
@@ -5424,12 +5529,6 @@ async fn cloud_sync_project_episodes_inner(
         let (inputs, _) =
             build_markers_and_clip_inputs(&new_entries, &assets_map, &HashMap::new(), multi_ep);
         if !inputs.is_empty() {
-            let cur_count = project
-                .primary_video_track()
-                .map_or(0, |vt| vt.clips.len());
-            if cur_count + inputs.len() > MAX_TRACK_CLIPS {
-                return Err(EditorError::track_clip_limit("v1", cur_count + inputs.len()));
-            }
             ensure_snapshot(&mut project, &mut snapshot_taken);
             let mut cursor = project.total_duration_ms();
             let mut seen_media: HashSet<String> = project
@@ -5475,7 +5574,7 @@ async fn cloud_sync_project_episodes_inner(
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 });
                 cursor = cursor.saturating_add(dur);
                 if seen_media.insert(item.asset.media_id.clone()) {
@@ -5491,13 +5590,12 @@ async fn cloud_sync_project_episodes_inner(
                 &asset_durations,
                 prev_tail.as_ref(),
             );
-            added_clips = next_clips.len();
-            if let Some(vt) = project.primary_video_track_mut() {
-                vt.clips.extend(next_clips);
-            }
+            downloads=next_clips;
         }
     }
-
+    ensure_snapshot(&mut project,&mut snapshot_taken);
+    let added_clips=super::sync_preview::merge(&mut project,&mut boards,&downloads)?;
+    super::model::check_project_capacity(&project)?;
     let mut updated_subtitles = false;
     if refresh_subtitles || (project.subtitles.is_empty() && added_clips > 0) {
         let mut merged_sub_bundle = super::subtitles::DraftCueBundle::default();
@@ -5513,7 +5611,7 @@ async fn cloud_sync_project_episodes_inner(
                     &proj_clone,
                     &merged_sub_bundle,
                     tools_sub.as_deref(),
-                    true,
+                    false,
                     &[],
                 );
                 cues
@@ -5522,12 +5620,13 @@ async fn cloud_sync_project_episodes_inner(
             .map_err(|e| EditorError::io_error(format!("同步云端字幕异常: {e}")))?;
             if !cues.is_empty() {
                 ensure_snapshot(&mut project, &mut snapshot_taken);
-                let old_subtitles = std::mem::replace(&mut project.subtitles, cues);
+                let old_subtitles=project.subtitles.clone();
+                super::sync_preview::subtitles(&mut project,&original,&mut boards,cues)?;
                 if let Some(ctx) = project.script_context.as_mut() {
                     super::script_context::relink_cue_ids(ctx, &old_subtitles, &project.subtitles);
                 }
-                project.packaging.subtitle_enabled = true;
-                updated_subtitles = true;
+                if !partial && old_subtitles.is_empty(){project.packaging.subtitle_enabled=true;}
+                updated_subtitles=serde_json::json!(old_subtitles)!=serde_json::json!(project.subtitles);
             }
         }
     }
@@ -5535,7 +5634,7 @@ async fn cloud_sync_project_episodes_inner(
     let mut updated_score_plan = false;
     let mut updated_project_score = false;
     let mut updated_composition_settings = false;
-    if refresh_score_plan || project.score_plan.is_none() {
+    if !partial && (refresh_score_plan || project.score_plan.is_none()) {
         let total_dur = project.total_duration_ms();
         let mut merged_cues: Vec<super::model::ScoreCue> = Vec::new();
         let mut incoming_ps: Option<super::model::ProjectScore> = None;
@@ -5682,6 +5781,7 @@ async fn cloud_sync_project_episodes_inner(
         }
     }
 
+    if !partial {
     let sync_ep_ids: Vec<i64> = target_pairs.iter().map(|(id, _)| *id).collect();
     if let Some((ctx, portraits)) = fetch_editing_context_at(
         session_path,
@@ -5699,18 +5799,24 @@ async fn cloud_sync_project_episodes_inner(
         }
     }
 
+    }
+    project.workspace.episodes.extend(boards);
+    let used:HashSet<_>=project.tracks.iter().flat_map(|t|&t.clips).map(|c|c.media_id.clone())
+        .chain(original.source_media.iter().map(|m|m.media_id.clone())).collect();
+    project.source_media.retain(|m|used.contains(&m.media_id));
     if let Some(ref mut b) = project.cloud_binding {
-        b.pulled_at = now_iso();
-        if !multi_ep {
-            if let Some(fp) = latest_board_fp {
-                b.delivery_fingerprint = Some(fp);
-            }
-        }
+        b.delivery_fingerprint=if multi_ep{None}else{latest_board_fp};
     }
-    if snapshot_taken {
-        project.revision = project.revision.saturating_add(1);
+    // 预览无实质变化不能挤掉撤销记录或使已封存回执过期。
+    let equivalent=super::workspace::digest(&super::model::capture_project_snapshot(&original,""))?
+        ==super::workspace::digest(&super::model::capture_project_snapshot(&project,""))?
+        && super::workspace::digest(&super::workspace::SourceState::capture(&original))?
+        ==super::workspace::digest(&super::workspace::SourceState::capture(&project))?;
+    if equivalent{project=original.clone()}else{
+        if let Some(b)=&mut project.cloud_binding{b.pulled_at=now_iso();}
+        project.revision=project.revision.saturating_add(1);
+        project.touch();
     }
-    project.touch();
     if persist_to_disk {
         save_project_atomic(project_path, &project)?;
     }
@@ -5886,6 +5992,7 @@ mod tests {
                             has_audio: true,
                             size_bytes: 1024,
                             sha256_prefix: "abcd1234".into(),
+                            source_clock: None,
                             preview: None,
                         },
                         c.clone(),
@@ -6285,6 +6392,7 @@ mod tests {
             video_draft_downloadable_count: 1,
         };
         let initial = ResolvedEpisodeBoard {
+            delivery_fingerprint: None,
             entries: vec![ResolvedBoardEntry::Clip(PlannedCloudClip {
                 episode_id: 101,
                 episode_number: 1,
@@ -6457,6 +6565,7 @@ mod tests {
             })
         };
         let initial = ResolvedEpisodeBoard {
+            delivery_fingerprint: None,
             entries: vec![make_clip("d1", 0), make_clip("d2", 1)],
             clip_count: 2,
             skipped_count: 0,
@@ -6530,6 +6639,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1024,
                     sha256_prefix: "abcd".into(),
+                    source_clock: None,
                     preview: None,
                 },
                 clip,
@@ -7775,6 +7885,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 100,
                 sha256_prefix: "m1".into(),
+                source_clock: None,
                 preview: None,
             }],
         )
@@ -7842,6 +7953,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1,
                     sha256_prefix: "a".into(),
+                    source_clock: None,
                     preview: None,
                 },
                 crate::editor_core::model::MediaAsset {
@@ -7854,6 +7966,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1,
                     sha256_prefix: "b".into(),
+                    source_clock: None,
                     preview: None,
                 },
             ],
@@ -8002,6 +8115,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             }],
         )

@@ -39,7 +39,7 @@ use crate::editor_core::scoring::{
     update_scoring_config_from_json, ScoringStatusReport,
 };
 use crate::editor_core::server::{start_local_server, LocalServerHandle};
-use crate::editor_core::{artwork, styles::{self, Frame, Packaging}};
+use crate::editor_core::{artwork, styles::{Frame, Packaging}};
 use crate::editor_core::toolbox::{list_mini_tools, run_mini_tool, MiniToolDescriptor};
 use crate::{app_locale, is_local_settings_url, LOCAL_EDITOR_WINDOW};
 
@@ -47,6 +47,7 @@ pub struct EditorBridgeState {
     pub server: Arc<LocalServerHandle>,
     preview_audio: Arc<std::sync::Mutex<crate::editor_core::stems::PreviewAudio>>,
     export_watch: Arc<std::sync::Mutex<Option<ExportWatch>>>,
+    playback: Arc<std::sync::Mutex<Option<crate::editor_core::music_audit::PlaybackView>>>,
 }
 
 #[derive(Default)]
@@ -211,6 +212,31 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
         }
     }))?;
     server.set_async_handle(tauri::async_runtime::handle().inner().clone());
+    let review_app=app.clone();
+    server.set_review_confirm(Arc::new(move|message|{
+        review_app.dialog().message(message).title("精剪资料 · 本次外发确认")
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::YesNo).blocking_show()
+    }));
+    let model_app=app.clone();
+    let model_server=Arc::downgrade(&server);
+    server.set_model_request(Arc::new(move|method,params|{
+        let server=model_server.upgrade().ok_or_else(crate::editor_core::workspace::conflict)?;
+        let app=model_app.clone();
+        let (permit,message)=crate::editor_core::model_hub::prepare(&method,&params)?;
+        let id=permit.job_id();
+        let job=id.clone();
+        let model=params["id"].clone();
+        tauri::async_runtime::spawn(async move{
+            let result=confirmed_model_action(&app,server,method,params,permit,message).await;
+            let payload=match result{
+                Ok(data)=>json!({"job_id":job,"id":model,"status":"completed","result":data}),
+                Err(err)=>json!({"job_id":job,"id":model,"status":"failed","message":err}),
+            };
+            crate::editor_core::model_hub::remember(&model,&payload);
+            let _=app.emit("local-model-progress",payload);
+        });
+        Ok(json!({"job_id":id,"status":"awaiting_desktop_confirmation"}))
+    }));
     let live_app = app.clone();
     server.set_live_change(Arc::new(move |pointer| {
         if let Some(window) = live_app.get_webview_window(LOCAL_EDITOR_WINDOW) {
@@ -253,7 +279,7 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
             }
         });
     }
-    Ok(EditorBridgeState { server, preview_audio, export_watch: Default::default() })
+    Ok(EditorBridgeState { server, preview_audio, export_watch: Default::default(), playback: Default::default() })
 }
 
 /// 通知剪辑窗口本机联动开关与端口最新状态，使界面指示灯和开关实时同步。
@@ -450,11 +476,26 @@ fn run_active_rpc(
     if method == "draft.apply" && params["project_id"].as_str().is_some_and(|id| id != project.project_id) {
         return Err("当前工程已切换，请重新核对草案".into());
     }
-    let data = execute_on_loaded_project(method, &params, &mut project, &proj_path)
-        .map_err(map_editor_err)?;
+    let before_delivery = project.last_delivery.clone();
+    let base_seq=project.write_seq.get();
+    let base_revision = project.revision;
+    let data = if method.starts_with("queue."){
+        crate::editor_core::queue::start(method,&params,&project,&proj_path,Some(server))
+    }else{execute_on_loaded_project(method, &params, &mut project, &proj_path)}.map_err(map_editor_err)?;
+    if !save_changes && !method.starts_with("queue."){
+        let state=server.state.lock().map_err(|_|"无法核对活动工程".to_string())?;
+        if state.project_path.as_ref()!=Some(&proj_path)||state.project.as_ref().is_none_or(|p|p.project_id!=project.project_id||p.write_seq.get()!=base_seq){
+            return Err("复核期间工程已变化，请重新预览".into())
+        }
+    }
     if save_changes {
-        if let Some(expected) = params["expected_revision"].as_u64()
+        let delivery_write = matches!(method, "render.mp4" | "render.post_finish" | "music.audit");
+        if method == "music.audit" && project.last_delivery == before_delivery {
+            return Ok(make_action_result(server, &proj_path, project, data));
+        }
+        let expected = params["expected_revision"].as_u64()
             .filter(|_| matches!(method, "music.arrange" | "clip.trim" | "audio.trim" | "script.apply"))
+            .unwrap_or(base_revision);
         {
             // 分析曲库时不占用工程锁，落盘前再次校验，避免覆盖同时提交的编辑。
             let mut state = server.state.lock().map_err(|_| "无法锁定剪辑工程".to_owned())?;
@@ -462,16 +503,25 @@ fn run_active_rpc(
             if state.project_path.as_deref() != Some(proj_path.as_path()) || active.project_id != project.project_id {
                 return Err("当前工程已切换，请重新操作".to_owned());
             }
+            if !delivery_write&&active.write_seq.get()!=base_seq{return Err("预览后工程已变化，请重新核对".into())}
             if active.revision != expected {
                 return Err(map_editor_err(EditorError::revision_conflict(expected, active.revision)));
+            }
+            if delivery_write {
+                if active.last_delivery != before_delivery {
+                    return Err("成片回执已更新，请重新核对".to_owned());
+                }
+                project=crate::editor_core::workspace::merge_render(active,project).map_err(map_editor_err)?;
             }
             save_project_atomic(&proj_path, &project).map_err(map_editor_err)?;
             state.project = Some(project.clone());
             drop(state);
             server.notify_change();
-        } else {
-            save_project_atomic(&proj_path, &project).map_err(map_editor_err)?;
-            server.set_active_project(proj_path.clone(), project.clone());
+            if delivery_write||matches!(method,"qc.accept"|"qc.record") {
+                if let Some(receipt) = &project.last_delivery {
+                    server.publish_render_status(&proj_path, &project, receipt);
+                }
+            }
         }
     }
     Ok(make_action_result(server, &proj_path, project, data))
@@ -482,9 +532,10 @@ fn ensure_and_persist_previews(
     proj_path: &Path,
     project: &mut ProjectFile,
 ) {
+    if project.schema_version!=crate::editor_core::model::SCHEMA_VERSION{return}
     if let Ok(tools) = resolve_ffmpeg_tools() {
         if ensure_preview_assets(&tools, project, &project_work_dir(proj_path)) {
-            let _ = save_project_atomic(proj_path, project);
+            if let Err(e)=save_project_atomic(proj_path, project){eprintln!("预览缓存未提交: {}",e.code);return}
             server.set_active_project(proj_path.to_path_buf(), project.clone());
         }
     }
@@ -516,7 +567,7 @@ fn apply_direct_ui_ops(
         .as_str()
         .ok_or_else(|| "创建编辑草案失败".to_string())?
         .to_string();
-    run_active_rpc(server, "draft.apply", json!({ "draft_id": draft_id }), true)
+    run_active_rpc(server, "draft.apply", json!({ "draft_id": draft_id, "expected_revision":rev, "project_id":prop.project.project_id, "plan_digest":prop.data["plan_digest"] }), true)
 }
 
 #[tauri::command]
@@ -536,9 +587,8 @@ pub async fn editor_get_bootstrap(
         }
         let commercial = cfg!(feature = "commercial-gui");
         let bridge_enabled = server.is_bridge_enabled();
-        let live_pointer = proj_path
-            .as_deref()
-            .and_then(crate::editor_core::live::read_live_pointer);
+        let live_pointer = proj_path.as_deref().zip(proj.as_ref())
+            .and_then(|(p, project)| crate::editor_core::live::checked_pointer(p, project));
         let doctor = build_doctor_report(if bridge_enabled { Some(server.port) } else { None });
         let agent_setup = if commercial {
             AgentSetupResult {
@@ -655,6 +705,7 @@ fn open_videos_blocking(
     video_paths: Vec<String>,
     name: Option<String>,
     initial_packaging: Option<Packaging>,
+    create_new: bool,
 ) -> Result<EditorActionResult, String> {
     let cleaned: Vec<PathBuf> = video_paths
         .into_iter()
@@ -673,10 +724,16 @@ fn open_videos_blocking(
             .join(format!("style-{}", uuid::Uuid::new_v4())).join("project.hmproj.json");
     }
 
-    let mut project = if cleaned.len() == 1 && initial_packaging.is_none() {
+    // 向导处理的是本次所选原片。重复选择相同首镜时不能覆盖或继续编辑旧工程。
+    if initial_packaging.is_none() && (create_new || cleaned.len() > 1) && proj_path.exists() {
+        proj_path = editor_data_root().map_err(map_editor_err)?.join("projects")
+            .join(format!("import-{}", uuid::Uuid::new_v4())).join("project.hmproj.json");
+    }
+
+    let mut project = if cleaned.len() == 1 && initial_packaging.is_none() && !create_new {
         let asset = probe_media(&tools, &cleaned[0]).map_err(map_editor_err)?;
         if proj_path.is_file() {
-            load_project(&proj_path).unwrap_or_else(|_| init_project_from_media(name.clone(), asset))
+            load_project(&proj_path).map_err(map_editor_err)?
         } else {
             let p = init_project_from_media(name, asset);
             save_project_atomic(&proj_path, &p).map_err(map_editor_err)?;
@@ -693,8 +750,8 @@ fn open_videos_blocking(
         p
     };
 
-    if ensure_preview_assets(&tools, &mut project, &project_work_dir(&proj_path)) {
-        let _ = save_project_atomic(&proj_path, &project);
+    if project.schema_version==crate::editor_core::model::SCHEMA_VERSION && ensure_preview_assets(&tools, &mut project, &project_work_dir(&proj_path)) {
+        save_project_atomic(&proj_path, &project).map_err(map_editor_err)?;
     }
     server.set_active_project(proj_path.clone(), project.clone());
     Ok(make_action_result(
@@ -714,7 +771,7 @@ pub async fn editor_open_video(
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        open_videos_blocking(&server, vec![video_path], None, None)
+        open_videos_blocking(&server, vec![video_path], None, None, false)
     })
     .await
     .map_err(|e| format!("打开视频任务异常: {e}"))?
@@ -727,11 +784,12 @@ pub async fn editor_open_videos(
     video_paths: Vec<String>,
     name: Option<String>,
     initial_packaging: Option<Packaging>,
+    create_new: Option<bool>,
 ) -> Result<EditorActionResult, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        open_videos_blocking(&server, video_paths, name, initial_packaging)
+        open_videos_blocking(&server, video_paths, name, initial_packaging, create_new.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("打开多片段视频工程异常: {e}"))?
@@ -769,8 +827,8 @@ pub async fn editor_open_project(
         let p = PathBuf::from(project_path.trim());
         let mut project = load_project(&p).map_err(map_editor_err)?;
         if let Ok(tools) = resolve_ffmpeg_tools() {
-            if ensure_preview_assets(&tools, &mut project, &project_work_dir(&p)) {
-                let _ = save_project_atomic(&p, &project);
+            if project.schema_version==crate::editor_core::model::SCHEMA_VERSION && ensure_preview_assets(&tools, &mut project, &project_work_dir(&p)) {
+                save_project_atomic(&p, &project).map_err(map_editor_err)?;
             }
         }
         server.set_active_project(p.clone(), project.clone());
@@ -784,6 +842,7 @@ pub async fn editor_open_project(
 pub async fn editor_smart_polish(
     window: WebviewWindow,
     state: State<'_, EditorBridgeState>,
+    ask_system_vision: Option<bool>,
     project_id: String,
     expected_revision: u64,
     strategy: crate::editor_core::speed_policy::SpeedStrategy,
@@ -791,9 +850,19 @@ pub async fn editor_smart_polish(
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        let (path, project, data) = crate::editor_core::smart_polish::generate_active(
+        let generate=||crate::editor_core::smart_polish::generate_active(
             &server, &project_id, expected_revision, &strategy,
-        ).map_err(|e| match e.code.as_str() {
+        );
+        #[cfg(target_os="macos")]
+        let result=if ask_system_vision==Some(true){
+            let ok=window.app_handle().dialog().message("仅本次精剪使用 macOS 系统视觉检查人物卡与场景卡区间内的人脸、画内文字。系统提供运行时，慧梦不下载权重，帧只在本机处理，结束即撤销。是否授权？")
+                .title("本次精剪 · 系统视觉").buttons(tauri_plugin_dialog::MessageDialogButtons::YesNo).blocking_show();
+            if !ok{return Err("未授权系统视觉，本次精剪已取消".into())}
+            crate::editor_core::intro_faces::with_vision(&project_id,expected_revision,generate)
+        }else{generate()};
+        #[cfg(not(target_os="macos"))]
+        let result={let _=ask_system_vision;generate()};
+        let (path,project,data)=result.map_err(|e| match e.code.as_str() {
             "IO_ERROR" => "无法读取或保存精剪素材，请检查文件和可用空间后重试".to_owned(),
             _ => e.message,
         })?;
@@ -806,11 +875,17 @@ pub async fn editor_analyze(
     window: WebviewWindow,
     state: State<'_, EditorBridgeState>,
     auto_draft: bool,
+    project_id: Option<String>,
+    expected_revision: Option<u64>,
+    expected_write_seq: Option<u64>,
 ) -> Result<EditorActionResult, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        run_active_rpc(&server, "media.analyze", json!({ "auto_draft": auto_draft }), true)
+        run_active_rpc(&server, "media.analyze", json!({
+            "auto_draft": auto_draft, "expected_project_id": project_id,
+            "expected_revision": expected_revision, "expected_write_seq": expected_write_seq,
+        }), true)
     })
     .await
     .map_err(|e| format!("分析线程异常: {e}"))?
@@ -919,10 +994,7 @@ pub async fn editor_preview_style(
                 Ok(vec![encode(card)?])
             }
             PreviewSource::Subtitle { cue } => {
-                let spec = frame.packaging.subtitle(&cue.role).map_err(map_editor_err)?;
-                styles::pages(&cue, frame.metrics(&spec).2).iter().map(|line| {
-                    encode(artwork::subtitle(&frame, line, &spec).map_err(map_editor_err)?)
-                }).collect()
+                artwork::subtitle_layers(&frame,&cue).map_err(map_editor_err)?.into_iter().map(encode).collect()
             }
         }
     }).await.map_err(|e|format!("样式预览任务异常: {e}"))?
@@ -1087,6 +1159,22 @@ pub async fn editor_extract_audio(
     })
     .await
     .map_err(|e| format!("提取轻音频异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_preview_dubs(window:WebviewWindow,state:State<'_,EditorBridgeState>,project_id:String,expected_revision:u64)->Result<Value,String>{
+    require_editor_window(&window)?;
+    let server=Arc::clone(&state.server);let cache=Arc::clone(&state.preview_audio);
+    tauri::async_runtime::spawn_blocking(move||{
+        let stale="当前工程已变化，请重新播放";
+        let (Some(path),Some(p))=server.snapshot()else{return Err(stale.to_string())};
+        if p.project_id!=project_id||p.revision!=expected_revision{return Err(stale.to_string())}
+        let files=cache.lock().map_err(|_|"无法读取预览缓存")?.prepare_dubs(&p,&project_work_dir(&path)).map_err(map_editor_err)?;
+        let (file,active)=server.snapshot();
+        if file.as_ref()!=Some(&path)||active.as_ref().is_none_or(|v|v.project_id!=p.project_id||v.revision!=p.revision){return Err(stale.to_string())}
+        let mut urls=json!({});for (id,f) in files{urls[id]=json!(server.media_url_for_path(&f))}
+        Ok(urls)
+    }).await.map_err(|_|"对白预览已中断".to_owned())?
 }
 
 #[tauri::command]
@@ -1391,7 +1479,7 @@ pub async fn editor_toggle_clip_lock(
             .as_str()
             .ok_or_else(|| "创建锁定草案失败".to_string())?
             .to_string();
-        run_active_rpc(&server, "draft.apply", json!({ "draft_id": draft_id }), true)
+        run_active_rpc(&server, "draft.apply", json!({ "draft_id": draft_id, "expected_revision":rev, "project_id":prop.project.project_id, "plan_digest":prop.data["plan_digest"] }), true)
     })
     .await
     .map_err(|e| format!("切换片段锁定失败: {e}"))?
@@ -1432,7 +1520,7 @@ pub async fn editor_toggle_track_lock(
             .as_str()
             .ok_or_else(|| "创建锁定草案失败".to_string())?
             .to_string();
-        run_active_rpc(&server, "draft.apply", json!({ "draft_id": draft_id }), true)
+        run_active_rpc(&server, "draft.apply", json!({ "draft_id": draft_id, "expected_revision":rev, "project_id":prop.project.project_id, "plan_digest":prop.data["plan_digest"] }), true)
     })
     .await
     .map_err(|e| format!("切换轨道锁定失败: {e}"))?
@@ -1645,7 +1733,7 @@ pub async fn editor_av_sync(
             _ => return Err("请打开对应的剪辑工程或选择参考片".to_string()),
         };
         let key = project.as_ref().map(av_sync::timeline_key).transpose().map_err(map_editor_err)?;
-        av_sync::run_with_progress(project.as_ref(), project_path.as_deref(), Path::new(&video_path), reference_path.as_deref().map(Path::new), calibrate, force.unwrap_or(false), || {
+        let report = av_sync::run_with_progress(project.as_ref(), project_path.as_deref(), Path::new(&video_path), reference_path.as_deref().map(Path::new), calibrate, force.unwrap_or(false), || {
             if let Some(expected) = key {
                 let (path, live) = server.snapshot();
                 if path != project_path || av_sync::timeline_key(&live.ok_or_else(stale)?)? != expected {
@@ -1656,7 +1744,12 @@ pub async fn editor_av_sync(
         }, |step| {
             // 仅反馈阶段，不发送任何文件路径或工程信息。
             let _ = window.emit_to(window.label(), "hm-shot-progress", step);
-        }).map_err(map_editor_err)
+        }).map_err(map_editor_err)?;
+        if let (Some(path), Some(base), None) = (project_path.as_deref(), project.as_ref(), reference_path.as_ref()) {
+            crate::editor_core::server::commit_sync(&server, path, base, &report, None)
+                .map_err(map_editor_err)?;
+        }
+        Ok(report)
     }).await.map_err(|_| "逐镜检测中断，请重试".to_string())?
 }
 
@@ -2097,6 +2190,9 @@ pub async fn editor_music_audit(
     music_density: Option<String>,
     require_audition_receipt: Option<bool>,
     persist_audit: Option<bool>,
+    project_id: Option<String>,
+    expected_revision: Option<u64>,
+    expected_artifact_id: Option<String>,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
@@ -2111,10 +2207,11 @@ pub async fn editor_music_audit(
         if let Some(req_rec) = require_audition_receipt {
             params["require_audition_receipt"] = json!(req_rec);
         }
-        let persist = persist_audit.unwrap_or(false);
-        if persist {
-            params["persist_audit"] = json!(true);
-        }
+        let persist = persist_audit.unwrap_or(params["video_path"].is_string());
+        params["persist_audit"] = json!(persist);
+        params["expected_project_id"] = json!(project_id);
+        params["expected_revision"] = json!(expected_revision);
+        params["expected_artifact_id"] = json!(expected_artifact_id);
         run_active_rpc(&server, "music.audit", params, persist).map(|r| r.data)
     }).await.map_err(|e| format!("配乐验收异常: {e}"))?
 }
@@ -2288,20 +2385,14 @@ pub async fn editor_rename_project(
     tauri::async_runtime::spawn_blocking(move || {
         let target_path = PathBuf::from(project_path.trim());
         let summary = rename_project(&target_path, &new_name).map_err(map_editor_err)?;
-        let (active_path, active_proj) = server.snapshot();
-        if let (Some(ap), Some(mut proj)) = (active_path, active_proj) {
-            let c_act = fs::canonicalize(&ap).unwrap_or(ap.clone());
-            let c_tgt = fs::canonicalize(&target_path).unwrap_or(target_path);
-            if c_act == c_tgt {
-                proj.name = summary.name.clone();
-                proj.updated_at = summary.updated_at.clone();
-                server.set_active_project(ap, proj);
-            } else {
-                server.notify_change();
+        {
+            let mut guard=server.state.lock().map_err(|_|"无法读取活动工程")?;
+            let canonical=target_path.canonicalize().map_err(|_|"工程已移动")?;
+            if guard.project_path.as_ref().is_some_and(|p|p.canonicalize().ok().as_ref()==Some(&canonical)){
+                guard.project=Some(crate::editor_core::model::load_project(&target_path).map_err(map_editor_err)?);
             }
-        } else {
-            server.notify_change();
         }
+        server.notify_change();
         Ok(summary)
     })
     .await
@@ -2630,6 +2721,12 @@ pub fn editor_register_media_handle(
 }
 
 #[tauri::command]
+pub fn editor_agent_status(window:WebviewWindow,state:State<'_,EditorBridgeState>)->Result<Value,String>{
+    require_editor_window(&window)?;
+    Ok(state.server.agents())
+}
+
+#[tauri::command]
 pub fn editor_bridge_status(
     window: WebviewWindow,
     state: State<'_, EditorBridgeState>,
@@ -2701,15 +2798,17 @@ pub async fn editor_set_agent_bridge(
 }
 
 #[tauri::command]
-pub fn editor_get_live_pointer(
+pub async fn editor_get_live_pointer(
     window: WebviewWindow,
     state: State<'_, EditorBridgeState>,
 ) -> Result<Option<crate::editor_core::live::LivePointer>, String> {
     require_editor_window(&window)?;
-    let (proj_path, _) = state.server.snapshot();
-    Ok(proj_path
-        .as_deref()
-        .and_then(crate::editor_core::live::read_live_pointer))
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (proj_path, project) = server.snapshot();
+        proj_path.as_deref().zip(project.as_ref())
+            .and_then(|(p, project)| crate::editor_core::live::checked_pointer(p, project))
+    }).await.map_err(|e| format!("核对当前成片失败: {e}"))
 }
 
 #[tauri::command]
@@ -2718,11 +2817,11 @@ pub fn editor_clear_stale_job(
     state: State<'_, EditorBridgeState>,
 ) -> Result<Option<crate::editor_core::live::LivePointer>, String> {
     require_editor_window(&window)?;
-    let (proj_path, _) = state.server.snapshot();
-    let Some(p) = proj_path else {
+    let (Some(p), Some(project)) = state.server.snapshot() else {
         return Ok(None);
     };
-    let cleared = crate::editor_core::live::clear_stale_job(&p).map_err(map_editor_err)?;
+    crate::editor_core::live::clear_stale_job(&p).map_err(map_editor_err)?;
+    let cleared = crate::editor_core::live::checked_pointer(&p, &project);
     if let Some(ref ptr) = cleared {
         state.server.emit_live_pointer(ptr);
     }
@@ -2995,6 +3094,7 @@ pub async fn editor_cloud_pull_episodes(
     let win_emit = window.clone();
     let outcome = cloud::cloud_pull_episodes(
         CloudPullRequest {
+            expected_delivery_fingerprint: None,
             project_id,
             project_title,
             episodes,
@@ -3141,10 +3241,10 @@ pub async fn editor_cloud_sync_episode(
     refresh_subtitles: Option<bool>,
 ) -> Result<CloudSyncResult, String> {
     require_editor_window(&window)?;
-    let (maybe_path, _) = state.server.snapshot();
+    let (maybe_path, base) = state.server.snapshot();
     let proj_path = maybe_path.ok_or_else(|| "请先打开已绑定云端分集的工程".to_string())?;
     let proxy = current_proxy_url(&app);
-    let outcome = cloud::cloud_sync_project_episodes(
+    let outcome = cloud::cloud_sync_project_episodes_staged(
         &proj_path,
         episode_id,
         refresh_score_plan.unwrap_or(true),
@@ -3153,21 +3253,9 @@ pub async fn editor_cloud_sync_episode(
     )
     .await
     .map_err(map_editor_err)?;
-    state
-        .server
-        .set_active_project(proj_path.clone(), outcome.project.clone());
-    let action = make_action_result(
-        &state.server,
-        &proj_path,
-        outcome.project,
-        json!({
-            "cloud_sync": true,
-            "added_clips": outcome.added_clips,
-            "updated_subtitles": outcome.updated_subtitles,
-            "updated_score_plan": outcome.updated_score_plan,
-            "updated_project_score": outcome.updated_project_score,
-        }),
-    );
+    let base=base.ok_or("未打开工程")?;
+    let data=crate::editor_core::sync_preview::save(&proj_path,&base,&outcome.project).map_err(map_editor_err)?;
+    let action=make_action_result(&state.server,&proj_path,base,data);
     Ok(CloudSyncResult {
         action,
         added_clips: outcome.added_clips,
@@ -3258,4 +3346,144 @@ mod tests {
         assert!(should_revoke_active_bridge(true, false));
         assert!(should_revoke_active_bridge(false, true));
     }
+}
+
+/// 只开放工作台的确定性操作。附件发放不能经回环 RPC 自行批准。
+#[tauri::command]
+pub async fn editor_workspace_action(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    method: String,
+    params: Value,
+) -> Result<EditorActionResult, String> {
+    use crate::editor_core::{review, workspace, rpc, model, music_audit};
+    require_editor_window(&window)?;
+    let playback=Arc::clone(&state.playback);
+    let server=Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (path,p)=server.snapshot();
+        let (Some(path),Some(p))=(path,p) else{return Err("请先打开工程".into())};
+        if params["expected_project_id"].as_str()!=Some(&p.project_id)||
+            params["expected_write_seq"].as_u64()!=Some(p.write_seq.get()){
+            return Err("工程已切换或更新，请重新打开审片页".into())
+        }
+        let data=match method.as_str(){
+            "qc.saved"=>crate::editor_core::delivery::saved_sync(&p,&path),
+            "qc.status"=>crate::editor_core::delivery::inspect_at(&p,&path),
+            "qc.comparisons"=>crate::editor_core::joint_qc::comparison_choices(
+                &p, &path, params["version_id"].as_str().unwrap_or("")
+            ).map_err(map_editor_err)?,
+            "version.view"=>{
+                let v=review::version(&p,params["id"].as_str().unwrap_or("")).map_err(map_editor_err)?;
+                let url=server.media_url_for_path(&review::movie(&path,v).map_err(map_editor_err)?);
+                let id=uuid::Uuid::new_v4().to_string();
+                *playback.lock().map_err(|_|"无法打开试听记录")?=Some(music_audit::PlaybackView{
+                    id:id.clone(), version_id:v.id.clone(), opened:std::time::Instant::now(), spans:Vec::new(),
+                });
+                json!({"url":url,"playback_id":id})
+            }
+            "version.audition"=>{
+                {
+                    let mut session=playback.lock().map_err(|_|"无法核对试听会话")?;
+                    let view=session.as_mut().ok_or("请重新打开封存版")?;
+                    music_audit::register_playback(&p,&path,view,&params).map_err(map_editor_err)?;
+                }
+                let receipt=p.last_delivery.as_ref().ok_or("请先导出当前成片")?;
+                return run_active_rpc(&server,"music.audit",json!({
+                    "video_path":receipt.output_path,"expected_artifact_id":receipt.artifact_id,
+                    "expected_project_id":p.project_id,"expected_write_seq":p.write_seq.get(),
+                    "expected_revision":p.revision,"persist_audit":true,"require_audition_receipt":true,
+                }),true);
+            }
+            "review.image"|"review.grant"|"review.revoke"|"review.grant_status"=>review::local_attachment(&p,&path,&params,&method[7..]).map_err(map_editor_err)?,
+            "project.recover"=>{
+                let mut guard=server.state.lock().map_err(|_|"无法读取工程")?;
+                if guard.project_path.as_ref()!=Some(&path){return Err("工程已切换".into())}
+                let result=workspace::recover(&path).map_err(map_editor_err)?;
+                let fresh=model::load_project(&path).map_err(map_editor_err)?;
+                guard.project=Some(fresh.clone());drop(guard);server.notify_change();
+                return Ok(make_action_result(&server,&path,fresh,result))
+            }
+            "clip.cancel"|"clip.reverse"|"clip.freeze_frame"|"export.otio"|"export.fcpxml"|"export.premiere_xml"|
+            "library.tags"|"audio.compare"|"audio.denoise"|"beat.record"|"beat.detect"|"beat.evaluate"|"beat.query"|"series.plan"|"series.inspect"|"template.apply"|"template.inspect"|
+            "timeline.plan"|"candidate.rank"|"candidate.attach"|"candidate.replace"|"dialogue.compare"|"dialogue.reaction"|"polish.select"|
+            "qc.handoff"|"qc.joint"|"qc.record"|"qc.accept"|"qc.benchmark"|
+            "words.source"|"words.list"|"transcript.record"|"transcript.activate"|"anchor.set"|"anchor.detach"|"anchor.remove"|
+            "layout.record"|"layout.preview"|"layout.apply"|"alignment.evaluate"|"layout.evaluate"|
+            "review.add"|"review.resolve"|"review.verify"|"draft.propose"|"draft.apply"|"draft.discard"|
+            "version.seal"|"version.list"|"history.revert"|"qc.diff_regression"|"cloud.sync_apply"|
+            "media.inventory"|"media.relink"|"analysis.request"|"media.query"|"trace.output"|
+            "project.upgrade"|"project.portable"|"queue.submit"|"queue.status"|"queue.cancel"|"queue.resume"=>{
+                let save=!rpc::should_skip_save(&method,&params);
+                return run_active_rpc(&server,&method,params,save)
+            }
+            _=>return Err("工作台操作无效".into())
+        };
+        Ok(make_action_result(&server,&path,p,data))
+    }).await.map_err(|_|"工作台操作中断".to_owned())?
+}
+
+#[tauri::command]
+pub async fn editor_model_action(
+    app:AppHandle,window:WebviewWindow,state:State<'_,EditorBridgeState>,method:String,params:Value,
+)->Result<Value,String>{
+    use crate::editor_core::model_hub;
+    require_editor_window(&window)?;
+    if matches!(method.as_str(),"model.list"|"model.status"){
+        return model_hub::query(&method,&params).map_err(map_editor_err)
+    }
+    let (permit,message)=model_hub::prepare(&method,&params).map_err(map_editor_err)?;
+    let job=permit.job_id();
+    let id=params["id"].clone();
+    let result=confirmed_model_action(&app,Arc::clone(&state.server),method,params,permit,message).await;
+    let event=match &result{
+        Ok(data)=>json!({"job_id":job,"id":id,"status":"completed","result":data}),
+        Err(e)=>json!({"job_id":job,"id":id,"status":"failed","message":e})
+    };
+    model_hub::remember(&id,&event);
+    let _=app.emit("local-model-progress",&event);
+    result
+}
+
+async fn confirmed_model_action(
+    app:&AppHandle,server:Arc<LocalServerHandle>,method:String,params:Value,
+    permit:crate::editor_core::model_hub::PendingApproval,message:String,
+)->Result<Value,String>{
+    use crate::editor_core::{workspace,model_hub,local_analysis};
+    let context=if method=="model.enable"{
+        let (Some(path),Some(p))=server.snapshot()else{return Err("请先打开工程".into())};
+        workspace::editable(&p).map_err(map_editor_err)?;
+        if params["expected_project_id"]!=p.project_id||params["expected_write_seq"].as_u64()!=Some(p.write_seq.get())
+            ||params["expected_revision"].as_u64()!=Some(p.revision){return Err("工程已变化，请重新核对分析范围".into())}
+        Some((path,p))
+    }else{None};
+    let dialog=app.clone();
+    let approved=tauri::async_runtime::spawn_blocking(move||{
+        dialog.dialog().message(message).title("本地模型 · 单次授权")
+          .buttons(tauri_plugin_dialog::MessageDialogButtons::YesNo).blocking_show()
+    }).await.map_err(|_|"无法确认本次操作")?;
+    let permit=permit.decide(approved,&method,&params).map_err(|e|if approved{map_editor_err(e)}else{"已拒绝本次操作，未授权下载、安装或加载".to_owned()})?;
+    if let Some((path,mut p))=context{
+        return tauri::async_runtime::spawn_blocking(move||{
+            let seq=p.write_seq.get();
+            {
+                let guard=server.state.lock().map_err(|_|"无法读取工程")?;
+                if guard.project_path.as_ref()!=Some(&path)||guard.project.as_ref().is_none_or(|active|active.project_id!=p.project_id||active.write_seq.get()!=seq){
+                    return Err("确认期间工程已切换或更新，未启动分析".to_string())
+                }
+            }
+            workspace::check_base(&path,&p).map_err(map_editor_err)?;
+            let data=local_analysis::run(&mut p,&params,&permit).map_err(map_editor_err)?;
+            crate::editor_core::model::check_project_capacity(&p).map_err(map_editor_err)?;
+            let mut guard=server.state.lock().map_err(|_|"无法读取工程")?;
+            if guard.project_path.as_ref()!=Some(&path)||guard.project.as_ref().is_none_or(|active|active.project_id!=p.project_id||active.write_seq.get()!=seq){
+                return Err("分析期间工程已切换或更新，请重新核对".to_string())
+            }
+            let _policy=permit.commit_guard().map_err(map_editor_err)?;
+            save_project_atomic(&path,&p).map_err(map_editor_err)?;
+            guard.project=Some(p);drop(guard);server.notify_change();Ok(data)
+        }).await.map_err(|_|"本地分析任务中断".to_string())?
+    }
+    let proxy=if method=="model.download"{current_proxy_url(app)}else{None};
+    model_hub::perform(permit,proxy,|progress|{let _=app.emit("local-model-progress",progress);}).await.map_err(map_editor_err)
 }

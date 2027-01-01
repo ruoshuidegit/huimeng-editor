@@ -186,6 +186,11 @@ where
     F: Fn(u64) -> u64,
 {
     let mix = &project.audio_mix;
+    if mix.denoise_backend.is_some(){
+        super::dialogue_finish::validate(project)?;
+        // 已核准的源时间窗只供逐片段处理；不能再把整条总线送入人声检测。
+        return Ok(Vec::new())
+    }
     let preset = AudioFinishPreset::from_option(mix.audio_finish_preset.as_deref());
     let space = DialogueSpaceFilter::from_option(mix.dialogue_space_filter.as_deref());
     if preset == AudioFinishPreset::Off && space == DialogueSpaceFilter::Off {

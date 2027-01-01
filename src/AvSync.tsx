@@ -5,7 +5,7 @@ import { Icon } from "./EditorIcon";
 import { baseName, publicErr } from "./editorTools";
 import {
   checkSummary, checkNotice, enqueueRender, validMovie, watchExport,
-  type SyncReport,
+  restoreCheck, type SavedCheck, type SyncReport,
 } from "./avSyncModel";
 import { listen } from "@tauri-apps/api/event";
 import type { Locate } from "./ShotReport";
@@ -64,6 +64,13 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [report, setReport] = useState<SyncReport>();
+  const [history, setHistory] = useState<{ text: string; passed: boolean }>();
+  const delivery = project?.last_delivery;
+  const artifact = delivery?.revision === project?.revision ? delivery?.artifact_id : undefined;
+  const selectedArtifact = useRef(artifact);
+  const selection = useRef(0);
+  const [recheck, setRecheck] = useState(0);
+  const clearHistory = () => { selection.current++; setHistory(undefined); };
   const [autoMatch, setAutoMatch] = useState(() => sessionStorage.getItem("hm-av-match") !== "off");
   const [checkLocal, setCheckLocal] = useState(() => sessionStorage.getItem("hm-qc-local") !== "off");
   const [autoFix, setAutoFix] = useState(() => sessionStorage.getItem("hm-av-fix") !== "off");
@@ -92,6 +99,45 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
     if (dialog.current?.open && body.current && (report || error)) body.current.scrollTop = 0;
   }, [report, error]);
 
+  useLayoutEffect(() => {
+    if (artifact !== selectedArtifact.current) {
+      selectedArtifact.current = artifact;
+      clearHistory();
+      setVideo("");
+      setReport(undefined);
+      setError("");
+    }
+    if (!project || !artifact || external || watching || renders.length || inFlight.current || progress ||
+        (video && video !== delivery?.output_path)) return;
+    let active = true;
+    const start = selection.current;
+    const canRestore = () => active && current() && !inFlight.current && selection.current === start;
+    void invoke<{data: SavedCheck}>("editor_workspace_action", {method:"qc.saved", params:{
+      expected_project_id:project.project_id, expected_write_seq:project.write_seq, expected_revision:project.revision,
+    }}).then(({data}) => {
+      if (!canRestore()) return;
+      const saved = restoreCheck(data, artifact);
+      if (!saved) {
+        setHistory(undefined);
+        setReport(undefined);
+        setVideo("");
+        setError("原成片或素材已变化，请重新导出后检测。");
+        return;
+      }
+      setError("");
+      setVideo(saved.video);
+      setReport(saved.report);
+      setHistory(saved.history ? {text:saved.history,passed:saved.passed} : undefined);
+    }).catch(() => {
+      if (canRestore()) {
+        setReport(undefined);
+        setHistory(undefined);
+        setError("无法核对已保存的逐镜报告，请重新选择成片检测。");
+      }
+    });
+    return () => { active = false; };
+  }, [artifact, delivery?.av_report_digest, external, watching, renders.length, recheck]);
+
   function endWatch() {
     stop.current?.();
     stop.current = undefined;
@@ -113,6 +159,9 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
 
   function open() {
     pause?.();
+    if (artifact && !external && !inFlight.current && (!video || video === delivery?.output_path)) {
+      setRecheck(n => n + 1);
+    }
     if (!dialog.current?.open) dialog.current?.showModal();
     if (body.current) body.current.scrollTop = 0;
   }
@@ -120,6 +169,8 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
   async function run(target: string, referencePath: string | null, calibrate: boolean,
     trigger: "normal" | "render" | "refresh" = "normal") {
     if (!current() || inFlight.current || flags.current.busy) return;
+    clearHistory();
+    const generation = selection.current;
     if (trigger !== "render") endWatch();
     setError("");
     setReport(undefined);
@@ -138,7 +189,7 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
       const next = await invoke<SyncReport>("editor_av_sync", {
         ...scope, videoPath: target, referencePath, calibrate, force: trigger === "refresh",
       });
-      if (!current()) return;
+      if (!current() || generation !== selection.current) return;
       if (next.video_path !== target || next.reference_kind !== (referencePath ? "file" : "project") ||
         (next.output_path && (next.output_path === target || next.output_path === referencePath || !calibrate))) {
         showError("返回结果与所选文件不符，请重新选择视频。");
@@ -151,11 +202,14 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
         announce(checkNotice(next));
       }
     } catch (err) {
-      showError(publicErr(err, "本机检测失败，请检查视频能否完整播放，然后重新检测。"));
+      if (generation === selection.current) showError(publicErr(err, "本机检测失败，请检查视频能否完整播放，然后重新检测。"));
     } finally {
       activeRender.current = "";
       inFlight.current = false;
-      if (current()) setProgress("");
+      if (current()) {
+        setProgress("");
+        if (generation !== selection.current) setRecheck(n => n + 1);
+      }
     }
   }
 
@@ -163,6 +217,7 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
     if (!project || !current() || !autoMatch || !draft.wrote_to_jianying_local || !draft.draft_name ||
       draft.draft_dir === lastExport.current) return false;
     endWatch();
+    clearHistory();
     lastExport.current = draft.draft_dir;
     if (!inFlight.current) {
       setExternal(false);
@@ -203,6 +258,10 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
     if (!checkLocal || !renders.length || disabled || inFlight.current || !current()) return;
     const [target, ...rest] = renders;
     setRenders(rest);
+    if (delivery?.output_path && target !== delivery.output_path) {
+      setRecheck(n => n + 1);
+      return;
+    }
     setExternal(false);
     setReference("");
     setVideo(target);
@@ -230,6 +289,7 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
     if (source === refPath) return showError("待检测文件与参考成片不能相同。");
     endWatch();
     setReport(undefined);
+    clearHistory();
     setVideo(source);
     setReference(refPath || "");
     if (source && (!external || refPath)) await run(source, refPath, flags.current.autoFix);
@@ -246,14 +306,15 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
   function sourceMode(file: boolean) {
     if (external === file) return;
     endWatch();
+    clearHistory();
     setExternal(file);
     setError("");
     setReport(undefined);
   }
 
   const summary = report && checkSummary(report);
-  const state = progress ? "检查中" : error ? "需处理" : summary?.label || (watching ? "等待剪映导出" : "");
-  const success = !!summary && (summary.passed || summary.verified);
+  const state = progress ? "检查中" : error ? "需处理" : summary?.label || (watching ? "等待剪映导出" : history?.passed ? "上次通过" : history ? "待复核" : "");
+  const success = summary ? summary.passed || summary.verified : !!history?.passed;
   const locateInProject = locate && report?.reference_kind === "project" ? (at: number) => {
     dialog.current?.close();
     locate(at);
@@ -270,8 +331,8 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
           aria-label={state} />}
       </button>
     ) : (
-      <button type="button" className="hm-hub-nav-btn" onClick={open} aria-haspopup="dialog">
-        <span className="hm-hub-nav-left"><Icon name="clock" size={18} />逐镜质检</span>
+      <button type="button" className="hm-hub-nav-btn" title="逐镜质检" aria-label="逐镜质检" onClick={open} aria-haspopup="dialog">
+        <span className="hm-hub-nav-left"><Icon name="clock" size={18} /><span>逐镜质检</span></span>
       </button>
     )}
     <dialog ref={dialog} className="hm-av-dialog" aria-labelledby="hm-av-heading" onClose={() => setAdvanced(false)}>
@@ -306,7 +367,8 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
         <section className="hm-av-files">
           <FileChoice label="待检成片" value={video} disabled={disabled} choose={() => void pick("video")} />
           {!project && referenceChoice}
-          {!report && !progress && <p>{!project ? "选择剪辑一致、音画同步的参考片，选齐后自动检查。" :
+          {!report && !progress && history && <p>{history.text}</p>}
+          {!report && !progress && !history && !video && <p>{!project ? "选择剪辑一致、音画同步的参考片，选齐后自动检查。" :
             external ? (reference ? "使用已选参考片进行检查。" : "请在高级设置中选择参考片。") :
             "选择成片后自动对照当前工程检查。"}</p>}
         </section>
@@ -359,8 +421,8 @@ export function AvSync({ ref, project, busy, pause, locate, isCurrent, notify, n
       <footer>
         <span>{progress ? "关闭后继续检查" : autoFix ? "自动修复后另存副本，保留原片" : "仅检测，保留原片"}</span>
         {ready && !progress && <button type="button" className="hm-btn" disabled={disabled}
-          onClick={() => void run(video, external ? reference : null, false, report ? "refresh" : "normal")}>
-          {report ? "重新检测" : "仅检测"}
+          onClick={() => void run(video, external ? reference : null, false, report || history ? "refresh" : "normal")}>
+          {report || history ? "重新检测" : "仅检测"}
         </button>}
         {summary?.fixable && <button type="button" className="hm-btn hm-btn-primary" disabled={disabled}
           onClick={() => void run(video, external ? reference : null, true)}>修复并复检</button>}

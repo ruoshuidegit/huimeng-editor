@@ -116,9 +116,12 @@ function ScriptDialog({ project, save, close, busy, cloudLoggedIn }: Props & { c
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
   const [usePack, setUsePack] = useState(false);
+  const [selectedPackCode, setSelectedPackCode] = useState<string>("");
   const disabled = !!pending || busy;
   const stale = revision !== project.revision;
-  const pack = data?.recommended_pack && catalog.packs[data.recommended_pack];
+  const recCode = data?.recommended_pack && catalog.packs[data.recommended_pack] ? data.recommended_pack : "";
+  const effectivePackCode = selectedPackCode && selectedPackCode in catalog.packs ? selectedPackCode : recCode;
+  const pack = effectivePackCode ? catalog.packs[effectivePackCode as keyof typeof catalog.packs] : undefined;
   const chars = Array.from(raw).length;
   const tooLong = chars > 50000;
   const invalid = data && (fields.some(([key]) => !data[key].trim()) || !data.episode_arc?.trim()
@@ -162,6 +165,7 @@ function ScriptDialog({ project, save, close, busy, cloudLoggedIn }: Props & { c
       setRaw("");
       setFile("");
       setUsePack(false);
+      setSelectedPackCode("");
     } catch (e) {
       setError(formatSecurityErrorHint(publicErr(e, cloudLoggedIn ? "云端剧本定调暂不可用，请稍后重试。" : "本机 Codex 未完成分析，请检查登录状态后重试。")));
     } finally { setPending(""); }
@@ -260,10 +264,18 @@ function ScriptDialog({ project, save, close, busy, cloudLoggedIn }: Props & { c
               </div>
             </div>)}
           </details>}
-          {pack && <label className="hm-script-wide hm-script-pack">
-            <input type="checkbox" disabled={disabled} checked={usePack} onChange={e => setUsePack(e.target.checked)} />
-            同时应用推荐包装「{pack.name}」
-          </label>}
+          {pack && <div className="hm-script-wide hm-script-pack" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <input type="checkbox" disabled={disabled} checked={usePack} onChange={e => setUsePack(e.target.checked)} />
+              同时应用包装主题
+            </label>
+            <select aria-label="推荐包装主题" disabled={disabled} value={pack.pack_code}
+              onChange={e => { setSelectedPackCode(e.target.value); setUsePack(true); }}>
+              {Object.values(catalog.packs).map((p) => (
+                <option key={p.pack_code} value={p.pack_code}>{p.name} · {p.category}</option>
+              ))}
+            </select>
+          </div>}
         </div>
       </section>
       <section>

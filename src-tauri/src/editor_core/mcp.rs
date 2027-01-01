@@ -148,6 +148,7 @@ pub fn mcp_tools_spec() -> Value {
                 "type": "object",
                 "properties": {
                     "project_path": { "type": "string" },
+                    "idempotency_key":{"type":"string"},"resolves_note_ids":{"type":"array","items":{"type":"string"}},
                     "expected_revision": { "type": "integer", "minimum": 1 },
                     "author": { "type": "string", "description": "操作来源标识，如 codex / workbuddy" },
                     "source": { "type": "string" },
@@ -170,6 +171,7 @@ pub fn mcp_tools_spec() -> Value {
                 "properties": {
                     "project_path": { "type": "string" },
                     "draft_id": { "type": "string" },
+                    "idempotency_key":{"type":"string"},"plan_digest":{"type":"string"},"turn_id":{"type":"string"},
                     "expected_revision": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["draft_id"],
@@ -527,6 +529,24 @@ pub fn mcp_tools_spec() -> Value {
                 "additionalProperties": false
             }
         },
+        ]).as_array().cloned().unwrap_or_default(),
+    );
+    tools.extend(
+        json!([
+        {
+            "name": "hm_qc_diff",
+            "description": "按预先声明的画面和声音区间对照两个封存版本。缺失的检查不能签收。",
+            "inputSchema":{"type":"object","required":["before","after","expect"],"properties":{
+                "project_path":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"},"expect":{"type":"object"}
+            },"additionalProperties":false}
+        },
+        {
+            "name":"hm_review_attachment",
+            "description":"读取用户在桌面明确授权给指定接收方的单次批注裁图。",
+            "inputSchema":{"type":"object","required":["note_id","recipient"],"properties":{
+                "note_id":{"type":"string"},"recipient":{"type":"string"}
+            },"additionalProperties":false}
+        },
         {
             "name": "hm_review_add",
             "description": "在当前工程时间轴或指定片段上创建一条结构化审片批注。",
@@ -538,6 +558,7 @@ pub fn mcp_tools_spec() -> Value {
                     "start_ms": { "type": "integer" },
                     "end_ms": { "type": "integer" },
                     "target_type": { "type": "string" },
+                    "region": {"type":"object"},
                     "target_id": { "type": "string" },
                     "category": { "type": "string" },
                     "comment": { "type": "string" },
@@ -708,6 +729,34 @@ pub fn mcp_tools_spec() -> Value {
     .cloned()
     .unwrap_or_default(),
     );
+    for (name,description) in [
+        ("hm_model_list","查询内置数据清单及授权状态，不触发下载或加载"),
+        ("hm_model_status","按 id 查询当前本地能力状态"),
+        ("hm_beat_query","读取原片、工程与成片时钟中的节拍和保护状态"),
+        ("hm_beat_evaluate","用人工标注独立评估节拍、重拍和实际落点"),
+        ("hm_template_inspect","核对模板动效首中尾、实际字体排版与遮挡"),
+        ("hm_series_inspect","读取或预演整剧规则，不改工程"),
+        ("hm_qc_joint","核实指定封存版本的八项联合质检和审片缺口"),
+        ("hm_words_list","查看实听、对齐、人工词时间和可定位的片段实例"),
+        ("hm_words_source","按 media_id 查询来源摘要及可标注时间范围"),
+        ("hm_layout_preview","只读预演已登记遮挡区的字幕避让位置"),
+    ] {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object",
+            "properties":{"project_path":{"type":"string"},"id":{"type":"string"},"media_id":{"type":"string"}},
+            "additionalProperties":false}}));
+    }
+    for (name,description) in [("hm_clip_freeze_frame","预演或确认定格"),("hm_clip_reverse","预演或确认倒放"),("hm_clip_cancel","取消正在执行的派生操作")]{
+        tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object",
+            "properties":{"project_path":{"type":"string"},"clip_id":{"type":"string"},"at_ms":{"type":"integer"},"duration_ms":{"type":"integer"},
+            "confirm":{"type":"boolean"},"plan":{"type":"string"},"expected_revision":{"type":"integer"}},"additionalProperties":false}}));
+    }
+    for (name,description) in [("hm_export_otio","Resolve OTIO"),("hm_export_fcpxml","Final Cut Pro FCPXML"),("hm_export_premiere_xml","Premiere FCP7 XML")] {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object",
+          "required":["expected_project_id","expected_revision","expected_write_seq"],
+          "properties":{"project_path":{"type":"string"},"expected_project_id":{"type":"string"},"expected_revision":{"type":"integer"},"expected_write_seq":{"type":"integer"},
+          "application_version":{"type":"string"},"production_fingerprint":{"type":"string"},"out_dir":{"type":"string"},"media_mode":{"enum":["copy","link"]},"overlay_mode":{"enum":["baked_alpha","skip"]},
+          "start_frame":{"type":"integer"},"burn_subtitles":{"type":"boolean"},"fcpxml_version":{"enum":["1.10","1.11"]},"version_id":{"type":"string"}},"additionalProperties":false}}));
+    }
     Value::Array(tools)
 }
 
@@ -725,6 +774,12 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_draft_propose" => Some("draft.propose"),
         "hm_draft_apply" => Some("draft.apply"),
         "hm_render_mp4" => Some("render.mp4"),
+        "hm_clip_reverse"=>Some("clip.reverse"),
+        "hm_clip_freeze_frame"=>Some("clip.freeze_frame"),
+        "hm_clip_cancel"=>Some("clip.cancel"),
+        "hm_export_otio"=>Some("export.otio"),
+        "hm_export_fcpxml"=>Some("export.fcpxml"),
+        "hm_export_premiere_xml"=>Some("export.premiere_xml"),
         "hm_export_jianying" => Some("export.jianying"),
         "hm_dub_status" => Some("dub.status"),
         "hm_audio_add" => Some("audio.add"),
@@ -745,7 +800,17 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_export_stems" => Some("export.stems"),
         "hm_export_clips_zip" => Some("export.clips_zip"),
         "hm_project_summary" => Some("project.summary"),
+        "hm_model_list"=>Some("model.list"),
+        "hm_model_status"=>Some("model.status"),
+        "hm_beat_query"=>Some("beat.query"),"hm_beat_evaluate"=>Some("beat.evaluate"),
+        "hm_template_inspect"=>Some("template.inspect"),"hm_series_inspect"=>Some("series.inspect"),
+        "hm_qc_joint"=>Some("qc.joint"),
+        "hm_words_list"=>Some("words.list"),
+        "hm_words_source"=>Some("words.source"),
+        "hm_layout_preview"=>Some("layout.preview"),
         "hm_review_list" => Some("review.list"),
+        "hm_review_attachment" => Some("review.attachment"),
+        "hm_qc_diff" => Some("qc.diff_regression"),
         "hm_review_add" => Some("review.add"),
         "hm_music_plan" => Some("music.plan"),
         "hm_music_arrange" => Some("music.arrange"),
@@ -917,7 +982,16 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 43);
+        assert_eq!(tools.len(), 61);
+        let names:std::collections::BTreeSet<_>=tools.iter().map(|v|v["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(),tools.len());
+        for name in names{assert!(tool_to_rpc_method(name).is_some(),"缺少工具分派 {name}");}
+        for (name,method) in [("hm_export_otio","export.otio"),("hm_export_fcpxml","export.fcpxml"),
+            ("hm_export_premiere_xml","export.premiere_xml"),("hm_clip_freeze_frame","clip.freeze_frame"),
+            ("hm_clip_reverse","clip.reverse"),("hm_clip_cancel","clip.cancel")]{
+            assert!(tools.iter().any(|v|v["name"]==name));
+            assert_eq!(tool_to_rpc_method(name),Some(method));
+        }
         assert!(tools.iter().any(|t| t["name"] == "hm_audio_mix"));
         assert!(tools.iter().any(|t| t["name"] == "hm_library_search"));
         assert!(tools.iter().any(|t| t["name"] == "hm_library_audition"));

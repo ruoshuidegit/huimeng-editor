@@ -434,6 +434,7 @@ pub fn run() {
             editor_bridge::editor_smart_polish,
             editor_bridge::editor_preview_polish,
             editor_bridge::editor_preview_audio,
+            editor_bridge::editor_preview_dubs,
             editor_bridge::editor_extract_frames,
             editor_bridge::editor_import_srt,
             editor_bridge::editor_auto_subtitles,
@@ -523,6 +524,7 @@ pub fn run() {
             editor_bridge::editor_reveal_path,
             editor_bridge::editor_install_agent_skill,
             editor_bridge::editor_bridge_status,
+            editor_bridge::editor_agent_status,
             editor_bridge::editor_set_agent_bridge,
             editor_bridge::editor_get_live_pointer,
             editor_bridge::editor_clear_stale_job,
@@ -543,6 +545,8 @@ pub fn run() {
             editor_bridge::editor_cloud_preview_sound,
             editor_bridge::editor_cloud_import_sound,
             editor_bridge::editor_cloud_sync_episode,
+            editor_bridge::editor_workspace_action,
+            editor_bridge::editor_model_action,
             editor_bridge::editor_open_platform_website
         ])
         .menu(move |app| menu::build(app, locale))

@@ -28,6 +28,7 @@ use super::rpc::{
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DESKTOP_CAPABILITIES: &[&str] = &[
+    "editorial_v1","sound_style_v1","nle_interchange_v1","picture_ops_v1","agent_status_v1",
     "cloud_pull",
     "smart_polish",
     "script_analyze",
@@ -39,8 +40,13 @@ pub const DESKTOP_CAPABILITIES: &[&str] = &[
     "qc_sync",
     "live_pointer",
     "review_notes",
+    "review_workspace_v1",
     "atomic_project_guard",
     "overlay_edit",
+    "delivery_receipt_v1",
+    "model_hub_v1",
+    "timed_evidence_v1",
+    "pull_source_guard_v1",
 ];
 const MAX_BACKGROUND_JOBS: usize = 64;
 
@@ -91,6 +97,8 @@ struct BridgeMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundJobRecord {
+    #[serde(skip)]
+    journal:Option<(PathBuf,String)>,
     pub job_id: String,
     pub method: String,
     pub status: String, // "running" | "succeeded" | "failed" | "conflict"
@@ -118,7 +126,12 @@ struct MediaHandleMap {
     by_handle: HashMap<String, PathBuf>,
 }
 
+type ModelRequest=Arc<dyn Fn(String,Value)->Result<Value,EditorError>+Send+Sync>;
+type ReviewConfirm=Arc<dyn Fn(String)->bool+Send+Sync>;
 pub struct LocalServerHandle {
+    recent:Mutex<Vec<(&'static str,bool)>>,
+    review_confirm:Mutex<Option<ReviewConfirm>>,
+    model_request:Mutex<Option<ModelRequest>>,
     pub port: u16,
     pub media_token: String,
     rpc_enabled: Arc<AtomicBool>,
@@ -224,6 +237,14 @@ impl LocalServerHandle {
         }
     }
 
+    pub(crate) fn set_review_confirm(&self,cb:ReviewConfirm){*self.review_confirm.lock().unwrap()=Some(cb);}
+    pub(crate) fn confirm_review(&self,details:String)->bool{
+        let cb=self.review_confirm.lock().unwrap().clone();
+        cb.is_some_and(|verify|verify(details))
+    }
+    pub(crate) fn set_model_request(&self,cb:ModelRequest){
+        *self.model_request.lock().unwrap()=Some(cb);
+    }
     pub fn set_wake_editor(&self, cb: WakeEditorCallback) {
         if let Ok(mut guard) = self.on_wake_editor.lock() {
             *guard = Some(cb);
@@ -249,6 +270,23 @@ impl LocalServerHandle {
             if let Some(cb) = guard.as_ref() {
                 cb();
             }
+        }
+    }
+
+    pub(crate) fn publish_render_status(&self, path: &Path, project: &ProjectFile, receipt: &super::delivery::DeliveryReceipt) {
+        let verified=super::delivery::inspect_at(project,path);
+        let (phase, audit_status) = super::delivery::live_state(verified["status"].as_str().unwrap_or("pending"));
+        let result = live::publish_live_version(path, &project.project_id, LiveVersionEntry {
+            version_id: receipt.artifact_id.clone(),
+            label: "最新导出".into(),
+            revision: project.revision,
+            kind: receipt.kind.clone(),
+            created_at: now_iso(),
+            preview_path: Some(receipt.output_path.clone()),
+        }, phase, audit_status, None, false);
+        match result {
+            Ok(ptr) => self.emit_live_pointer(&ptr),
+            Err(e) => eprintln!("写入成片进度失败: {}", e.message),
         }
     }
 
@@ -288,7 +326,28 @@ impl LocalServerHandle {
         }
     }
 
+    pub fn agents(&self)->Value{
+        let bridge=self.is_bridge_enabled()&&self.active_token_string().is_some();
+        let (_,uid,origin)=self.bridge_meta_snapshot();
+        let active=self.state.lock().unwrap();
+        let operable=bridge && active.project_path.as_ref().is_some_and(|path| path.is_file()) && active.project.as_ref().is_some_and(|p|{
+            super::workspace::editable(p).is_ok() && p.cloud_binding.as_ref().is_none_or(|b|
+              origin.as_ref().is_some_and(|s|super::cloud::is_same_origin(s,&b.base_url)) && uid.is_some() && !b.episode_ids.is_empty() &&
+              b.episode_ids.iter().all(|ep|p.workspace.episodes.get(&ep.to_string()).is_some_and(|v|v["account"].as_i64()==uid)))
+        });
+        drop(active);
+        let recent=self.recent.lock().unwrap().clone();
+        json!({"hosts":dirs::home_dir().map(|home|super::agent_status::hosts(&home,Path::new("/Applications"))),
+            "bridge":bridge,"operable":operable,"recent":recent})
+    }
+    pub(super) fn record_agent(&self,method:&str,ok:bool){
+        let Some(label)=super::agent_status::label(method) else{return};
+        let mut log=self.recent.lock().unwrap();
+        if self.is_bridge_enabled(){log.insert(0,(label,ok));log.truncate(5);}
+    }
     pub fn update_bridge_identity(&self, account_uid: Option<i64>, site_origin: Option<String>) {
+        let (_,old_uid,old_origin)=self.bridge_meta_snapshot();
+        if self.is_bridge_enabled() && (old_uid!=account_uid || old_origin!=site_origin){self.disable_bridge();}
         if let Ok(mut g) = self.bridge_meta.write() {
             g.account_uid = account_uid;
             g.site_origin = site_origin.clone();
@@ -304,6 +363,7 @@ impl LocalServerHandle {
         account_uid: Option<i64>,
         site_origin: Option<String>,
     ) -> Result<SessionInfo, EditorError> {
+        self.recent.lock().unwrap().clear();
         let fresh_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
         {
@@ -339,7 +399,9 @@ impl LocalServerHandle {
     }
 
     pub fn disable_bridge(&self) {
+        super::review::revoke_all();
         self.rpc_enabled.store(false, Ordering::Release);
+        self.recent.lock().unwrap().clear();
         if let Ok(mut tok) = self.active_token.write() {
             if let Some(ref mut s) = *tok {
                 s.clear();
@@ -364,6 +426,7 @@ impl LocalServerHandle {
     /// 使 CLI 在桌面端未运行时准确识别为 `DESKTOP_NOT_RUNNING` 而非误报 `BRIDGE_DISABLED`。
     pub fn shutdown_bridge(&self) {
         self.rpc_enabled.store(false, Ordering::Release);
+        self.recent.lock().unwrap().clear();
         if let Ok(mut tok) = self.active_token.write() {
             if let Some(ref mut s) = *tok {
                 s.clear();
@@ -385,6 +448,7 @@ impl LocalServerHandle {
         account_uid: Option<i64>,
         site_origin: Option<String>,
     ) -> String {
+        self.recent.lock().unwrap().clear();
         let fresh_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
         {
@@ -426,11 +490,17 @@ impl LocalServerHandle {
     pub fn set_active_project(&self, project_path: PathBuf, project: ProjectFile) {
         {
             let mut guard = self.state.lock().unwrap();
+            if guard.project_path.as_ref()!=Some(&project_path)||guard.project.as_ref().is_none_or(|p|p.project_id!=project.project_id){super::review::revoke_all();self.recent.lock().unwrap().clear();}
             guard.project_path = Some(project_path.clone());
             guard.project = Some(project.clone());
         }
         self.sync_session_file_if_enabled();
         (self.on_change)(Some(&project_path), Some(&project));
+        if project.last_delivery.is_some() {
+            if let Some(ptr) = live::checked_pointer(&project_path, &project) {
+                self.emit_live_pointer(&ptr);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> (Option<PathBuf>, Option<ProjectFile>) {
@@ -441,9 +511,19 @@ impl LocalServerHandle {
     pub fn notify_change(&self) {
         let (path, proj) = self.snapshot();
         (self.on_change)(path.as_deref(), proj.as_ref());
+        // 新增批注不会推进 revision，但会令原签收失效。同步撤下旧版通过标记。
+        if let (Some(path), Some(p)) = (path.as_deref(), proj.as_ref()) {
+            if live::read_live_pointer(path).is_some_and(|ptr| ptr.audit_status == LiveAuditStatus::Passed) {
+                if let Some(ptr)=live::checked_pointer(path,p) {
+                    self.emit_live_pointer(&ptr);
+                }
+            }
+        }
     }
 
     pub fn clear_active_project(&self) {
+        self.recent.lock().unwrap().clear();
+        super::review::revoke_all();
         {
             let mut guard = self.state.lock().unwrap();
             guard.project_path = None;
@@ -567,7 +647,7 @@ fn paths_match(actual: &Path, expected_raw: &str) -> bool {
 }
 
 /// 在持有 `server.state` 锁期间原子核验当前活动工程、路径、版本、云绑定与画幅尺寸。
-fn validate_project_guard(
+pub(super) fn validate_project_guard(
     project: &ProjectFile,
     project_path: &Path,
     params: &Value,
@@ -597,6 +677,9 @@ fn validate_project_guard(
                 "桌面端活动工程路径已变化，请重新核对工程后再操作",
             ));
         }
+    }
+    if params["expected_write_seq"].as_u64().is_some_and(|seq|seq!=project.write_seq.get()){
+        return Err(super::workspace::conflict())
     }
     if let Some(exp_rev) = params["expected_revision"].as_u64() {
         if exp_rev != project.revision {
@@ -826,6 +909,9 @@ fn start_local_server_with_options(
     }
 
     let handle = Arc::new(LocalServerHandle {
+        model_request:Mutex::new(None),
+        recent:Mutex::new(Vec::new()),
+        review_confirm:Mutex::new(None),
         port,
         media_token,
         rpc_enabled: Arc::new(AtomicBool::new(rpc_enabled)),
@@ -1264,8 +1350,9 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &Arc<LocalServerHandl
     }
 
     if path == "/api/live" && http_method == "GET" {
-        let (proj_path, _) = server.snapshot();
-        let ptr = proj_path.as_deref().and_then(live::read_live_pointer);
+        let (proj_path, project) = server.snapshot();
+        let ptr = proj_path.as_deref().zip(project.as_ref())
+            .and_then(|(p, project)| live::checked_pointer(p, project));
         return write_json_response(stream, 200, &json!({ "live_pointer": ptr }), cors_origin);
     }
 
@@ -1311,7 +1398,9 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &Arc<LocalServerHandl
         let rpc_method = req_json["method"].as_str().unwrap_or("");
         let params = &req_json["params"];
 
-        match dispatch_live_rpc(server, rpc_method, params) {
+        let outcome=dispatch_live_rpc(server, rpc_method, params);
+        if expected_token==server.active_token_string(){server.record_agent(rpc_method,outcome.is_ok());}
+        match outcome {
             Ok(val) => return write_json_response(stream, 200, &val, cors_origin),
             Err(err) => return write_json_response(stream, err.status, &err.to_json_value(), cors_origin),
         }
@@ -1325,11 +1414,142 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &Arc<LocalServerHandl
     )
 }
 
-fn dispatch_live_rpc(
+/// 只把本次音画证据合入仍然匹配的产物，保留审片过程中新增的批注。
+pub(crate) fn commit_sync(
+    server: &LocalServerHandle,
+    path: &Path,
+    base: &ProjectFile,
+    report: &super::av_sync::SyncReport,
+    job: Option<&str>,
+) -> Result<(), EditorError> {
+    let target = Path::new(&report.video_path);
+    let verified = super::delivery::for_file(base, target);
+    let mut updated = verified.clone();
+    if let Some(r) = &mut updated {
+        r.record_sync(path, report)?;
+    }
+    let mut guard = server.state.lock().unwrap();
+    let changed = || {
+        EditorError::new(
+            "PROJECT_CHANGED",
+            409,
+            "质检期间工程或成片已更新，请重新核对",
+        )
+    };
+    if guard.project_path.as_deref() != Some(path) {
+        return Err(changed());
+    }
+    let current = guard.project.as_ref().ok_or_else(changed)?;
+    if current.project_id != base.project_id
+        || current.revision != base.revision
+        || current.last_delivery != base.last_delivery
+        || super::av_sync::timeline_key(current)? != super::av_sync::timeline_key(base)?
+    {
+        return Err(changed());
+    }
+    let (phase, status) = updated
+        .as_ref()
+        .map(|r| r.live_state())
+        .unwrap_or((LivePhase::ReviewReady, LiveAuditStatus::IssuesFound));
+    if updated.is_some() {
+        let mut next = current.clone();
+        next.last_delivery = updated;
+        save_project_atomic(path, &next)?;
+        guard.project = Some(next);
+    }
+    drop(guard);
+    if verified.is_some() {
+        server.notify_change();
+    }
+    if job.is_some() || verified.is_some() {
+        let ptr = live::update_live_progress(
+            path,
+            &base.project_id,
+            base.revision,
+            LiveProgressUpdate {
+                delivery_artifact_id: verified.as_ref().map(|r| r.artifact_id.as_str()),
+                phase: Some(phase),
+                audit_status: Some(status),
+                job_id: job,
+                label: None,
+                stage: None,
+                progress_pct: None,
+                owner_pid: None,
+                clear_job: job.is_some(),
+                focus_hint: None,
+            },
+        )?;
+        server.emit_live_pointer(&ptr);
+    }
+    Ok(())
+}
+
+/// 同步 CLI 和后台作业走相同的活动工程、会话及回执复核。
+fn check_live_delivery(
+    server: &LocalServerHandle,
+    path: &Path,
+    base: &ProjectFile,
+    params: &Value,
+    job: Option<&str>,
+    session: &str,
+) -> Result<Value, EditorError> {
+    let video = Path::new(super::media_index::required(params, "video_path")?);
+    let check = || {
+        if !server.is_bridge_enabled() || server.bridge_meta_snapshot().0 != session {
+            return Err(super::workspace::conflict());
+        }
+        let guard = server
+            .state
+            .lock()
+            .map_err(|_| super::workspace::conflict())?;
+        let p = guard
+            .project
+            .as_ref()
+            .ok_or_else(super::workspace::conflict)?;
+        if guard.project_path.as_deref() != Some(path) || p.project_id != base.project_id {
+            return Err(EditorError::new(
+                "ACTIVE_PROJECT_MISMATCH",
+                409,
+                "质检期间桌面端活动工程已切换，已取消回写",
+            ));
+        }
+        if p.revision != base.revision {
+            return Err(EditorError::revision_conflict(base.revision, p.revision));
+        }
+        if p.last_delivery != base.last_delivery {
+            return Err(super::workspace::conflict());
+        }
+        Ok(())
+    };
+    check()?;
+    let report = super::av_sync::run(
+        Some(base),
+        Some(path),
+        video,
+        None,
+        params["apply"] == true,
+        &check,
+    )?;
+    check()?;
+    let data =
+        serde_json::to_value(&report).map_err(|_| EditorError::io_error("无法读取同步检测结果"))?;
+    commit_sync(server, path, base, &report, job)?;
+    Ok(data)
+}
+
+pub(super) fn dispatch_live_rpc(
     server: &Arc<LocalServerHandle>,
     method: &str,
     params: &Value,
 ) -> Result<Value, EditorError> {
+    if matches!(method,"model.list"|"model.status"){return super::model_hub::query(method,params)}
+    if matches!(method,"model.download"|"model.install"|"model.cancel"|"model.enable"|"model.remove"){
+        let request=server.model_request.lock().unwrap().clone().ok_or_else(||EditorError::new("MODEL_AUTHORIZATION_REQUIRED",403,"模型操作需桌面用户确认"))?;
+        return request(method.into(),params.clone())
+    }
+    if method=="layout.evaluate"{return super::hard_sub_detect::evaluate(params)}
+    if method=="alignment.evaluate"{return super::speech_timing::evaluate(params)}
+    if method=="agent.status"{return Ok(server.agents())}
     if method == "doctor" {
         let report = build_doctor_report(Some(server.port));
         let mut val = serde_json::to_value(report)
@@ -1359,6 +1579,11 @@ fn dispatch_live_rpc(
         server.wake_editor_window();
         return Ok(json!({ "opened": true }));
     }
+    // 外部进度通知不能代替本机对具体产物的核验。
+    if matches!(method, "live.progress" | "live.publish")
+        && (params["audit_status"] == "passed" || params["phase"] == "finalized") {
+        return Err(EditorError::invalid_input("请对当前成片执行实际核验"));
+    }
     if method == "live.progress" {
         let (p, pr) = {
             let guard = server.state.lock().unwrap();
@@ -1387,6 +1612,7 @@ fn dispatch_live_rpc(
             &pr.project_id,
             pr.revision,
             LiveProgressUpdate {
+                delivery_artifact_id: None,
                 phase,
                 audit_status,
                 job_id: params["job_id"].as_str(),
@@ -1467,9 +1693,27 @@ fn dispatch_live_rpc(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| EditorError::invalid_input("缺少必填参数: job_id"))?;
-        let guard = server.jobs.lock().unwrap();
-        let Some(rec) = guard.get(job_id) else {
-            return Err(EditorError::not_found(format!("未找到后台作业: {job_id}")));
+        let cached=server.jobs.lock().unwrap().get(job_id).cloned();
+        let rec=if cached.as_ref().is_some_and(|v|v.journal.is_none()){
+            cached.unwrap()
+        }else{
+            let state=server.state.lock().unwrap();
+            let journal=job_journal(state.project_path.as_deref().ok_or_else(super::workspace::conflict)?,
+                state.project.as_ref().ok_or_else(super::workspace::conflict)?,job_id)?;
+            drop(state);
+            if let Some(rec)=cached{
+                if rec.journal.as_ref()!=Some(&journal){return Err(super::workspace::conflict())}
+                rec
+            }else{
+                if !journal.0.is_file(){return Err(EditorError::not_found("未找到当前工程的作业"))}
+                let (owner,mut rec):(String,BackgroundJobRecord)=super::workspace::read(&journal.0)?;
+                if owner!=journal.1||rec.job_id!=job_id{return Err(super::workspace::conflict())}
+                if rec.status=="running"{
+                    rec.status="interrupted".into();
+                    rec.error=Some(json!({"code":"JOB_INTERRUPTED","message":"进程中断，结果待核实，不会自动重发"}));
+                }
+                rec
+            }
         };
         return serde_json::to_value(rec)
             .map_err(|e| EditorError::io_error(format!("序列化作业状态失败: {e}")));
@@ -1503,6 +1747,7 @@ fn dispatch_live_rpc(
     ) {
         return super::rpc::execute_headless(method, params, None);
     }
+    if method=="library.tags"{return super::library_tags::handle(&editor_data_root()?,params)}
     if method == "project.list" {
         let items = super::projects::list_projects();
         return serde_json::to_value(items)
@@ -1530,10 +1775,7 @@ fn dispatch_live_rpc(
                 .as_ref()
                 .is_some_and(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == c_tgt);
             if matches_active {
-                if let Some(active_proj) = &mut guard.project {
-                    active_proj.name = summary.name.clone();
-                    active_proj.updated_at = summary.updated_at.clone();
-                }
+                guard.project = Some(load_project(&target_path)?);
             }
         }
         server.notify_change();
@@ -1655,8 +1897,8 @@ fn dispatch_live_rpc(
         let target_path = PathBuf::from(proj_raw);
         let mut proj = load_project(&target_path)?;
         if let Ok(tools) = resolve_ffmpeg_tools() {
-            if ensure_preview_assets(&tools, &mut proj, &project_work_dir(&target_path)) {
-                let _ = save_project_atomic(&target_path, &proj);
+            if proj.schema_version==super::model::SCHEMA_VERSION && ensure_preview_assets(&tools, &mut proj, &project_work_dir(&target_path)) {
+                save_project_atomic(&target_path, &proj)?;
             }
         }
         server.set_active_project(target_path.clone(), proj.clone());
@@ -1708,19 +1950,88 @@ fn dispatch_live_rpc(
     let Some(mut project) = guard.project.clone() else {
         return Err(EditorError::not_found("当前未加载有效工程"));
     };
-    validate_project_guard(&project, &proj_path, params)?;
+    let mut guard_params=params.clone();
+    if matches!(method,"draft.propose"|"draft.apply"|"review.add") && params["idempotency_key"].as_str().is_some_and(|k|project.workspace.requests.contains_key(k)){
+        guard_params.as_object_mut().unwrap().remove("expected_revision");
+        guard_params.as_object_mut().unwrap().remove("expected_write_seq");
+    }
+    validate_project_guard(&project, &proj_path, &guard_params)?;
 
-    let result = execute_on_loaded_project(method, params, &mut project, &proj_path)?;
+    if matches!(method,"qc.check"|"sync.check"){
+        drop(guard);
+        return check_live_delivery(server,&proj_path,&project,params,None,&server.bridge_meta_snapshot().0)
+    }
+
+    // 文件复核可能读取大文件，使用快照并在返回前复核活动工程。
+    if matches!(method, "audio.compare"|"beat.evaluate"|"beat.query"|"template.inspect"|"series.inspect"|"dialogue.compare" | "candidate.rank" | "qc.joint" | "qc.benchmark" | "project.summary" | "project.inspect" | "version.list" | "media.query" | "media.inventory" | "analysis.request" | "trace.output" | "cut.evaluate" | "observation.record" | "qc.diff_regression" | "review.attachment" | "project.upgrade" | "project.portable" | "queue.submit" | "queue.resume" | "queue.cancel" | "queue.status") {
+        drop(guard);
+        let result=if method.starts_with("queue."){
+            super::queue::start(method,params,&project,&proj_path,Some(server))?
+        }else{execute_on_loaded_project(method, params, &mut project, &proj_path)?};
+        let state = server.state.lock().unwrap();
+        if state.project_path.as_ref() != Some(&proj_path) ||
+            state.project.as_ref().is_none_or(|cur| cur.project_id != project.project_id ||
+                cur.revision != project.revision || cur.last_delivery != project.last_delivery||cur.write_seq.get()!=project.write_seq.get()) {
+            return Err(EditorError::new("PROJECT_CHANGED", 409, "复核期间活动工程已变化，请重新读取"));
+        }
+        return Ok(result);
+    }
+    if method=="project.recover"{
+        let result=super::workspace::recover(&proj_path)?;
+        guard.project=Some(load_project(&proj_path)?);drop(guard);server.notify_change();return Ok(result)
+    }
+    let base_session=server.bridge_meta_snapshot().0;
+    let prior_delivery = project.last_delivery.clone();
+    let render=matches!(method,"render.mp4"|"render.post_finish");
+    let slow=render||matches!(method,"library.tags"|"beat.record"|"beat.detect"|"audio.denoise"|"template.apply"|"series.plan"|"qc.handoff"|"qc.accept"|"qc.record"|"timeline.plan"|"candidate.attach"|"candidate.replace"|"polish.select"|"dialogue.reaction"|"transcript.record"|"transcript.activate"|"words.source"|"words.list"|"anchor.set"|"layout.record"|"layout.apply"|"layout.preview"|"version.seal"|"review.verify"|"media.relink"|"cloud.sync_apply"|"export.stems"|"export.clips_zip"|"export.jianying"|"export.otio"|"export.fcpxml"|"export.premiere_xml"|"clip.reverse"|"clip.freeze_frame")
+        || (matches!(method,"review.add"|"review.update")&&params["region"].is_object());
+    let result=if slow {
+        // 同步 RPC 与后台任务使用相同的快照边界。解码、查找和复制期间允许继续写批注。
+        drop(guard);
+        let data=execute_on_loaded_project(method,params,&mut project,&proj_path)?;
+        guard=server.state.lock().unwrap();
+        let active=guard.project.as_ref().ok_or_else(super::workspace::conflict)?;
+        if guard.project_path.as_ref()!=Some(&proj_path)||active.project_id!=project.project_id{
+            return Err(super::workspace::conflict())
+        }
+        if (super::nle_export::kind(method).is_some()||matches!(method,"clip.reverse"|"clip.freeze_frame"))&&
+            (!server.is_bridge_enabled()||server.bridge_meta_snapshot().0!=base_session){return Err(super::workspace::conflict())}
+        if render{
+            if active.last_delivery!=prior_delivery{return Err(super::workspace::conflict())}
+            project=super::workspace::merge_render(active,project)?;
+        }else if active.write_seq.get()!=project.write_seq.get(){return Err(super::workspace::conflict())}
+        data
+    }else{
+        execute_on_loaded_project(method, params, &mut project, &proj_path)?
+    };
     if !should_skip_save(method, params) {
         save_project_atomic(&proj_path, &project)?;
         guard.project = Some(project.clone());
         drop(guard);
         (server.on_change)(Some(&proj_path), Some(&project));
+        if project.last_delivery != prior_delivery || matches!(method,"qc.accept"|"qc.record") {
+            if let Some(receipt) = &project.last_delivery {
+                server.publish_render_status(&proj_path, &project, receipt);
+            }
+        }
     }
     Ok(result)
 }
 
-fn store_job_record(server: &LocalServerHandle, record: BackgroundJobRecord) {
+// 内存只缓存活跃作业。重新连接只读原记录，不恢复执行器、不重发请求。
+fn job_journal(path:&Path,p:&ProjectFile,id:&str)->Result<(PathBuf,String),EditorError>{
+    let account=super::cloud::current_desktop_session_summary().map(|a|(a.base_url,a.user_id));
+    let key=super::workspace::digest(&(&p.project_id,&p.cloud_binding,account))?;
+    let dir=super::workspace::root(path).join("jobs");
+    super::workspace::dir(&dir)?;
+    Ok((dir.join(format!("{}.json",super::workspace::checked_id(id)?)),key))
+}
+fn save_job(record:&BackgroundJobRecord)->Result<(),EditorError>{
+    if let Some((file,owner))=&record.journal{super::workspace::write(file,&(owner,record))?}
+    Ok(())
+}
+fn store_job_record(server: &LocalServerHandle, record: BackgroundJobRecord)->Result<(),EditorError> {
+    save_job(&record)?;
     let mut guard = server.jobs.lock().unwrap();
     if guard.len() >= MAX_BACKGROUND_JOBS && !guard.contains_key(&record.job_id) {
         if let Some(oldest_key) = guard
@@ -1733,6 +2044,7 @@ fn store_job_record(server: &LocalServerHandle, record: BackgroundJobRecord) {
         }
     }
     guard.insert(record.job_id.clone(), record);
+    Ok(())
 }
 
 fn finish_job_record(
@@ -1748,6 +2060,10 @@ fn finish_job_record(
         rec.result = result;
         rec.error = error;
         rec.updated_at = now_iso();
+        if save_job(rec).is_err(){
+            rec.status="conflict".into();
+            rec.error=Some(json!({"code":"JOB_RECEIPT_WRITE_FAILED","message":"工作已结束，无法保存回执，请先核对工程和产物"}));
+        }
     }
 }
 
@@ -1755,6 +2071,7 @@ fn start_background_job(
     server: &Arc<LocalServerHandle>,
     params: &Value,
 ) -> Result<Value, EditorError> {
+    let session_before_check=server.bridge_meta_snapshot().0;
     let job_method = params["method"]
         .as_str()
         .map(str::trim)
@@ -1767,6 +2084,10 @@ fn start_background_job(
         json!({})
     };
 
+    super::rpc::validate_export_format(&job_method, &job_params)?;
+    if super::nle_export::kind(&job_method).is_some() && !server.is_bridge_enabled(){
+        return Err(EditorError::new("BRIDGE_DISABLED",403,"本机联动已关闭，请重新开启"))
+    }
     match job_method.as_str() {
         "polish.analyze" | "script.analyze" => {
             super::entitlement::require_commercial_feature("ai_cloud_polish")?;
@@ -1774,7 +2095,7 @@ fn start_background_job(
         "render.post_finish" => {
             super::entitlement::require_commercial_feature("export_clean_mp4")?;
         }
-        "export.jianying" => {
+        "export.jianying"|"export.otio"|"export.fcpxml"|"export.premiere_xml" => {
             super::entitlement::require_commercial_feature("export_jianying")?;
         }
         "cloud.pull" | "cloud.sync" | "render.mp4" | "score.separate_local" | "qc.check" | "sync.check" => {}
@@ -1785,41 +2106,43 @@ fn start_background_job(
         }
     }
 
+    if job_method=="polish.analyze"{
+        let strategy:super::speed_policy::SpeedStrategy=serde_json::from_value(job_params.get("strategy").cloned().unwrap_or_else(||json!({}))).map_err(|_|EditorError::invalid_input("请核对精剪参数"))?;
+        strategy.validate()?;
+    }
     let job_id = format!("job_{}", Uuid::new_v4().simple());
     let now = now_iso();
 
     // 独立异步拉片作业无需先打开工程，通过注入的 Tokio Handle 执行。
     if job_method == "cloud.pull" {
+        let req_project_id = job_params["project_id"].as_i64().filter(|v| *v > 0)
+            .ok_or_else(|| EditorError::invalid_input("需要有效的 project_id"))?;
+        let project_title = job_params["project_title"].as_str().unwrap_or("未命名短剧").to_string();
+        let episode_id = job_params.get("episode_id").map(|v| v.as_i64().filter(|id| *id > 0)
+            .ok_or_else(|| EditorError::invalid_input("需要有效的 episode_id"))).transpose()?;
+        let scope = match job_params.get("clip_scope") {
+            None => super::cloud::ClipScope::PreferSelected,
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| EditorError::invalid_input("选片范围仅支持 selected 或 prefer_selected"))?,
+        };
+        let focus = job_params["focus"].as_bool().unwrap_or(true);
+        let expected_delivery_fingerprint = job_params.get("delivery_fingerprint")
+            .map(|v| v.as_str().map(str::trim).filter(|fp| !fp.is_empty() && episode_id.is_some())
+                .map(str::to_string).ok_or_else(|| EditorError::invalid_input("请指定分集和有效的选片指纹")))
+            .transpose()?;
         let rt = server
             .async_handle
             .lock()
             .ok()
             .and_then(|g| g.clone())
             .ok_or_else(|| EditorError::io_error("当前运行时未绑定异步执行器，无法发起云端拉片"))?;
-        let req_project_id = job_params["project_id"]
-            .as_i64()
-            .ok_or_else(|| EditorError::invalid_input("缺少必填整数参数: project_id"))?;
-        let project_title = job_params["project_title"]
-            .as_str()
-            .unwrap_or("未命名短剧")
-            .to_string();
-        let episode_id = job_params["episode_id"].as_i64();
-        let scope: super::cloud::ClipScope = job_params["clip_scope"]
-            .as_str()
-            .and_then(|s| serde_json::from_value(json!(s)).ok())
-            .unwrap_or(super::cloud::ClipScope::PreferSelected);
-        let focus = job_params["focus"].as_bool().unwrap_or(true);
-        let fallback_fp = job_params["delivery_fingerprint"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
         if focus {
             server.wake_editor_window();
         }
         store_job_record(
             server,
             BackgroundJobRecord {
+                journal:None,
                 job_id: job_id.clone(),
                 method: job_method.clone(),
                 status: "running".into(),
@@ -1829,7 +2152,7 @@ fn start_background_job(
                 started_at: now.clone(),
                 updated_at: now,
             },
-        );
+        )?;
         let srv = Arc::clone(server);
         let jid = job_id.clone();
         rt.spawn(async move {
@@ -1856,6 +2179,7 @@ fn start_background_job(
             let cancel_flag = Arc::new(AtomicBool::new(false));
             match super::cloud::cloud_pull_episodes(
                 super::cloud::CloudPullRequest {
+                    expected_delivery_fingerprint,
                     project_id: req_project_id,
                     project_title,
                     episodes,
@@ -1868,17 +2192,9 @@ fn start_background_job(
             )
             .await
             {
-                Ok(mut outcome) => {
+                Ok(outcome) => {
                     let path = PathBuf::from(&outcome.opened_project_path);
-                    if let (Some(fp), Some(ref mut binding)) =
-                        (fallback_fp, outcome.opened_project.cloud_binding.as_mut())
-                    {
-                        if binding.delivery_fingerprint.is_none() {
-                            binding.delivery_fingerprint = Some(fp);
-                            let _ = save_project_atomic(&path, &outcome.opened_project);
-                        }
-                    }
-                    srv.set_active_project(path.clone(), outcome.opened_project.clone());
+                    if focus {srv.set_active_project(path.clone(), outcome.opened_project.clone());}
                     if let Ok(ptr) = live::publish_live_version(
                         &path,
                         &outcome.opened_project.project_id,
@@ -1946,6 +2262,7 @@ fn start_background_job(
         store_job_record(
             server,
             BackgroundJobRecord {
+                journal:None,
                 job_id: job_id.clone(),
                 method: job_method.clone(),
                 status: "running".into(),
@@ -1955,12 +2272,13 @@ fn start_background_job(
                 started_at: now.clone(),
                 updated_at: now,
             },
-        );
+        )?;
         if let Ok(ptr) = live::update_live_progress(
             &base_path,
             &proj_id,
             base_revision,
             LiveProgressUpdate {
+                delivery_artifact_id: None,
                 phase: Some(LivePhase::Preparing),
                 audit_status: Some(LiveAuditStatus::Auditing),
                 job_id: Some(&job_id),
@@ -1988,7 +2306,7 @@ fn start_background_job(
             .await
             {
                 Ok(outcome) => {
-                    let mut guard = srv.state.lock().unwrap();
+                    let guard = srv.state.lock().unwrap();
                     let same_proj = guard.project_path.as_deref() == Some(base_path.as_path());
                     let same_id = guard
                         .project
@@ -2002,7 +2320,7 @@ fn start_background_job(
                             409,
                             "同步期间桌面端活动工程已切换，已取消回写",
                         );
-                        if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
+                        if let Ok(Some(ptr)) = live::clear_job_if_current(&base_path, &jid) {
                             srv.emit_live_pointer(&ptr);
                         }
                         finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
@@ -2011,57 +2329,23 @@ fn start_background_job(
                     if cur_rev != base_revision {
                         drop(guard);
                         let err = EditorError::revision_conflict(base_revision, cur_rev);
-                        if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
+                        if let Ok(Some(ptr)) = live::clear_job_if_current(&base_path, &jid) {
                             srv.emit_live_pointer(&ptr);
                         }
                         finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
                         return;
                     }
-                    if let Err(err) = save_project_atomic(&base_path, &outcome.project) {
-                        drop(guard);
-                        if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
-                            srv.emit_live_pointer(&ptr);
-                        }
-                        finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
-                        return;
-                    }
-                    guard.project = Some(outcome.project.clone());
+                    let base=guard.project.clone().unwrap();
                     drop(guard);
-                    (srv.on_change)(Some(&base_path), Some(&outcome.project));
-                    if let Ok(ptr) = live::publish_live_version(
-                        &base_path,
-                        &outcome.project.project_id,
-                        LiveVersionEntry {
-                            version_id: format!("rev_{}", outcome.project.revision),
-                            label: "云端同步更新".into(),
-                            revision: outcome.project.revision,
-                            kind: "cloud_sync".into(),
-                            created_at: now_iso(),
-                            preview_path: None,
-                        },
-                        LivePhase::ReviewReady,
-                        LiveAuditStatus::Passed,
-                        None,
-                        true,
-                    ) {
-                        srv.emit_live_pointer(&ptr);
+                    let result=super::sync_preview::save(&base_path,&base,&outcome.project);
+                    if let Ok(Some(ptr))=live::clear_job_if_current(&base_path,&jid){srv.emit_live_pointer(&ptr);}
+                    match result {
+                        Ok(preview)=>finish_job_record(&srv,&jid,"succeeded",Some(preview),None),
+                        Err(e)=>finish_job_record(&srv,&jid,"failed",None,Some(e.to_json_value()))
                     }
-                    finish_job_record(
-                        &srv,
-                        &jid,
-                        "succeeded",
-                        Some(json!({
-                            "added_clips": outcome.added_clips,
-                            "updated_subtitles": outcome.updated_subtitles,
-                            "updated_score_plan": outcome.updated_score_plan,
-                            "updated_project_score": outcome.updated_project_score,
-                            "revision": outcome.project.revision,
-                        })),
-                        None,
-                    );
                 }
                 Err(err) => {
-                    if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
+                    if let Ok(Some(ptr)) = live::clear_job_if_current(&base_path, &jid) {
                         srv.emit_live_pointer(&ptr);
                     }
                     finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
@@ -2088,10 +2372,25 @@ fn start_background_job(
         (p, pr.clone())
     };
     let base_revision = snapshot_proj.revision;
-
+    let base_delivery = snapshot_proj.last_delivery.clone();
+    let base_session=session_before_check;
+    let base_handoff=snapshot_proj.workspace.acceptance.get("package:jianying").cloned();
+    super::rpc::preflight_export(&job_method, &job_params, &snapshot_proj, &base_path)?;
+    // 授权和素材核对可能耗时。发布作业号前在锁内复核快照，不为已切换的工程创建作业。
+    let guard=if super::nle_export::kind(&job_method).is_some(){
+        let state=server.state.lock().map_err(|_|super::workspace::conflict())?;
+        if !server.is_bridge_enabled() || server.bridge_meta_snapshot().0!=base_session ||
+            state.project_path.as_ref()!=Some(&base_path) ||
+            state.project.as_ref().is_none_or(|p|p.project_id!=snapshot_proj.project_id||
+            p.revision!=base_revision||p.write_seq.get()!=snapshot_proj.write_seq.get()){
+            return Err(super::workspace::conflict())
+        }
+        Some(state)
+    }else{None};
     store_job_record(
         server,
         BackgroundJobRecord {
+            journal:Some(job_journal(&base_path,&snapshot_proj,&job_id)?),
             job_id: job_id.clone(),
             method: job_method.clone(),
             status: "running".into(),
@@ -2101,12 +2400,14 @@ fn start_background_job(
             started_at: now.clone(),
             updated_at: now,
         },
-    );
+    )?;
+    drop(guard);
     if let Ok(ptr) = live::update_live_progress(
         &base_path,
         &snapshot_proj.project_id,
         base_revision,
         LiveProgressUpdate {
+            delivery_artifact_id: None,
             phase: Some(LivePhase::Preparing),
             audit_status: Some(LiveAuditStatus::Auditing),
             job_id: Some(&job_id),
@@ -2129,7 +2430,7 @@ fn start_background_job(
             let outcome: Result<Value, EditorError> = match job_method.as_str() {
                 "polish.analyze" => {
                     let strategy: super::speed_policy::SpeedStrategy =
-                        serde_json::from_value(job_params["strategy"].clone()).unwrap_or_default();
+                        serde_json::from_value(job_params.get("strategy").cloned().unwrap_or_else(||json!({}))).expect("启动前已验证精剪参数");
                     super::smart_polish::generate_active(
                         &srv,
                         &snapshot_proj.project_id,
@@ -2224,8 +2525,9 @@ fn start_background_job(
                             &snapshot_proj.project_id,
                             applied_rev.unwrap_or(base_revision),
                             LiveProgressUpdate {
+                                delivery_artifact_id: None,
                                 phase: Some(LivePhase::ReviewReady),
-                                audit_status: Some(LiveAuditStatus::Passed),
+                                audit_status: Some(LiveAuditStatus::Auditing),
                                 job_id: Some(&jid),
                                 label: Some("剧本定调完成"),
                                 stage: Some("done"),
@@ -2248,109 +2550,8 @@ fn start_background_job(
                         }
                     })
                 }
-                "qc.check" | "sync.check" => {
-                    let video_raw = job_params["video_path"].as_str().unwrap_or("");
-                    if video_raw.trim().is_empty() {
-                        Err(EditorError::invalid_input("缺少必填参数: video_path"))
-                    } else {
-                        let apply = job_params["apply"].as_bool().unwrap_or(false);
-                        let srv_check = Arc::clone(&srv);
-                        let check_path = base_path.clone();
-                        let check_id = snapshot_proj.project_id.clone();
-                        super::av_sync::run(
-                            Some(&snapshot_proj),
-                            Some(&base_path),
-                            Path::new(video_raw),
-                            None,
-                            apply,
-                            move || {
-                                let guard = srv_check.state.lock().unwrap();
-                                let same_proj = guard.project_path.as_deref() == Some(check_path.as_path());
-                                let same_id = guard
-                                    .project
-                                    .as_ref()
-                                    .is_some_and(|p| p.project_id == check_id);
-                                if !same_proj || !same_id {
-                                    return Err(EditorError::new(
-                                        "ACTIVE_PROJECT_MISMATCH",
-                                        409,
-                                        "质检期间桌面端活动工程已切换，已取消回写",
-                                    ));
-                                }
-                                let cur_rev = guard.project.as_ref().map(|p| p.revision).unwrap_or(0);
-                                if cur_rev != base_revision {
-                                    return Err(EditorError::revision_conflict(base_revision, cur_rev));
-                                }
-                                Ok(())
-                            },
-                        )
-                        .and_then(|rep| {
-                            let val = serde_json::to_value(&rep)
-                                .map_err(|e| EditorError::io_error(format!("序列化质检结果失败: {e}")))?;
-                            let qc_passed = matches!(
-                                rep.status,
-                                super::av_sync::SyncStatus::Aligned
-                                    | super::av_sync::SyncStatus::Corrected
-                            );
-                            let (still_active, updated_proj) = {
-                                let mut guard = srv.state.lock().unwrap();
-                                let same = guard.project_path.as_deref() == Some(base_path.as_path())
-                                    && guard
-                                        .project
-                                        .as_ref()
-                                        .is_some_and(|p| p.project_id == snapshot_proj.project_id);
-                                let mut saved = None;
-                                if same {
-                                    if let Some(ref mut proj) = guard.project {
-                                        if let Some(ref mut last) = proj.last_render {
-                                            let matches_out = super::render::canonical_path_key(
-                                                Path::new(video_raw),
-                                            ) == super::render::canonical_path_key(Path::new(
-                                                &last.output_path,
-                                            ));
-                                            if matches_out {
-                                                last.audit_passed = qc_passed;
-                                                if save_project_atomic(&base_path, proj).is_ok() {
-                                                    saved = Some(proj.clone());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                (same, saved)
-                            };
-                            if let Some(ref updated) = updated_proj {
-                                (srv.on_change)(Some(&base_path), Some(updated));
-                            }
-                            if still_active {
-                                if let Ok(ptr) = live::update_live_progress(
-                                    &base_path,
-                                    &snapshot_proj.project_id,
-                                    base_revision,
-                                    LiveProgressUpdate {
-                                        phase: Some(LivePhase::Finalized),
-                                        audit_status: Some(if qc_passed {
-                                            LiveAuditStatus::Passed
-                                        } else {
-                                            LiveAuditStatus::IssuesFound
-                                        }),
-                                        job_id: Some(&jid),
-                                        label: Some("质检完成"),
-                                        stage: Some("done"),
-                                        progress_pct: Some(100),
-                                        owner_pid: Some(std::process::id()),
-                                        clear_job: true,
-                                        focus_hint: None,
-                                    },
-                                ) {
-                                    srv.emit_live_pointer(&ptr);
-                                }
-                            }
-                            Ok(val)
-                        })
-                    }
-                }
-                "render.mp4" | "render.post_finish" | "export.jianying" | "score.separate_local" => {
+                "qc.check" | "sync.check" => check_live_delivery(&srv,&base_path,&snapshot_proj,&job_params,Some(&jid),&base_session),
+                "render.mp4" | "render.post_finish" | "export.jianying" | "export.otio" | "export.fcpxml" | "export.premiere_xml" | "score.separate_local" => {
                     let expected_proj_id = snapshot_proj.project_id.clone();
                     match execute_on_loaded_project(&job_method, &job_params, &mut snapshot_proj, &base_path) {
                         Ok(data) => {
@@ -2370,15 +2571,52 @@ fn start_background_job(
                                     "作业执行期间桌面端活动工程已切换，已取消回写",
                                 );
                                 finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
-                                let _ = live::clear_stale_job(&base_path);
+                                let _ = live::clear_job_if_current(&base_path, &jid);
                                 return;
                             }
                             if cur_rev != base_revision {
                                 drop(guard);
                                 let err = EditorError::revision_conflict(base_revision, cur_rev);
                                 finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
-                                let _ = live::clear_stale_job(&base_path);
+                                let _ = live::clear_job_if_current(&base_path, &jid);
                                 return;
+                            }
+                            let current = guard.project.as_ref().expect("已核对活动工程");
+                            if current.last_delivery != base_delivery || (job_method=="export.jianying"&&current.workspace.acceptance.get("package:jianying")!=base_handoff.as_ref()) {
+                                drop(guard);
+                                let err = EditorError::new("PROJECT_CHANGED", 409, "已有更新的成片回执");
+                                finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
+                                let _ = live::clear_job_if_current(&base_path, &jid);
+                                return;
+                            }
+                            // 渲染不修改编辑内容，不能用启动时的副本覆盖同版的新批注和草案。
+                            if super::nle_export::kind(&job_method).is_some(){
+                                if !srv.is_bridge_enabled() || srv.bridge_meta_snapshot().0!=base_session || current.write_seq.get()!=snapshot_proj.write_seq.get(){
+                                    drop(guard);
+                                    finish_job_record(&srv,&jid,"conflict",None,Some(super::workspace::conflict().to_json_value()));
+                                    let _=live::clear_job_if_current(&base_path,&jid);
+                                    return;
+                                }
+                            } else if job_method == "export.jianying" {
+                                let mut latest = current.clone();
+                                latest.last_jianying_export = snapshot_proj.last_jianying_export;
+                                if let Some(proof)=snapshot_proj.workspace.acceptance.remove("package:jianying"){
+                                    super::editorial::mark(&mut latest);
+                                    latest.workspace.acceptance.insert("package:jianying".into(),proof);
+                                }
+                                latest.staged=snapshot_proj.staged;
+                                latest.touch();
+                                snapshot_proj=latest;
+                            } else if job_method!="score.separate_local"{
+                                match super::workspace::merge_render(current,snapshot_proj) {
+                                    Ok(p)=>snapshot_proj=p,
+                                    Err(e)=>{
+                                        drop(guard);
+                                        finish_job_record(&srv,&jid,"conflict",None,Some(e.to_json_value()));
+                                        let _=live::clear_job_if_current(&base_path,&jid);
+                                        return;
+                                    }
+                                }
                             }
                             if !should_skip_save(&job_method, &job_params) {
                                 if let Err(err) = save_project_atomic(&base_path, &snapshot_proj) {
@@ -2392,14 +2630,25 @@ fn start_background_job(
                             } else {
                                 drop(guard);
                             }
-                            let out_preview = data["output_path"].as_str().map(ToString::to_string);
+                            let (phase, status) = if matches!(job_method.as_str(), "render.mp4" | "render.post_finish") {
+                                snapshot_proj.last_delivery.as_ref().map(|r| r.live_state())
+                                    .unwrap_or((LivePhase::ReviewReady, LiveAuditStatus::IssuesFound))
+                            } else {
+                                (LivePhase::ReviewReady, LiveAuditStatus::Auditing)
+                            };
+                            let out_preview = data["output_path"].as_str().filter(|_|super::nle_export::kind(&job_method).is_none()).map(ToString::to_string);
                             if let Ok(ptr) = live::publish_live_version(
                                 &base_path,
                                 &snapshot_proj.project_id,
                                 LiveVersionEntry {
-                                    version_id: format!("rev_{}", snapshot_proj.revision),
+                                    version_id: snapshot_proj.last_delivery.as_ref()
+                                        .filter(|r| r.kind == job_method)
+                                        .map(|r| r.artifact_id.clone())
+                                        .unwrap_or_else(|| format!("rev_{}_{}", snapshot_proj.revision, jid)),
                                     label: if job_method == "render.post_finish" {
                                         "30fps 精修成片".into()
+                                    } else if job_method == "score.separate_local" {
+                                        "本地分离完成".into()
                                     } else {
                                         "最新导出".into()
                                     },
@@ -2408,8 +2657,8 @@ fn start_background_job(
                                     created_at: now_iso(),
                                     preview_path: out_preview,
                                 },
-                                LivePhase::Finalized,
-                                LiveAuditStatus::Passed,
+                                phase,
+                                status,
                                 None,
                                 true,
                             ) {
@@ -2436,7 +2685,7 @@ fn start_background_job(
                     } else {
                         "failed"
                     };
-                    if let Ok(ptr) = live::clear_stale_job(&base_path) {
+                    if let Ok(ptr) = live::clear_job_if_current(&base_path, &jid) {
                         if let Some(p) = ptr {
                             srv.emit_live_pointer(&p);
                         }
@@ -2716,6 +2965,30 @@ fn write_json_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase_three_jobs_survive_timeout_eviction_switch_and_restart(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("p.json");
+        let p=super::super::model::init_project_from_media(None,MediaAsset{media_id:"m".into(),path:"s.mp4".into(),duration_ms:1000,width:320,height:240,fps:25.,has_audio:false,size_bytes:0,sha256_prefix:"test".into(),source_clock: None, preview:None});
+        let server=start_local_server_ephemeral(Arc::new(|_,_|{})).unwrap();
+        server.set_active_project(path.clone(),p.clone());
+        for n in 0..81{
+            let id=format!("test-{n}");
+            store_job_record(&server,BackgroundJobRecord{journal:Some(job_journal(&path,&p,&id).unwrap()),job_id:id.clone(),method:"polish.analyze".into(),status:"running".into(),base_revision:Some(p.revision),result:None,error:None,started_at:now_iso(),updated_at:now_iso()}).unwrap();
+            if n<80{finish_job_record(&server,&id,"succeeded",Some(json!(n)),None)}
+        }
+        assert!(server.jobs.lock().unwrap().len()<=MAX_BACKGROUND_JOBS);
+        let query=|n|dispatch_live_rpc(&server,"job.status",&json!({"job_id":format!("test-{n}")}));
+        for n in 0..80{assert_eq!(query(n).unwrap()["result"],n);}
+        assert_eq!(query(80).unwrap()["status"],"running");
+        server.jobs.lock().unwrap().clear();
+        server.set_active_project(d.path().join("other.json"),p.clone());
+        assert!(query(0).is_err());
+        server.set_active_project(path,p);
+        assert_eq!(query(0).unwrap()["status"],"succeeded");
+        assert_eq!(query(80).unwrap()["status"],"interrupted");
+        server.stop();
+    }
+
     use super::*;
 
     #[test]
@@ -2746,6 +3019,7 @@ mod tests {
                 has_audio: false,
                 size_bytes: 16,
                 sha256_prefix: "123".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2967,6 +3241,7 @@ mod tests {
                 has_audio: false,
                 size_bytes: 16,
                 sha256_prefix: "123".into(),
+                source_clock: None,
                 preview: None,
             },
         );

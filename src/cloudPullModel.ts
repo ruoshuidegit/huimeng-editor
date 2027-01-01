@@ -60,6 +60,14 @@ export const PRO_STYLE_PACK_CODES = [
   "anime_cyber",
   "period_warm",
   "cinematic_vertical_plaque",
+  "sweet_romance",
+  "luxury_gold",
+  "xianxia_jade",
+  "folk_occult",
+  "scifi_hud",
+  "wasteland_grit",
+  "variety_pop",
+  "cinema_minimal",
 ] as const;
 
 const ENTITLEMENT_FEATURE_LABELS: Record<string, string> = {

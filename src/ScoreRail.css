@@ -239,6 +239,15 @@
   color: inherit;
 }
 
+.hm-score-card__selects select:first-child {
+  flex: 0 0 84px;
+}
+
+.hm-score-card__selects select:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .hm-score-card__summary {
   font-size: 11px;
   color: #a7afbe;

@@ -162,6 +162,13 @@ fn push_raw_path<'a>(set: &mut HashSet<&'a str>, raw: &'a str) {
 
 pub fn collect_project_referenced_paths(project: &ProjectFile) -> HashSet<PathBuf> {
     let mut raw_paths: HashSet<&str> = HashSet::new();
+    // 无损定格静帧在撤销、重做及当前工程中都属于素材，不能当作缓存覆盖。
+    let snapshots=project.undo_stack.iter().chain(&project.redo_stack).map(|s|&s.edits);
+    for edits in std::iter::once(&project.workspace.edits).chain(snapshots){
+        for origin in edits.picture.values(){
+            if let Some(file)=origin.still.as_deref().and_then(Path::to_str){push_raw_path(&mut raw_paths,file);}
+        }
+    }
     for media in &project.source_media {
         push_raw_path(&mut raw_paths, &media.path);
         if let Some(preview) = &media.preview {
@@ -204,6 +211,10 @@ pub fn collect_project_referenced_paths(project: &ProjectFile) -> HashSet<PathBu
         }
     }
     for snap in project.undo_stack.iter().chain(project.redo_stack.iter()) {
+        if let Some(state)=&snap.source_state {
+            for media in &state.media { push_raw_path(&mut raw_paths,&media.path); }
+            for ch in &state.characters { if let Some(path)=&ch.portrait_path{push_raw_path(&mut raw_paths,path);} }
+        }
         for clip in &snap.audio_clips {
             push_raw_path(&mut raw_paths, &clip.path);
         }
@@ -323,6 +334,9 @@ pub fn inspect_project_cache_targets_with_refs(
             continue;
         }
         if meta.is_dir() {
+            // 当前成片仍依赖校验时钟，封存前不能将其列为普通临时目录。
+            if name.starts_with("render-") && path.join("receipt.json").is_file()
+                && path.join("clock.mov").is_file(){continue}
             if !is_cleanable_cache_dir_name(&name) {
                 continue;
             }
@@ -713,6 +727,7 @@ pub fn clear_project_cache_in(
     project_path: &Path,
 ) -> Result<CacheClearOutcome, EditorError> {
     let (canon_dir, _) = validate_managed_project_dir(projects_root, project_path)?;
+    let _lock=super::workspace::lock(&super::workspace::root(project_path).join("write.lock"))?;
     let project = load_project(project_path)?;
     let cache_dir = canon_dir.join(".hm_cache");
     let (targets, _) = inspect_project_cache_targets(&canon_dir, Some(&project));
@@ -1183,7 +1198,9 @@ mod tests {
             has_audio: true,
             size_bytes: 10,
             sha256_prefix: "abcd".into(),
+            source_clock: None,
             preview: poster.map(|p| PreviewAssets {
+                proof: None,
                 poster_path: Some(p.display().to_string()),
                 filmstrip_path: None,
                 filmstrip_frames: 0,
@@ -1194,6 +1211,7 @@ mod tests {
 
     fn make_audio_clip(id: &str, path: &Path) -> AudioClip {
         AudioClip {
+            word_anchor: None,
             clip_id: id.into(),
             track_id: "a3".into(),
             label: "bgm".into(),

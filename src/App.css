@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light dark;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   color: #202332;
   background: #f8f9fc;
@@ -8,8 +9,8 @@
   --muted: #6b7183;
   --border: #dfe3ec;
   --surface: #fff;
-  --accent: #6558d9;
-  --accent-soft: #f0edff;
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
 }
 
 * { box-sizing: border-box; }
@@ -37,7 +38,9 @@ legend { padding: 0; margin-bottom: 10px; font-size: 13px; font-weight: 600; }
   border-radius: 10px;
   background: var(--surface);
   cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
+.mode-option:hover:not(.selected) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .mode-option.selected { border-color: var(--accent); background: var(--accent-soft); }
 .mode-option input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex-shrink: 0; }
 .mode-option strong { display: block; font-size: 14px; font-weight: 600; line-height: 1.5; }
@@ -54,7 +57,9 @@ legend { padding: 0; margin-bottom: 10px; font-size: 13px; font-weight: 600; }
   border-radius: 7px;
   background: var(--surface);
   font-size: 14px;
+  transition: border-color 140ms ease;
 }
+.field input:hover:not(:disabled), .field select:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
 .field input::placeholder { color: #959bad; }
 .field-help { margin: 7px 0 14px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .address-row { display: flex; gap: 12px; }
@@ -67,10 +72,19 @@ legend { padding: 0; margin-bottom: 10px; font-size: 13px; font-weight: 600; }
 .success-message { color: #236549; background: #eaf6ef; }
 .loading-message { color: var(--muted); }
 .settings-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 10px; }
-.settings-page button { min-height: 38px; border: 1px solid transparent; border-radius: 7px; padding: 8px 15px; font-size: 13px; font-weight: 550; cursor: pointer; }
+.settings-page button {
+  min-height: 38px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 8px 15px;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
 .primary-button { color: #fff; background: var(--accent); }
-.primary-button:hover:not(:disabled) { background: #5547c7; }
-:focus-visible { outline: 3px solid #9b8ff2; outline-offset: 3px; }
+.primary-button:hover:not(:disabled) { background: #1d4ed8; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button:disabled, fieldset:disabled { opacity: 0.6; }
 button:disabled, fieldset:disabled .mode-option { cursor: default; }
 
@@ -82,16 +96,16 @@ button:disabled, fieldset:disabled .mode-option { cursor: default; }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    color: #e5e7f1;
-    background: #1c1e27;
-    --muted: #a1a6b9;
-    --border: #3d4051;
-    --surface: #262935;
-    --accent: #9b8ff2;
-    --accent-soft: #302d47;
+    color: #f5f7fa;
+    background: #090a0d;
+    --muted: #a7afbe;
+    --border: #2b2f3a;
+    --surface: #111216;
+    --accent: #5ea1ff;
+    --accent-soft: rgba(94, 161, 255, 0.16);
   }
-  .primary-button { color: #211b3f; }
-  .primary-button:hover:not(:disabled) { background: #b2a8ff; }
+  .primary-button { color: #090a0d; }
+  .primary-button:hover:not(:disabled) { background: #7db4ff; }
   .error-message { color: #ffb9be; background: #44292f; }
   .success-message { color: #a6ddbe; background: #223b30; }
 }

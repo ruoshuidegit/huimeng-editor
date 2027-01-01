@@ -265,3 +265,83 @@ export function parseExecutableReviewNote(
     summary: `${rangeLabel} 配乐 ${rounded > 0 ? "+" : ""}${rounded} dB`,
   };
 }
+
+// 传入封存后已合成的画布尺寸。旋转与镜像只在渲染时执行一次。
+export function framePoint(x: number, y: number, width: number, height: number, mediaWidth: number, mediaHeight: number) {
+  if (Math.min(width, height, mediaWidth, mediaHeight) <= 0) return null;
+  const scale = Math.min(width / mediaWidth, height / mediaHeight);
+  const w = mediaWidth * scale, h = mediaHeight * scale;
+  const left = (width - w) / 2, top = (height - h) / 2;
+  if (x < left || y < top || x > left + w || y > top + h) return null;
+  return { x: Math.round((x - left) / w * 10000), y: Math.round((y - top) / h * 10000) };
+}
+
+/** 工程批注使用工程时钟，封存视频已包含跳时黑场。 */
+export function projectFrameTime(ms: number, jumps: [number,number][] = []) {
+  return jumps.reduce((time, [cut, duration]) => ms >= cut ? time + duration : time, ms);
+}
+
+// 封存帧已包含旋转、镜像和跳时。黑场没有可编辑包装。
+export function frameProjectTime(frameMs: number, jumps: [number,number][] = []) {
+  let time = frameMs;
+  for (const [cut, duration] of jumps) {
+    if (time < cut) break;
+    if (time < cut + duration) return null;
+    time -= duration;
+  }
+  return time;
+}
+
+export function overlayMove(text: string, target: string | null | undefined) {
+  if (!target || /[?？不别勿莫否或吗]|取消|原片|源片|无需|建议先|能不能|可以吗|禁止|暂缓|可不可以|到底|如何|怎么|怎样|要么|还是|避免移|别动/.test(text)) return null;
+  const anchors = { 左上: "upper_left", 右上: "upper_right", 左下: "lower_left", 右下: "lower_right", 顶部居中: "top_center", 底部居中: "bottom_center" };
+  const matches = Object.entries(anchors).filter(([key]) => text.includes(key));
+  const commands = text.match(/移到|移至|挪到|放到|改到/g);
+  if (matches.length !== 1 || commands?.length !== 1) return null;
+  if (!text.slice(text.indexOf(commands[0]) + commands[0].length).trimStart().startsWith(matches[0][0])) return null;
+  return { op: "move_overlay", overlay_id: target, anchor: matches[0][1] };
+}
+
+/** 局部音量修改需在原包络上插值。总混可能另受响度归一化影响，仍须严格对照。 */
+export const REVIEW_RAMP_MS = 60;
+type Point = {time_ms: number; level: number};
+export function reviewGain(points: Point[], duration: number, start: number, end: number, factor: number) {
+  if (!(start >= 0 && end > start && end <= duration && factor >= 0)) {
+    throw new Error("请核对配乐片段和返修区间。");
+  }
+  const sorted = [...points].sort((a,b) => a.time_ms - b.time_ms);
+  const at = (t: number) => {
+    const i = sorted.findIndex(x => x.time_ms >= t);
+    if (i < 0) return sorted[sorted.length - 1]?.level ?? 1;
+    const right = sorted[i];
+    if (!i || right.time_ms === t) return right.level;
+    const left = sorted[i - 1];
+    return left.level + (right.level - left.level) * (t - left.time_ms) / (right.time_ms - left.time_ms);
+  };
+  const times = new Set([...sorted.map(p => p.time_ms), start, end,
+    Math.max(0,start - REVIEW_RAMP_MS), Math.min(duration,end + REVIEW_RAMP_MS)]);
+  const next = [...times].sort((a,b) => a-b).map(time_ms => ({
+    time_ms, level: at(time_ms) * (time_ms >= start && time_ms <= end ? factor : 1),
+  }));
+  if (next.length > 32 || next.some(p => !Number.isFinite(p.level) || p.level < 0 || p.level > 2)) {
+    throw new Error("增益或包络点超限，请拆分配乐后重试。");
+  }
+  return next;
+}
+
+export function diffSummary(data: Record<string, unknown>) {
+  const status = ({passed:"通过",failed:"未通过",warning:"有警告",insufficient:"证据不足"} as Record<string,string>)[String(data.status)] || "待核对";
+  const first = Array.isArray(data.issues) ? data.issues[0] : null;
+  const hint = first?.kind === "undeclared_audio_change" ? "预期外的声音变化" :
+    first?.kind === "undeclared_visual_change" ? "预期外的画面变化" : first ? "检测到异常" : "";
+  return `对照${status} · ${data.frames_compared ?? 0} 帧 · ${data.samples_compared ?? 0} 个采样位置` +
+    (hint ? `。首处${hint}在 ${first.start_ms}–${first.end_ms} ms。` : "");
+}
+
+// 打标时的播放头可能在 0 秒。执行、回看和标尺应落在明确写出的配乐区间。
+export function reviewNoteTime(note: {comment:string; start_ms:number; end_ms:number; region?:{frame_ms:number}|null}, durationMs:number) {
+  if (note.region) return note.region.frame_ms;
+  const parsed = parseExecutableReviewNote(note.comment, {startMs:note.start_ms, endMs:note.end_ms, durationMs});
+  if (!parsed.ok || (parsed.action.startMs === 0 && parsed.action.endMs === durationMs)) return note.start_ms;
+  return parsed.action.startMs;
+}

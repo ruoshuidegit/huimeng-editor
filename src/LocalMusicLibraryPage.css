@@ -90,8 +90,8 @@
   min-width: 0;
   padding: 12px 14px;
   border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #171921;
+  border: 1px solid var(--hairline);
+  background: var(--panel-bg);
 }
 
 .hm-mlib-stat-label {
@@ -126,8 +126,8 @@
   min-width: 0;
   padding: 14px 16px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #171921;
+  border: 1px solid var(--hairline);
+  background: var(--panel-bg);
 }
 
 .hm-mlib-card-head {
@@ -185,9 +185,14 @@
   gap: 12px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--hairline);
+  background: var(--elevated-bg);
   flex-wrap: wrap;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.hm-mlib-root:hover {
+  border-color: var(--border-strong);
 }
 
 .hm-mlib-root.is-disabled {
@@ -212,7 +217,8 @@
 .hm-mlib-root-title-row strong {
   font-size: 13px;
   color: var(--text-primary, #f5f7fa);
-  max-width: 340px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hm-mlib-root-path {
@@ -225,6 +231,7 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .hm-mlib-diag {
@@ -406,8 +413,9 @@
   gap: 10px;
   padding: 9px 11px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--hairline);
   background: var(--elevated-bg, #181a20);
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .hm-mlib-track:hover {
@@ -435,7 +443,7 @@
 }
 
 .hm-mlib-play.is-playing {
-  color: #fff;
+  color: var(--action-text, #090a0d);
   background: var(--primary-color, #5ea1ff);
   border-color: var(--primary-color, #5ea1ff);
 }
@@ -492,6 +500,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .hm-mlib-icon-btn {

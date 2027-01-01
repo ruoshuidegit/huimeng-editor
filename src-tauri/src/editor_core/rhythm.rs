@@ -87,7 +87,11 @@ pub fn detect_pcm_onsets(samples: &[i16], sample_rate: u32) -> Vec<f64> {
     positive.sort_by(|a, b| a.total_cmp(b));
     let pos_p90 = positive[(positive.len() - 1) * 9 / 10];
     let (med, mad) = median_and_mad(&flux[1..]);
-    let thr = (med + 3.0 * mad).max(pos_p90 * 0.25).max(1e-4);
+    // 强弱拍能量差可超过四倍。以有效起音中位数限制高分位门槛，仍保留噪声和动态范围下限。
+    let floor=(med+3.0*mad).max(pos_p90*0.06).max(1e-4);
+    let reliable=positive.partition_point(|v|*v<floor);
+    let middle=positive.get((positive.len()+reliable)/2).copied().unwrap_or(pos_p90);
+    let thr = floor.max((pos_p90*0.25).min(middle*0.65));
     let min_gap_hops = (220 / 20).max(1);
     let mut last_peak: Option<usize> = None;
     let mut onsets = Vec::new();
@@ -265,32 +269,43 @@ pub fn analyze_project_rhythm(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let (muted,gain,_)=super::model::effective_audio_track_export_state(project,"a3");
+    if matches!(source_pref.as_str(),"auto"|"bgm")&&!muted&&gain>0.001{
+        let usable:Vec<_>=project.audio_clips.iter().filter(|c|c.track_id=="a3"&&!c.muted&&c.volume>0.001&&req_clip_id.is_none_or(|id|id==c.clip_id)).cloned().collect();
+        if req_clip_id.is_some()&&usable.is_empty(){return Err(EditorError::invalid_input("所选配乐不可用"))}
+        if !usable.is_empty(){
+            let mut trial=project.clone();
+            for c in &usable{
+                let path=Path::new(&c.path);
+                let sha=super::delivery::fingerprint(path)?;
+                if trial.workspace.sound_style.beats.contains_key(&sha)||super::library_tags::for_track(path).is_some(){continue}
+                let start=c.source_in_ms;
+                let pcm=decode_clip_pcm_16k(tools,path,start,c.effective_source_duration_ms().min(120000));
+                if let Some(grid)=super::beat_evidence::Grid::onsets(sha.clone(),&pcm,start){
+                    if super::delivery::fingerprint(path)?!=sha{return Err(super::workspace::conflict())}
+                    trial.workspace.sound_style.beats.insert(sha,grid);
+                }
+            }
+            let projection=super::beat_evidence::project(&trial,req_clip_id)?;
+            if !projection.beats.is_empty(){
+                let summary=super::beat_evidence::summary(&projection);
+                project.workspace.sound_style.beats=trial.workspace.sound_style.beats;
+                super::sound_style::mark(project);
+                project.last_rhythm=Some(summary.clone());project.touch();
+                let mut data=json!(summary);data["locations"]=json!(projection.rows);data["missing"]=json!(projection.missing);
+                return Ok(data)
+            }
+            if req_clip_id.is_some()||source_pref=="bgm"||super::beat_evidence::has_grid(project){
+                return Err(EditorError::invalid_input("当前素材区间没有可用节拍，请重新分析或人工标注"))
+            }
+        }
+    }
     let mut onsets: Vec<f64> = Vec::new();
     let mut source_used = String::new();
 
-    let try_bgm = |proj: &ProjectFile| -> Option<(String, Vec<f64>)> {
-        let clip = if let Some(cid) = req_clip_id {
-            proj.audio_clips.iter().find(|c| c.clip_id == cid)?
-        } else {
-            proj.audio_clips
-                .iter()
-                .find(|c| c.track_id == "a3" && !c.muted && !c.locked)
-                .or_else(|| proj.audio_clips.iter().find(|c| c.track_id == "a3" && !c.muted))?
-        };
-        let dur_cap = clip.duration_ms.min(120_000);
-        let pcm = decode_clip_pcm_16k(tools, Path::new(&clip.path), clip.source_in_ms, dur_cap);
-        if pcm.is_empty() {
-            return None;
-        }
-        let offset_s = clip.start_ms as f64 / 1000.0;
-        let pts: Vec<f64> = detect_pcm_onsets(&pcm, 16_000)
-            .into_iter()
-            .map(|t| t + offset_s)
-            .collect();
-        Some((format!("bgm:{}", clip.label), pts))
-    };
-
     let try_original = |proj: &ProjectFile| -> Option<(String, Vec<f64>)> {
+        let (mute,gain,_)=super::model::effective_audio_track_export_state(proj,"a1");
+        if mute||gain<=0.001{return None}
         let v_track = proj.primary_video_track()?;
         let mut pts = Vec::new();
         let mut decoded_ms = 0u64;
@@ -308,14 +323,14 @@ pub fn analyze_project_rhythm(
                 continue;
             }
             let remain = 120_000u64.saturating_sub(decoded_ms);
-            let span_ms = clip.duration_ms.min(remain);
+            let span_ms = clip.source_used_ms().min(remain);
             let pcm = decode_clip_pcm_16k(tools, Path::new(&asset.path), clip.source_in_ms, span_ms);
             decoded_ms = decoded_ms.saturating_add(span_ms);
             let offset_s = clip.start_ms as f64 / 1000.0;
             pts.extend(
                 detect_pcm_onsets(&pcm, 16_000)
                     .into_iter()
-                    .map(|t| t + offset_s),
+                    .map(|t| t / clip.speed.max(0.25) + offset_s).filter(|t|*t<clip.end_ms() as f64/1000.),
             );
         }
         if pts.is_empty() {
@@ -341,13 +356,7 @@ pub fn analyze_project_rhythm(
     };
 
     match source_pref.as_str() {
-        "bgm" => {
-            let (s, p) = try_bgm(project).ok_or_else(|| {
-                EditorError::invalid_input("未检测到可用的 A3 BGM 音频流，请先导入配乐")
-            })?;
-            source_used = s;
-            onsets = p;
-        }
+        "bgm"=>return Err(EditorError::invalid_input("未检测到可听的 A3 配乐")),
         "original" => {
             let (s, p) = try_original(project).ok_or_else(|| {
                 EditorError::invalid_input("未检测到可用的原声音频流")
@@ -363,10 +372,7 @@ pub fn analyze_project_rhythm(
             onsets = p;
         }
         _ => {
-            if let Some((s, p)) = try_bgm(project) {
-                source_used = s;
-                onsets = p;
-            } else if let Some((s, p)) = try_original(project) {
+            if let Some((s, p)) = try_original(project) {
                 source_used = s;
                 onsets = p;
             } else if let Some((s, p)) = try_visual(project) {
@@ -385,7 +391,10 @@ pub fn analyze_project_rhythm(
     let candidates = fit_comb_tempo_candidates(&onsets, bpm_min, bpm_max, 3);
     let best = candidates.first().cloned();
     let total_ms = project.total_duration_ms();
-    let (beats_ms, downbeats_ms) = if let Some(ref top) = best {
+    let (beats_ms, downbeats_ms) = if source_used=="original_audio" {
+        let mut points=onsets.iter().map(|t|(t*1000.).round()as u64).collect::<Vec<_>>();
+        points.sort_unstable();points.dedup();(points,vec![])
+    }else if let Some(ref top) = best {
         build_beat_grid(top.bpm, top.t0_s, total_ms)
     } else {
         let fallback_ms: Vec<u64> = onsets
@@ -397,6 +406,7 @@ pub fn analyze_project_rhythm(
     };
 
     let summary = RhythmSummary {
+        source_clip_id:None,
         analyzed_at: now_iso(),
         source_used,
         bpm: best.as_ref().map(|c| c.bpm),
@@ -415,7 +425,8 @@ pub fn analyze_project_rhythm(
 }
 
 fn select_evenly<T: Copy>(items: &[T], cap: usize) -> Vec<T> {
-    if items.len() <= cap || cap == 0 {
+    if cap==0{return vec![]}
+    if items.len() <= cap {
         return items.to_vec();
     }
     if cap == 1 {
@@ -456,16 +467,24 @@ pub fn plan_project_rhythm(
             "不支持的节奏步长 {pace}，仅支持 fast / natural / calm"
         )));
     }
-    let max_markers = params["max_markers"].as_u64().unwrap_or(48).clamp(4, 80) as usize;
+    let max_markers = (params["max_markers"].as_u64().unwrap_or(48).clamp(4, 80) as usize)
+        .min(200usize.saturating_sub(project.markers.len()));
     let apply = params["apply"].as_bool().unwrap_or(false);
 
-    if project
-        .last_rhythm
-        .as_ref()
-        .is_none_or(|r| r.beats_ms.is_empty())
-    {
-        analyze_project_rhythm(tools, project, &json!({}))?;
+    let explicit=params["clip_id"].as_str().filter(|v|!v.trim().is_empty());
+    if project.last_rhythm.is_none()&&!super::beat_evidence::has_grid(project){
+        analyze_project_rhythm(tools,project,params)?;
     }
+    let latest=project.last_rhythm.as_ref();
+    let from_grid=latest.is_some_and(|v|v.source_used=="source_grid_v1");
+    let legacy_bgm=latest.is_some_and(|v|v.source_used.starts_with("bgm:"));
+    if legacy_bgm{analyze_project_rhythm(tools,project,&json!({"source":"bgm","clip_id":explicit}))?;}
+    let focus=explicit.or_else(||project.last_rhythm.as_ref().and_then(|v|v.source_clip_id.as_deref()));
+    let projected=if from_grid||legacy_bgm||explicit.is_some()||project.last_rhythm.is_none()&&super::beat_evidence::has_grid(project){
+        let grid=super::beat_evidence::project(project,focus)?;
+        if grid.beats.is_empty(){return Err(EditorError::invalid_input("本次所选素材未覆盖节拍，请重新核对"))}
+        project.last_rhythm=Some(super::beat_evidence::summary(&grid));Some(grid)
+    }else{None};
     let rhythm = project
         .last_rhythm
         .clone()
@@ -491,7 +510,10 @@ pub fn plan_project_rhythm(
                 "主视频轨 V1 已锁定，无法生成卡点切分草案",
             ));
         }
-        let speech_spans = dialogue_focus_spans(project);
+        let mut speech_spans = dialogue_focus_spans(project);
+        speech_spans.extend(super::words::protect(project));
+        let uncertain=projected.is_none()&&((rhythm.source_used=="original_audio"&&rhythm.candidates.is_empty())||
+            (!rhythm.candidates.is_empty()&&(rhythm.candidates[0].confidence<0.68||super::beat_evidence::ambiguous(&rhythm.candidates))));
         let max_new_splits = MAX_TRACK_CLIPS.saturating_sub(v_track.clips.len()).min(24);
         let grid = if rhythm.downbeats_ms.len() >= 6 && pace == "calm" {
             &rhythm.downbeats_ms
@@ -528,7 +550,8 @@ pub fn plan_project_rhythm(
                 let hits_speech = speech_spans
                     .iter()
                     .any(|&(s, e)| bt.saturating_sub(120) < e && s < bt.saturating_add(120));
-                if hits_speech {
+                if hits_speech||uncertain||projected.as_ref().is_some_and(|v|!v.safe.contains(&bt))||
+                    super::beat_evidence::blocked(project,&speech_spans,bt){
                     continue;
                 }
                 clip_cuts.push(bt);
@@ -572,7 +595,7 @@ pub fn plan_project_rhythm(
                 }
             }
             all_cut_times.sort_unstable();
-            for (idx, ms) in all_cut_times.into_iter().enumerate() {
+            for (idx, ms) in all_cut_times.into_iter().take(max_markers).enumerate() {
                 if seen_times.insert(ms) {
                     ops.push(EditOp::UpsertMarker {
                         marker_id: Some(format!("beatcut_{ms}")),
@@ -606,6 +629,7 @@ pub fn plan_project_rhythm(
     }
 
     if ops.is_empty() {
+        if max_markers==0{return Err(EditorError::invalid_input("标记已满，未写入任何节拍"))}
         return Err(EditorError::invalid_input(
             "未能在当前工程时长内生成有效节拍位置，请先检查节奏分析结果",
         ));
@@ -627,12 +651,16 @@ pub fn plan_project_rhythm(
         format!("时间轴节拍标记（{bpm_tag} · {marker_count} 个重拍打点）")
     };
 
+    let mut landing=ops.iter().filter_map(|op|match op{
+        EditOp::SplitClip{at_ms,..}|EditOp::UpsertMarker{at_ms,..}=>Some(*at_ms),_=>None
+    }).collect::<Vec<_>>();
+    landing.sort_unstable();landing.dedup();
     if apply {
         apply_direct_ops(project, summary.clone(), ops)?;
         Ok(json!({
             "applied": true,
             "revision": project.revision,
-            "mode": mode,
+            "mode": mode,"landing_ms":landing,
             "bpm": rhythm.bpm,
             "split_count": split_count,
             "marker_count": marker_count,
@@ -640,6 +668,7 @@ pub fn plan_project_rhythm(
             "summary": summary
         }))
     } else {
+        let origin=if projected.is_some(){Some(super::beat_evidence::binding(project)?)}else{None};
         let draft = propose_draft(
             project,
             project.revision,
@@ -648,10 +677,14 @@ pub fn plan_project_rhythm(
             &summary,
             ops,
         )?;
+        if let Some(key)=origin{
+            super::sound_style::mark(project);
+            project.workspace.beat_drafts.insert(draft.draft_id.clone(),key);
+        }
         Ok(json!({
             "applied": false,
             "revision": project.revision,
-            "mode": mode,
+            "mode": mode,"landing_ms":landing,
             "bpm": rhythm.bpm,
             "split_count": split_count,
             "marker_count": marker_count,
@@ -710,6 +743,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 4096,
                 sha256_prefix: "abcd1234".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -726,6 +760,7 @@ mod tests {
         });
         // Protect 5s..11s dialogue window.
         proj.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "sub_speech".into(),
             start_ms: 5_000,
             end_ms: 11_000,
@@ -736,6 +771,7 @@ mod tests {
         });
         let (beats_ms, downbeats_ms) = build_beat_grid(120.0, 0.0, 20_000);
         proj.last_rhythm = Some(RhythmSummary {
+            source_clip_id:None,
             analyzed_at: now_iso(),
             source_used: "test".into(),
             bpm: Some(120.0),

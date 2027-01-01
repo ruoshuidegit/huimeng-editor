@@ -240,6 +240,16 @@ pub fn export_with_styles(
     custom_out_dir: Option<&Path>,
     graphic: bool,
 ) -> Result<JianyingExportReport, EditorError> {
+    prepare_export(project, write_local, custom_out_dir, graphic, false)
+}
+
+pub(super) fn prepare_export(
+    project: &mut ProjectFile,
+    write_local: bool,
+    custom_out_dir: Option<&Path>,
+    graphic: bool,
+    deferred: bool,
+) -> Result<JianyingExportReport, EditorError> {
     let frame = Frame::from(&*project);
     frame.validate()?;
     let video_track = project
@@ -263,6 +273,9 @@ pub fn export_with_styles(
     fs::create_dir_all(&base_root)
         .map_err(|err| EditorError::io_error(format!("创建剪映草稿根目录失败: {err}")))?;
 
+    // 暂存器会规范化父目录。回执与草稿元数据也使用同一路径，避免 /var 与 /private/var
+    // 或 Windows 扩展路径在工程提交、重开与恢复时指向同一目录却校验失败。
+    let base_root=base_root.canonicalize().map_err(super::workspace::io_error)?;
     // 长片取材需要时间。剪映会在发现新目录时立即扫描，所以先在同一磁盘暂存，
     // 媒体、草稿正文和元数据三者就绪后，再让客户端一次看到完整工程。
     let parent = if write_local && custom_out_dir.is_none() {
@@ -331,31 +344,12 @@ pub fn export_with_styles(
         }
     };
     let fps = if project.fps > 1.0 { project.fps } else { 30.0 };
-    let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_black_after: HashMap<usize, (u64, u64, super::model::TimeJumpInsert)> = HashMap::new();
-    let mut inserted_shifts_ms: Vec<(u64, u64)> = Vec::new();
-    for (j_idx, tj) in &resolved_jumps {
-        if *j_idx + 1 >= ordered_clips.len() {
-            continue;
-        }
-        let gap = ordered_clips[*j_idx + 1].start_ms.saturating_sub(ordered_clips[*j_idx].end_ms());
-        if gap < tj.black_duration_ms {
-            let b_frames = ((tj.black_duration_ms as f64) * fps / 1000.0).round().max(1.0) as u64;
-            let b_ms = (b_frames as f64 * 1000.0 / fps).round() as u64;
-            jump_black_after.insert(*j_idx, (b_frames, b_ms, tj.clone()));
-            inserted_shifts_ms.push((ordered_clips[*j_idx].end_ms(), b_ms));
-        }
-    }
-    let shift_ms = |ms: u64| -> u64 {
-        let mut extra = 0u64;
-        for &(cut_ms, add_ms) in &inserted_shifts_ms {
-            if ms >= cut_ms {
-                extra = extra.saturating_add(add_ms);
-            }
-        }
-        ms.saturating_add(extra)
+    let jump_black_after = super::time_map::black_inserts(project);
+    let mut inserted_frames = 0_u64;
+    let position_us = |ms: u64, added: u64| {
+        let frame = (ms as f64 * fps / 1000.).round() + added as f64;
+        (frame * 1_000_000. / fps).round() as u64
     };
-    let mut insert_shift_us: u64 = 0;
     for (idx, clip) in ordered_clips.iter().enumerate() {
         let asset = project
             .find_media(&clip.media_id)
@@ -424,8 +418,8 @@ pub fn export_with_styles(
         };
 
         let _ = arcname;
-        let start_us = frame_us(clip.start_ms, fps).saturating_add(insert_shift_us);
-        let end_us = frame_us(clip.end_ms(), fps).saturating_add(insert_shift_us);
+        let start_us = position_us(clip.start_ms, inserted_frames);
+        let end_us = position_us(clip.end_ms(), inserted_frames);
         let duration_us = end_us.saturating_sub(start_us);
         if start_us < cursor_us || duration_us == 0 || source_used_us == 0 {
             return Err(EditorError::invalid_input("主轨存在重叠或不足一帧的片段，请核对切点后导出"));
@@ -473,8 +467,9 @@ pub fn export_with_styles(
             }
         }));
 
-        if let Some((b_frames, _b_ms, _tj)) = jump_black_after.get(&idx) {
-            let b_us = (*b_frames as f64 * 1_000_000.0 / fps).round() as u64;
+        if let Some(jump) = jump_black_after.get(&idx) {
+            inserted_frames += jump.frames;
+            let b_us = position_us(clip.end_ms(), inserted_frames) - end_us;
             let b_name = format!("black_{idx}.png");
             let b_path = video_res_dir.join(&b_name);
             write_solid_black_png(&b_path, frame.width, frame.height)?;
@@ -510,7 +505,6 @@ pub fn export_with_styles(
                 "track_render_index": 0
             }));
             cursor_us = cursor_us.saturating_add(b_us);
-            insert_shift_us = insert_shift_us.saturating_add(b_us);
         }
     }
 
@@ -591,16 +585,11 @@ pub fn export_with_styles(
         let dlg_spec = frame.packaging.subtitle("dialogue")?;
         let (dlg_px, dlg_margin, _) = frame.metrics(&dlg_spec);
         let fixed_h = (dlg_px * 1.45).round() as i32;
-        for cue in &project.subtitles {
-            let Some((s_ms, e_ms)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
-                continue;
-            };
-            let spec=frame.packaging.subtitle(&cue.role)?;
-            let (px,margin,limit)=frame.metrics(&spec);
+        for cue in &project.output_subtitles() {
+            let spec=frame.packaging.subtitle_for(&cue)?;
+            let (px,margin,limit)=frame.subtitle_metrics(&spec,cue);
             let size=(8.0*px.round()/(0.05*frame.width.min(frame.height) as f32)) as f64;
             let mut display_cue = cue.clone();
-            display_cue.start_ms = s_ms;
-            display_cue.end_ms = e_ms;
             display_cue.text = frame.packaging.apply_subtitle_display(&cue.text);
             for line in styles::pages(&display_cue,limit) {
                 let end=frame_us(line.end_ms, fps).min(cursor_us);
@@ -609,7 +598,7 @@ pub fn export_with_styles(
                 let idx=text_segments.len();
                 let id=stable_uuid(&project.project_id,&format!("jy:tmat:{}:{idx}",cue.cue_id));
                 let style=text_run([0,line.text.chars().count()],&spec.primary_color,spec.bold,size,&spec.outline_color,spec.outline_width/54.);
-                let tf = if anchor_locked {
+                let tf = if anchor_locked && cue.avoid_margin_bp.is_none() {
                     let mut locked_tf = canvas_px_to_jianying_transform(
                         0,
                         frame.height as i32 - dlg_margin as i32 - fixed_h,
@@ -687,12 +676,11 @@ pub fn export_with_styles(
         let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
             continue;
         };
-        let suppressed = jump_black_after.iter().any(|(i, (_b_frames, b_ms, tj))| {
-            tj.dedupe_scene_card
+        let suppressed = jump_black_after.values().any(|jump| {
+            jump.spec.dedupe_scene_card
                 && ov.slot_type == "plot_caption"
                 && {
-                    let b_end = shift_ms(ordered_clips[*i].end_ms());
-                    let b_start = b_end.saturating_sub(*b_ms);
+                    let (b_start, b_end) = (jump.start_ms, jump.end_ms);
                     ov_start >= b_start.saturating_sub(500) && ov_start <= b_end.saturating_add(500)
                 }
         });
@@ -703,9 +691,9 @@ pub fn export_with_styles(
         let overlaps=project.subtitles.iter().any(|s|s.start_ms<ov.end_ms && s.end_ms>ov.start_ms);
         push_overlay(format!("{idx:04}"), &shifted_ov, overlaps)?;
     }
-    for (i, (_b_frames, b_ms, tj)) in &jump_black_after {
-        let b_end = shift_ms(ordered_clips[*i].end_ms());
-        let b_start = b_end.saturating_sub(*b_ms);
+    for (i, jump) in &jump_black_after {
+        let tj = &jump.spec;
+        let (b_start, b_end) = (jump.start_ms, jump.end_ms);
         let (card_start, card_end) = if tj.mode == "cinematic_title_card" {
             (b_start, b_end)
         } else {
@@ -978,11 +966,19 @@ pub fn export_with_styles(
     )
     .map_err(|err| EditorError::io_error(format!("写入 draft_meta_info.json 失败: {err}")))?;
 
+    let baked:Vec<_>=ordered_clips.iter().filter_map(|c|project.workspace.edits.picture.get(&c.media_id)
+        .map(|o|json!({"clip_id":c.clip_id,"reverse":c.reverse,"freeze":o.still.is_some(),"source_sha256":o.sha256,
+            "source_in_ms":o.source_in_ms,"source_end_ms":o.source_end_ms,"derived_sha256":o.derived_sha256,"processing":"baked_silent"}))).collect();
+    if !baked.is_empty(){super::workspace::write(&draft_dir.join("picture_origins.json"),&baked)?;}
     if clean_draft_dir.exists() {
         return Err(EditorError::invalid_input("有其他导出刚创建同名草稿，请重新导出"));
     }
-    fs::rename(draft_dir, &clean_draft_dir)
-        .map_err(|_| EditorError::io_error("剪映草稿未能完整移入目标目录，请检查存储权限"))?;
+    if deferred {
+        super::workspace::enqueue_directory(project,draft_dir,&clean_draft_dir)?;
+    } else {
+        fs::rename(draft_dir, &clean_draft_dir)
+            .map_err(|_| EditorError::io_error("剪映草稿未能完整移入目标目录，请检查存储权限"))?;
+    }
     let _ = staged.keep();
     let report = JianyingExportReport {
         draft_dir: clean_draft_dir.display().to_string(),
@@ -1085,10 +1081,12 @@ mod tests {
                 has_audio: true,
                 size_bytes: 14,
                 sha256_prefix: "abc".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         proj.overlays.push(OverlayItem {
+            word_anchor: None,
             overlay_id: "ov1".into(),
             slot_type: "callout_badge".into(),
             text: "反转时刻".into(),
@@ -1104,6 +1102,7 @@ mod tests {
         let src_dub = dir.path().join("dub1.mp3");
         fs::write(&src_dub, b"fake-mp3-bytes").unwrap();
         proj.audio_clips.push(crate::editor_core::model::AudioClip {
+            word_anchor: None,
             clip_id: "ac1".into(),
             track_id: "a2".into(),
             label: "配音1".into(),
@@ -1179,6 +1178,7 @@ mod tests {
 
         proj.subtitles = vec![
             crate::editor_core::model::SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s1".into(),
                 start_ms: 0,
                 end_ms: 120,
@@ -1188,6 +1188,7 @@ mod tests {
                 typo_hint: None,
             },
             crate::editor_core::model::SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s2".into(),
                 start_ms: 120,
                 end_ms: 260,
@@ -1272,6 +1273,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 14,
                 sha256_prefix: "abc".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1280,6 +1282,7 @@ mod tests {
         proj.audio_mix.music_duck = false;
         for (cid, tid, path) in [("ac_dub", "a2", &src_dub), ("ac_bgm", "a3", &src_bgm)] {
             proj.audio_clips.push(crate::editor_core::model::AudioClip {
+                word_anchor: None,
                 clip_id: cid.into(),
                 track_id: tid.into(),
                 label: cid.into(),
@@ -1394,11 +1397,13 @@ mod tests {
                 has_audio: true,
                 size_bytes: 8,
                 sha256_prefix: "abc".into(),
+                source_clock: None,
                 preview: None,
             },
         );
         proj.audio_mix.music_duck = false;
         let mk = |id: &str, tid: &str, path: &Path, s: u64, d: u64| crate::editor_core::model::AudioClip {
+            word_anchor: None,
             clip_id: id.into(),
             track_id: tid.into(),
             label: id.into(),

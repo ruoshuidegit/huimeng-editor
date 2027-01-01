@@ -1,0 +1,142 @@
+.hm-review {
+  width: min(1080px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0;
+  background: var(--overlay-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl, 16px);
+  box-shadow: var(--shadow-lg);
+  font: 13px/1.55 var(--font-family);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.hm-review:modal { overscroll-behavior: contain; }
+.hm-review::backdrop {
+  background: var(--dialog-backdrop);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.hm-review header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--hairline);
+}
+.hm-review header strong {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.hm-review header span {
+  color: var(--text-secondary);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hm-review nav {
+  display: flex;
+  gap: 6px;
+  padding: 10px 20px 0;
+  flex-wrap: wrap;
+}
+.hm-review-body { padding: 16px 20px; }
+.hm-review footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--hairline);
+}
+.hm-review fieldset {
+  border: 0;
+  margin: 0;
+  padding: 16px 20px 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+}
+.hm-review section {
+  min-width: 0;
+  max-height: 74vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.hm-review :is(select, input, textarea) {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 2px 0;
+  font: inherit;
+  border-radius: var(--radius-sm, 8px);
+  color: var(--text-primary);
+  background: var(--bg-color);
+  border: 1px solid var(--border-color);
+  padding: 6px 9px;
+}
+.hm-review input:is([type="checkbox"], [type="range"]) {
+  width: auto;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  accent-color: var(--primary-color);
+}
+.hm-review button:not(.hm-btn) {
+  max-width: 100%;
+  margin: 2px 4px 2px 0;
+  font: inherit;
+  border-radius: 7px;
+  color: var(--text-primary);
+  background: var(--tint-1);
+  border: 1px solid var(--hairline);
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.hm-review button:not(.hm-btn):hover:not(:disabled) {
+  background: var(--tint-2);
+  border-color: var(--border-strong);
+}
+.hm-review button[aria-pressed="true"] {
+  background: var(--hm-accent-soft);
+  border-color: var(--hm-accent-border);
+  color: var(--primary-color);
+  font-weight: 600;
+}
+.hm-review summary { cursor: pointer; }
+.hm-review button:disabled { opacity: .45; cursor: default; }
+.hm-review textarea { display: block; min-height: 64px; resize: vertical; }
+.hm-review :is(article, details) { padding: 10px 0; border-top: 1px solid var(--hairline); }
+.hm-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 32vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--hairline);
+  background: var(--bg-color);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.hm-review-frame { position: relative; background: #000; margin: 10px auto; touch-action: none; cursor: crosshair; border-radius: 6px; overflow: hidden; }
+.hm-review-frame video { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+.hm-review-frame i { position: absolute; outline: 2px solid var(--primary-color); background: color-mix(in srgb, var(--primary-color) 18%, transparent); pointer-events: none; }
+@supports not (scrollbar-color: auto) {
+  .hm-review, .hm-review section, .hm-review pre { scrollbar-width: auto; }
+  .hm-review::-webkit-scrollbar, .hm-review section::-webkit-scrollbar, .hm-review pre::-webkit-scrollbar { width: 7px; height: 7px; }
+  .hm-review::-webkit-scrollbar-thumb, .hm-review section::-webkit-scrollbar-thumb, .hm-review pre::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 999px; }
+  .hm-review::-webkit-scrollbar-track, .hm-review section::-webkit-scrollbar-track, .hm-review pre::-webkit-scrollbar-track { background: transparent; }
+}
+@media (max-width: 780px) { .hm-review fieldset { grid-template-columns: 100%; } }

@@ -222,7 +222,8 @@ export function DuckControls({ curve, mix, change, time, busy }: {
   </section>;
 }
 
-export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked, refreshKey = 0, onLibraryMutated }: {
+export function StoryPanel({ state, mix, delivery, time, change, seek, apply, busy, locked, refreshKey = 0, onLibraryMutated }: {
+  delivery?: ProjectFile["last_delivery"];
   state: MusicState; time: number; mix: AudioMixSettings; change: (patch: Partial<AudioMixSettings>) => void;
   seek: (t: number) => void; apply: () => void; busy: boolean; locked: boolean;
   refreshKey?: number; onLibraryMutated?: () => void;
@@ -231,13 +232,15 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
   const active = plan?.scenes.find((row) => time >= row.start_ms && time < row.end_ms) ?? plan?.scenes[0];
   const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
   const vocalPolicy = mix.vocal_policy || "auto";
-  const [freshAudit, setFreshAudit] = useState<{ projectId: string; revision: number; data: MusicAuditSummary } | null>(null);
+  const [freshAudit, setFreshAudit] = useState<{ projectId: string; revision: number; artifactId?: string; data: MusicAuditSummary } | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [auditErr, setAuditErr] = useState("");
   const audit =
     freshAudit && plan && freshAudit.projectId === plan.project_id && freshAudit.revision === plan.revision
+      && freshAudit.artifactId === delivery?.artifact_id
       ? freshAudit.data
       : plan?.music_audit;
+  const auditAction = delivery ? "刷新成片质检" : "检查时间线配乐";
   const missingMoods = plan?.library_coverage?.missing_moods ?? [];
   const microFlags = audit?.micro_flags ?? [];
   const [mapMode, setMapMode] = useState<"mood" | "duck">("mood");
@@ -251,10 +254,12 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
     setAuditErr("");
     try {
       const next = await invoke<MusicAuditSummary>("editor_music_audit", {
-        musicDensity: density,
-        persistAudit: false,
+        projectId: plan.project_id, expectedRevision: plan.revision,
+        expectedArtifactId: delivery?.artifact_id, videoPath: delivery?.output_path,
+        musicDensity: delivery ? undefined : density,
+        persistAudit: !!delivery,
       });
-      setFreshAudit({ projectId: plan.project_id, revision: plan.revision, data: next });
+      setFreshAudit({ projectId: plan.project_id, revision: plan.revision, artifactId: delivery?.artifact_id, data: next });
     } catch (err) {
       setAuditErr(publicErr(err, "刷新配乐质检失败"));
     } finally {
@@ -364,21 +369,21 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
         </label>
       </div>
       {audit && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <div className="hm-story-audit-row">
           <small>
-            覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
+            {freshAudit?.data !== audit ? "配乐方案预估" : delivery ? "当前成片对应的 A3" : "当前时间线 A3"} · 可听覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
             {" · "}{audit.unique_track_count ?? 0} 首曲目
             {(plan?.rectified_silence_count ?? 0) > 0 ? ` · 已自动纠偏 ${plan!.rectified_silence_count} 处过度静音` : ""}
           </small>
           <button type="button" className="hm-btn hm-btn-sm" disabled={auditing || busy || !plan} onClick={() => void refreshAudit()}>
-            {auditing ? "质检中…" : "刷新成片质检"}
+            {auditing ? "质检中…" : auditAction}
           </button>
         </div>
       )}
       {!audit && plan && (
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <div className="hm-story-audit-action">
           <button type="button" className="hm-btn hm-btn-sm" disabled={auditing || busy} onClick={() => void refreshAudit()}>
-            {auditing ? "质检中…" : "刷新成片质检"}
+            {auditing ? "质检中…" : auditAction}
           </button>
         </div>
       )}
@@ -401,7 +406,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
             {(active.local_silence_tail_ms ?? 0) > 0 ? ` · 尾段留白 ${(active.local_silence_tail_ms! / 1000).toFixed(1)}s` : ""}
           </span>
         </div>
-        <div className="hm-action-pair" style={{ gap: 4 }}>
+        <div className="hm-action-pair hm-story-mode-pair">
           <button type="button" className={`hm-btn hm-btn-sm ${mapMode === "mood" ? "hm-btn-primary" : ""}`}
             onClick={() => setMapMode("mood")}>情绪分段</button>
           <button type="button" className={`hm-btn hm-btn-sm ${mapMode === "duck" ? "hm-btn-primary" : ""}`}
@@ -417,7 +422,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
             ))}
           </div>
         ) : (
-          <svg viewBox="0 0 240 42" style={{ width: "100%", height: 42, background: "#0f131a", borderRadius: 6 }} aria-label="对白闪避梯形图">
+          <svg viewBox="0 0 240 42" className="hm-story-duck-svg" aria-label="对白闪避梯形图">
             <rect x="0" y="0" width="240" height="42" fill="transparent" />
             {ducking.spans.map(([a, b], i) => {
               const x0 = Math.max(0, ((a - ducking.attack_ms) / totalDurMs) * 240);
@@ -461,9 +466,9 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
       {microFlags.length > 0 && (
         <details className="hm-media-fold">
           <summary>20ms 微观声学体检（{microFlags.length} 处待复听）</summary>
-          <ul style={{ listStyle: "none", margin: "6px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+          <ul className="hm-story-micro-list">
             {microFlags.slice(0, 12).map((fl, i) => (
-              <li key={`${fl.code}-${fl.start_ms}-${i}`} style={{ fontSize: 11, color: fl.level === "high" ? "#fda4af" : "#fcd34d" }}>
+              <li key={`${fl.code}-${fl.start_ms}-${i}`} className={fl.level === "high" ? "is-high" : "is-warn"}>
                 <button type="button" className="hm-link-btn" onClick={() => seek(fl.start_ms)}>
                   {formatDurationShort(fl.start_ms)}
                 </button>{" "}
@@ -486,7 +491,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
     </section>
     <details className="hm-media-fold">
       <summary>本地持久化曲库{libStatus ? `（纯配乐 ${libStatus.instrumental_count} · 歌曲 ${libStatus.vocal_cn_count + libStatus.vocal_foreign_count}）` : ""}</summary>
-      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, fontSize: 11 }}>
+      <div className="hm-story-lib-list">
         {libStatus && (
           <small>
             已过滤音效 {libStatus.excluded_sfx_count} 条 · 成对伴奏 {libStatus.paired_song_count} 组
@@ -495,7 +500,7 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
           </small>
         )}
         {libStatus?.roots?.map((r) => (
-          <div key={r.path} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <div key={r.path} className="hm-story-lib-row">
             <span className="hm-ellipsis" title={r.path}>{r.label || r.path}</span>
             <button type="button" className="hm-btn hm-btn-sm" disabled={libBusy} onClick={() => void toggleRootPolicy(r)}>
               {r.policy === "auto_and_manual" ? "主力" : "仅高光"}

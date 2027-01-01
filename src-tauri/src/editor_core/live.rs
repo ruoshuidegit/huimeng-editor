@@ -82,6 +82,8 @@ pub struct LivePointer {
     pub project_path: String,
     pub project_id: String,
     pub active_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_artifact_id: Option<String>,
     pub phase: LivePhase,
     pub audit_status: LiveAuditStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +111,7 @@ fn new_default_pointer(project_path: &Path, project_id: &str, active_revision: u
         project_path: dunce::simplified(project_path).display().to_string(),
         project_id: project_id.to_string(),
         active_revision,
+        delivery_artifact_id: None,
         phase: LivePhase::Preparing,
         audit_status: LiveAuditStatus::Auditing,
         current_job: None,
@@ -173,6 +176,42 @@ pub fn read_live_pointer(project_path: &Path) -> Option<LivePointer> {
     Some(pointer)
 }
 
+/// 仅复核签收指针。其他任务完成后，同版上一次 MP4 的通过记录不能改变本次任务状态。
+pub(super) fn current_pointer(
+    path: &Path,
+    project: &super::model::ProjectFile,
+    delivery: &serde_json::Value,
+) -> Option<LivePointer> {
+    let mut ptr = read_live_pointer(path)?;
+    if ptr.project_id != project.project_id
+        || ptr.active_revision != project.revision
+        || Path::new(&ptr.project_path) != dunce::simplified(path)
+    {
+        return None;
+    }
+    let bound = ptr.delivery_artifact_id.is_some()
+        && ptr.delivery_artifact_id.as_deref() == delivery["artifact_id"].as_str();
+    if ptr.audit_status == LiveAuditStatus::Passed || ptr.phase == LivePhase::Finalized || (bound && ptr.current_job.is_none() && delivery["status"]=="passed") {
+        let status = if bound && ptr.current_job.is_none() {
+            delivery["status"].as_str().unwrap_or("pending")
+        } else {
+            "stale"
+        };
+        (ptr.phase, ptr.audit_status) = super::delivery::live_state(status);
+    } else if ptr.delivery_artifact_id.is_some() && !bound {
+        ptr.phase = LivePhase::ReviewReady;
+        ptr.audit_status = LiveAuditStatus::IssuesFound;
+    }
+    Some(ptr)
+}
+
+pub(crate) fn checked_pointer(
+    path: &Path,
+    project: &super::model::ProjectFile,
+) -> Option<LivePointer> {
+    current_pointer(path, project, &super::delivery::inspect_at(project,path))
+}
+
 pub fn write_live_pointer_atomic(
     project_path: &Path,
     pointer: &LivePointer,
@@ -200,6 +239,7 @@ pub fn write_live_pointer_atomic(
 }
 
 pub struct LiveProgressUpdate<'a> {
+    pub delivery_artifact_id: Option<&'a str>,
     pub phase: Option<LivePhase>,
     pub audit_status: Option<LiveAuditStatus>,
     pub job_id: Option<&'a str>,
@@ -218,11 +258,24 @@ pub fn update_live_progress(
     update: LiveProgressUpdate<'_>,
 ) -> Result<LivePointer, EditorError> {
     let mut ptr = read_live_pointer(project_path)
+        .filter(|p| p.project_id == project_id && Path::new(&p.project_path) == dunce::simplified(project_path))
         .unwrap_or_else(|| new_default_pointer(project_path, project_id, active_revision));
     let now = now_iso();
     ptr.project_path = dunce::simplified(project_path).display().to_string();
     ptr.project_id = project_id.to_string();
+    if ptr.active_revision != active_revision || (update.job_id.is_some() && !update.clear_job) {
+        ptr.phase = LivePhase::ReviewReady;
+        ptr.audit_status = LiveAuditStatus::Auditing;
+    }
+    ptr.delivery_artifact_id = update.delivery_artifact_id.map(str::to_owned);
+    if ptr.delivery_artifact_id.is_none() && (ptr.audit_status == LiveAuditStatus::Passed || ptr.phase == LivePhase::Finalized) {
+        ptr.phase = LivePhase::ReviewReady;
+        ptr.audit_status = LiveAuditStatus::Auditing;
+    }
     ptr.active_revision = active_revision;
+    if update.clear_job && update.job_id.zip(ptr.current_job.as_ref()).is_some_and(|(id, current)| id != current.job_id) {
+        return Err(EditorError::invalid_input("后台任务已切换，不能清除新任务进度"));
+    }
     if let Some(p) = update.phase {
         ptr.phase = p;
     }
@@ -299,11 +352,14 @@ pub fn publish_live_version(
     clear_job: bool,
 ) -> Result<LivePointer, EditorError> {
     let mut ptr = read_live_pointer(project_path)
+        .filter(|p| p.project_id == project_id && Path::new(&p.project_path) == dunce::simplified(project_path))
         .unwrap_or_else(|| new_default_pointer(project_path, project_id, entry.revision));
     let now = now_iso();
     ptr.project_path = dunce::simplified(project_path).display().to_string();
     ptr.project_id = project_id.to_string();
     ptr.active_revision = entry.revision;
+    ptr.delivery_artifact_id = matches!(entry.kind.as_str(), "render.mp4" | "render.post_finish")
+        .then(|| entry.version_id.clone());
     ptr.phase = phase;
     ptr.audit_status = audit_status;
     if let Some(hint) = focus_hint {
@@ -328,10 +384,28 @@ pub fn publish_live_version(
 }
 
 pub fn clear_stale_job(project_path: &Path) -> Result<Option<LivePointer>, EditorError> {
+    clear_job(project_path, None)
+}
+
+pub(super) fn clear_job_if_current(
+    project_path: &Path,
+    job_id: &str,
+) -> Result<Option<LivePointer>, EditorError> {
+    clear_job(project_path, Some(job_id))
+}
+
+fn clear_job(
+    project_path: &Path,
+    job_id: Option<&str>,
+) -> Result<Option<LivePointer>, EditorError> {
     let Some(mut ptr) = read_live_pointer(project_path) else {
         return Ok(None);
     };
-    if ptr.current_job.is_some() {
+    if ptr
+        .current_job
+        .as_ref()
+        .is_some_and(|j| job_id.map_or(j.stale, |id| j.job_id == id))
+    {
         ptr.current_job = None;
         ptr.updated_at = now_iso();
         write_live_pointer_atomic(project_path, &ptr)?;

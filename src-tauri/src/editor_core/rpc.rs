@@ -12,7 +12,6 @@ use super::ffmpeg::{
     parse_srt, probe_media, resolve_ffmpeg_tools,
 };
 use super::graphics::extract_contact_sheets;
-use super::jianying::export_with_styles;
 use super::model::{
     append_media_to_project, default_project_path_for_video, init_project_from_media_list,
     load_project, now_iso, push_project_snapshot, save_project_atomic, stable_uuid,
@@ -36,7 +35,87 @@ fn opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
 
 pub fn project_work_dir(project_path: &Path) -> PathBuf {
     let parent = project_path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(".hm_cache")
+    let cache = parent.join(".hm_cache");
+    if project_path.file_name().is_some_and(|n| n=="project.hmproj.json") {
+        cache
+    } else {
+        cache.join(super::workspace::scope(project_path))
+    }
+}
+
+/// 路由由方法确定，显式提供的格式必须与该方法一致。省略时维持旧版默认值。
+pub fn validate_export_format(method: &str, params: &Value) -> Result<(), EditorError> {
+    let formats: &[&str] = match method {
+        "render.mp4" | "render.post_finish" => &["mp4"],
+        "export.otio"=>&["otio"],
+        "export.fcpxml"=>&["fcpxml"],
+        "export.premiere_xml"=>&["premiere_xml"],
+        "export.jianying" => &["jianying", "jianying-zip"],
+        "export.stems" => &["wav", "mp3"],
+        "export.clips_zip" => &["clips-zip", "zip"],
+        _ => return Ok(()),
+    };
+    for value in [params.get("format"), params["config"].get("format")]
+        .into_iter()
+        .flatten()
+    {
+        let valid = value.as_str().is_some_and(|f| {
+            formats.contains(&f)
+                || (method == "export.stems"
+                    && formats
+                        .iter()
+                        .any(|name| f.trim().eq_ignore_ascii_case(name)))
+        });
+        if !valid {
+            return Err(EditorError::invalid_input(format!(
+                "导出格式与 {method} 不匹配"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 即使超限发生在旧工程中，也要在导出文件创建之前拒绝，防止有文件无回执。
+pub(super) fn preflight_export(
+    method: &str,
+    params: &Value,
+    project: &ProjectFile,
+    project_path: &Path,
+) -> Result<(), EditorError> {
+    if let Some(k)=super::nle_export::kind(method){
+        super::model::check_project_capacity(project)?;
+        return super::nle_export::preflight(project,project_path,k,params)
+    }
+    if !matches!(
+        method,
+        "render.mp4"
+            | "render.post_finish"
+            | "export.jianying"
+            | "export.stems"
+            | "export.clips_zip"
+    ) {
+        return Ok(());
+    }
+    super::model::check_project_capacity(project)?;
+    if (params["expected_cloud_binding"].is_object()||params["require_approved_selection"]==true)
+        && !super::sync_preview::issues(project).is_empty(){
+        return Err(EditorError::new("CLOUD_SOURCE_DRIFTED",409,"存在待确认选片、缺镜或本地偏离，请核对本集实际用片"))
+    }
+    if let Some(output) = opt_str(params, "output_path") {
+        let path = Path::new(output);
+        if output.to_lowercase().ends_with(".hmproj.json")
+            || super::render::canonical_path_key(path)
+                == super::render::canonical_path_key(project_path)
+            || path
+                .canonicalize()
+                .is_ok_and(|p| storage::collect_project_referenced_paths(project).contains(&p))
+        {
+            return Err(EditorError::invalid_input(
+                "导出路径与工程或素材冲突，请选择其他位置",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn collect_video_paths(params: &Value) -> Result<Vec<PathBuf>, EditorError> {
@@ -84,11 +163,16 @@ pub fn dispatch_smart(
     params: &Value,
     explicit_project_path: Option<&Path>,
 ) -> Result<Value, EditorError> {
+    validate_export_format(method, params)?;
+    if method=="qc.diff_regression"&&!cfg!(feature="commercial-gui")&&explicit_project_path.is_none()
+        && ["before","after"].iter().all(|k|params[k].as_str().is_some_and(|s|Path::new(s).is_file())){
+        return super::regression::compare_files(params)
+    }
     let allow_headless_override = !cfg!(feature = "commercial-gui")
         && std::env::var("HM_EDIT_HEADLESS").ok().as_deref() == Some("1");
     if !allow_headless_override {
         if let Some(session) = super::server::discover_live_session() {
-            let should_route_live = if matches!(
+            let should_route_live = if method.starts_with("model.")||matches!(
                 method,
                 "project.open"
                     | "project.list"
@@ -143,6 +227,46 @@ pub fn dispatch_smart(
     execute_headless(method, params, explicit_project_path)
 }
 
+/// 只将本轮音画证据合入同一产物。期间新增的批注与未采纳草案从最新工程保留。
+fn check_headless_delivery(
+    path: &Path,
+    base: &ProjectFile,
+    params: &Value,
+) -> Result<Value, EditorError> {
+    super::server::validate_project_guard(base, path, params)?;
+    let video = Path::new(req_str(params, "video_path")?);
+    let expected = super::delivery::for_file(base, video);
+    let key = super::av_sync::timeline_key(base)?;
+    let current = || {
+        let next = load_project(path)?;
+        if next.project_id != base.project_id
+            || next.last_delivery != base.last_delivery
+            || super::av_sync::timeline_key(&next)? != key
+        {
+            return Err(super::workspace::conflict());
+        }
+        Ok(next)
+    };
+    let report = super::av_sync::run(
+        Some(base),
+        Some(path),
+        video,
+        None,
+        params["apply"] == true,
+        || current().map(|_| ()),
+    )?;
+    if let Some(mut receipt) = expected {
+        let mut latest = current()?;
+        if super::delivery::for_file(&latest, video).as_ref() != Some(&receipt) {
+            return Err(super::workspace::conflict());
+        }
+        receipt.record_sync(path, &report)?;
+        latest.last_delivery = Some(receipt);
+        save_project_atomic(path, &latest)?;
+    }
+    serde_json::to_value(report).map_err(|_| EditorError::io_error("无法读取同步检测结果"))
+}
+
 /// Dispatch a command directly in headless mode on disk (`project_path`).
 pub fn execute_headless(
     method: &str,
@@ -150,6 +274,12 @@ pub fn execute_headless(
     explicit_project_path: Option<&Path>,
 ) -> Result<Value, EditorError> {
     ensure_headless_permitted(method)?;
+    if method.starts_with("model."){return super::model_hub::query(method,params)}
+    if method=="layout.evaluate"{return super::hard_sub_detect::evaluate(params)}
+    if method=="alignment.evaluate"{return super::speech_timing::evaluate(params)}
+    if method=="qc.diff_regression"&&explicit_project_path.is_none()&&params.get("project_path").is_none(){
+        return super::regression::compare_files(params)
+    }
     match method {
         "doctor" => {
             let report = build_doctor_report(None);
@@ -182,6 +312,7 @@ pub fn execute_headless(
         "library.configure" => {
             return handle_library_configure(params);
         }
+        "library.tags"=>return super::library_tags::handle(&super::model::editor_data_root()?,params),
         "library.search" => {
             return handle_library_search(params);
         }
@@ -292,6 +423,9 @@ pub fn execute_headless(
 
     let proj_path = resolve_headless_project_path(params, explicit_project_path)?;
     let mut project = load_project(&proj_path)?;
+    if matches!(method,"qc.check"|"sync.check"){
+        return check_headless_delivery(&proj_path,&project,params)
+    }
     let result = execute_on_loaded_project(method, params, &mut project, &proj_path)?;
     if !should_skip_save(method, params) {
         save_project_atomic(&proj_path, &project)?;
@@ -301,14 +435,17 @@ pub fn execute_headless(
 
 /// 单一真源：判断 RPC 方法是否不修改工程文件，避免 `execute_headless` 与 `dispatch_live_rpc` 漂移。
 pub fn should_skip_save(method: &str, params: &Value) -> bool {
+    if method=="clip.cancel" || (matches!(method,"clip.reverse"|"clip.freeze_frame") && params["confirm"]!=true){return true}
+    if method.starts_with("model."){return true}
     let is_dry_run = params["dry_run"].as_bool() == Some(true);
     let persist = params["persist"].as_bool() == Some(true);
-    let persist_audit = params["persist_audit"].as_bool() == Some(true)
-        || (method == "music.audit"
-            && opt_str(params, "video_path").is_some_and(|s| !s.trim().is_empty()));
+    let persist_audit = params["persist_audit"].as_bool().unwrap_or_else(||
+        method == "music.audit" && opt_str(params,"video_path").is_some());
     matches!(
         method,
-        "project.inspect"
+        "audio.compare"|"library.tags"|"beat.query"|"beat.evaluate"|"template.inspect"|"series.inspect"| "qc.joint" | "qc.benchmark" | "dialogue.compare" | "candidate.rank" | "layout.evaluate" | "alignment.evaluate" | "layout.preview" | "words.list" | "words.source" | "project.inspect" | "project.upgrade" | "project.portable" | "project.recover"
+            | "analysis.request" | "media.query" | "media.inventory" | "observation.record" | "trace.output" | "cut.evaluate"
+            | "version.list" | "review.attachment" | "qc.diff_regression" | "queue.submit" | "queue.status" | "queue.cancel" | "queue.resume"
             | "project.summary"
             | "review.list"
             | "overlay.list"
@@ -322,29 +459,30 @@ pub fn should_skip_save(method: &str, params: &Value) -> bool {
             | "library.audition"
             | "audio.audition_join"
             | "audio.audition_mix"
-    ) || (method == "music.audit" && !persist_audit)
+    ) || (matches!(method,"audio.denoise"|"beat.record"|"beat.detect"|"template.apply"|"series.plan"|"qc.handoff"|"timeline.plan"|"candidate.attach"|"candidate.replace"|"dialogue.reaction"|"polish.select"|"history.revert"|"media.relink") && params["confirm"]!=true)
+        || (method == "music.audit" && !persist_audit)
         || (method == "score.auto_plan" && !persist)
         || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
 }
 
+fn delivery_view(
+    project: &ProjectFile,
+    project_path: &Path,
+) -> (Value, super::live::LivePhase, super::live::LiveAuditStatus) {
+    let mut delivery = super::delivery::inspect_at(project,project_path);
+    let (phase, audit_status) = super::live::current_pointer(project_path, project, &delivery)
+        .map(|ptr| (ptr.phase, ptr.audit_status))
+        .unwrap_or_else(|| super::delivery::live_state(delivery["status"].as_str().unwrap_or("pending")));
+    // 只收紧当前操作的结论，保留上次 MP4 的原始分项回执。
+    if delivery["status"] == "passed" && audit_status != super::live::LiveAuditStatus::Passed {
+        delivery["status"] = json!("pending");
+    }
+    (delivery, phase, audit_status)
+}
+
 pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine: &str) -> Value {
-    let ptr = super::live::read_live_pointer(project_path);
-    let phase = ptr
-        .as_ref()
-        .map(|p| match p.phase {
-            super::live::LivePhase::Preparing => "preparing",
-            super::live::LivePhase::ReviewReady => "review_ready",
-            super::live::LivePhase::Finalized => "finalized",
-        })
-        .unwrap_or("review_ready");
-    let audit_status = ptr
-        .as_ref()
-        .map(|p| match p.audit_status {
-            super::live::LiveAuditStatus::Auditing => "auditing",
-            super::live::LiveAuditStatus::Passed => "passed",
-            super::live::LiveAuditStatus::IssuesFound => "issues_found",
-        })
-        .unwrap_or("auditing");
+    let (delivery, phase, audit_status) = delivery_view(project, project_path);
+    let delivery_status = delivery["status"].as_str().unwrap_or("pending");
     let video_clips: usize = project
         .tracks
         .iter()
@@ -395,30 +533,36 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
         .iter()
         .filter(|c| c.track_id == "a3")
         .count();
-    let polish_applied = project
-        .pending_drafts
-        .iter()
-        .rev()
-        .find(|d| d.source == "smart_polish")
-        .is_some_and(|d| d.status == super::model::DraftStatus::Applied)
-        || project
-            .last_polish_review
-            .as_ref()
-            .is_some_and(|r| r.no_changes && r.revision == project.revision);
+    let polish_applied=super::editorial::reviewed(project);
     let name_short: String = project.name.chars().take(64).collect();
-    let latest_mp4 = project.last_render.as_ref().map(|r| r.output_path.clone());
+    let latest_mp4 = delivery["output_path"].as_str();
     let jianying_dir = project
         .last_jianying_export
         .as_ref()
         .map(|r| r.draft_dir.clone());
     let mut out = json!({
         "schema_version": 1,
+        "write_seq": project.write_seq.get(),
         "engine": engine,
         "project_name": name_short,
         "project_path": dunce::simplified(project_path).display().to_string(),
         "revision": project.revision,
+        "sealed_versions":project.workspace.versions.len(),
+        "main_track_magnet":project.main_track_magnet,
+        "review_gaps":project.workspace.edits.gaps,
+        "anchor_warnings":project.workspace.guidance.warnings,
+        "layout_warnings":project.workspace.guidance.layout_warnings,
+        "source_episodes":project.workspace.episodes,
+        "selection_issues":super::sync_preview::issues(project),
         "phase": phase,
         "audit_status": audit_status,
+        "delivery_status": delivery_status,
+        "handoffs":super::joint_qc::packages(project),
+        "joint_status":delivery["joint_status"],"technical_status":delivery["technical_status"],
+        "polish_current":polish_applied,
+        "artifact_id": delivery["artifact_id"],
+        "repair": delivery["repair"],
+        "post_finish":delivery["post_finish"],
         "duration_ms": project.total_duration_ms(),
         "aspect_ratio": project.aspect_ratio,
         "counts": {
@@ -427,6 +571,7 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
             "bgm_clips": bgm_clips,
             "subtitles": project.subtitles.len(),
             "intro_cards": intro_cards,
+            "pending_intro_reviews": project.pending_intro_reviews.len(),
             "plot_cards": plot_cards,
             "cast_count": cast_count,
             "score_cues": score_cues,
@@ -447,6 +592,8 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
             "latest_mp4": latest_mp4,
             "jianying_dir": jianying_dir,
         },
+        "pending_intro_reviews": project.pending_intro_reviews,
+        "intro_card_audit": super::cast_intro::audit_intro_cards(project),
         "cloud_binding": project.cloud_binding.as_ref().map(|b| json!({
             "project_id": b.project_id,
             "episode_ids": b.episode_ids,
@@ -458,11 +605,31 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
             "可在桌面端按 C 对比原片与当前版，按 N 添加修改批注"
         },
     });
-    // 严格保证结构化速报不超过 2048 UTF-8 字节。
-    if serde_json::to_vec(&out).map(|b| b.len()).unwrap_or(0) > 2048 {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("outputs".to_string(), json!({}));
-            obj.insert("next_hint".to_string(), json!(""));
+    if project.workspace.required.iter().any(|v|v=="sound-style-v1"){
+        out["sound_style"]=json!({"series_version":project.workspace.sound_style.series.as_ref().and_then(|v|v["version"].as_str()),
+        "denoise_backend":super::dialogue_finish::backend(&project.audio_mix).unwrap_or("unavailable"),"beat_sources":project.workspace.sound_style.beats.len()});
+    }
+    // 大型候选板和逐镜证据留在 project.inspect。精简时先保留当前产物及各项结论。
+    let oversized=|v:&Value|serde_json::to_vec(v).is_ok_and(|bytes|bytes.len()>2048);
+    if oversized(&out){
+        for key in ["source_episodes","review_gaps","anchor_warnings","layout_warnings","selection_issues","pending_intro_reviews"]{
+            let count=out[key].as_array().map(Vec::len).or_else(||out[key].as_object().map(|v|v.len())).unwrap_or(0);
+            out["counts"][key]=json!(count);
+            out.as_object_mut().unwrap().remove(key);
+        }
+        out.as_object_mut().unwrap().remove("intro_card_audit");
+        if let Some(artifacts)=out["handoffs"].as_object_mut(){
+            for record in artifacts.values_mut(){*record=json!({"status":record["status"],"artifact_id":record["artifact_id"]})}
+        }
+        out["next_hint"]=json!("详细证据见 project.inspect");
+        for key in ["project_path","repair","post_finish","cloud_binding","outputs","project_name","pipeline","engine"]{
+            if !oversized(&out){break}
+            out[key]=Value::Null;
+        }
+        if oversized(&out){
+            out=json!({"schema_version":1,"revision":project.revision,"phase":phase,"audit_status":audit_status,
+                "delivery_status":delivery_status,"joint_status":delivery["joint_status"],"technical_status":delivery["technical_status"],
+                "artifact_id":delivery["artifact_id"].as_str().filter(|s|s.len()<=128),"polish_current":polish_applied,"compact":true});
         }
     }
     out
@@ -545,6 +712,63 @@ pub fn execute_on_loaded_project(
     project: &mut ProjectFile,
     project_path: &Path,
 ) -> Result<Value, EditorError> {
+    use super::workspace as ws;
+    if method.starts_with("model."){return super::model_hub::query(method,params)}
+    let key=params["idempotency_key"].as_str().filter(|_|matches!(method,"draft.propose"|"draft.apply"|"review.add"));
+    let signature=ws::digest(&(method,params))?;
+    if let Some(key)=key{
+        ws::checked_id(key)?;
+        if let Some(r)=project.workspace.requests.get(key){
+            if r.digest!=signature{return Err(EditorError::new("IDEMPOTENCY_CONFLICT",409,"同一请求号不能用于不同操作"))}
+            return Ok(r.result.clone())
+        }
+    }
+    if !should_skip_save(method,params){ws::editable(project)?;}
+    if params["expected_write_seq"].as_u64().is_some_and(|n|n!=project.write_seq.get()){return Err(ws::conflict())}
+    if params["expected_project_id"].as_str().is_some_and(|id|id!=project.project_id){return Err(ws::conflict())}
+    if method!="draft.apply" && params["expected_revision"].as_u64().is_some_and(|v|v!=project.revision){
+        return Err(EditorError::revision_conflict(params["expected_revision"].as_u64().unwrap(),project.revision))
+    }
+    let mut candidate=project.clone();
+    let mut data=execute_inner(method,params,&mut candidate,project_path)?;
+    if let Some(kind)=method.strip_prefix("export.").filter(|k|matches!(*k,"stems"|"clips_zip"|"jianying"|"otio"|"fcpxml"|"premiere_xml")){
+        let receipt=super::joint_qc::register_package(&mut candidate,kind)?;
+        data["receipt"]=receipt;
+    }
+    if candidate.revision!=project.revision && !matches!(method,"draft.undo"|"draft.redo"|"history.undo"|"history.redo"){
+        if method=="audio.mix"{super::dialogue_finish::guard_mix(project,&candidate)?;}
+        if method!="audio.denoise"&&super::dialogue_finish::remap(project,&mut candidate)?&&data.is_object(){
+            data["denoise_windows"]=json!(candidate.audio_mix.denoise_windows);
+        }
+        if matches!(method,"clip.remove"|"clip.paste"|"clip.reorder"){super::words::preserve(project,&mut candidate);}
+        super::words::reanchor_linked_items(&mut candidate)?;
+        super::editorial::guard_locked(project,&candidate)?;
+        if !candidate.workspace.guidance.warnings.is_empty()&&data.is_object(){
+            data["anchor_warnings"]=json!(candidate.workspace.guidance.warnings);
+        }
+    }
+    if method=="draft.propose"{
+        let draft=candidate.pending_drafts.last().ok_or_else(ws::conflict)?;
+        data["plan_digest"]=json!(ws::digest(&draft.ops)?);
+    }
+    if !should_skip_save(method,params){
+        if !matches!(method,"template.apply"|"draft.undo"|"draft.redo"|"history.undo"|"history.redo"){
+            super::templates::enforce(project,&candidate)?;
+        }
+        if super::sound_style::used(&candidate){super::sound_style::mark(&mut candidate);}
+        super::model::check_project_capacity(&candidate)?;
+        if let Some(key)=key{candidate.workspace.requests.insert(key.into(),ws::Request{digest:signature,result:data.clone()});}
+        *project=candidate;
+    }
+    Ok(data)
+}
+
+fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path:&Path)->Result<Value,EditorError>{
+    if matches!(method,"clip.remove"|"clip.reorder") && params.get("kind").is_some_and(|v|v!="video"){
+        return Err(EditorError::invalid_input("主画面操作只接受视频片段，请使用对应的音频操作"))
+    }
+    validate_export_format(method, params)?;
+    preflight_export(method, params, project, project_path)?;
     if matches!(
         method,
         "clip.trim"
@@ -569,7 +793,31 @@ pub fn execute_on_loaded_project(
     let work_dir = project_work_dir(project_path);
 
     match method {
+        "library.tags"=>super::library_tags::handle(&super::model::editor_data_root()?,params),
+        "audio.denoise"|"audio.compare"|"beat.record"|"beat.detect"|"beat.evaluate"|"beat.query"|"template.inspect"|"template.apply"|"series.inspect"|"series.plan"=>super::sound_style::handle(project,project_path,method,params),
+        "qc.handoff"|"qc.joint"|"qc.accept"|"qc.record"|"qc.benchmark"=>super::joint_qc::handle(project,project_path,method,params),
+        "timeline.plan"|"candidate.rank"|"candidate.attach"|"candidate.replace"|"dialogue.reaction"|"dialogue.compare"|"polish.select"=>super::editorial::handle(project,method,params,project_path),
+        "clip.reorder"|"clip.paste"|"clip.remove" if params["kind"]!="audio" &&
+            (project.main_track_magnet.is_some()||!project.workspace.edits.empty()||!project.workspace.guidance.empty())=>{
+            let mut args=params.clone();args["action"]=json!(&method[5..]);
+            super::editorial::apply_plan(project,&args,"timeline",true)
+        }
+        "layout.evaluate"=>super::hard_sub_detect::evaluate(params),
+        "alignment.evaluate"=>super::speech_timing::evaluate(params),
+        "layout.record"|"layout.preview"|"layout.apply"=>super::hard_sub_detect::handle(project,method,params),
+        "words.list"|"words.source"|"transcript.record"|"transcript.activate"|"anchor.set"|"anchor.detach"|"anchor.remove"=>super::words::handle(method,params,project),
+        "version.list"|"version.seal"|"review.verify"|"review.attachment"|"history.revert"=>super::review::handle(method,params,project,project_path),
+        "analysis.request"|"media.query"|"media.inventory"|"media.relink"|"trace.output"|"cut.evaluate"|"observation.record"|"project.upgrade"|"project.portable"=>super::media_index::handle(method,params,project,project_path),
+        "qc.diff_regression"=>super::regression::compare(project,project_path,params),
+        "project.recover"=>super::workspace::recover(project_path),
+        "clip.freeze_frame"|"clip.reverse"|"clip.cancel"=>super::picture::handle(project,project_path,method,params),
+        "queue.submit"|"queue.status"|"queue.cancel"|"queue.resume"=>super::queue::handle(method,params,project,project_path),
+        "cloud.sync_apply"=>super::sync_preview::apply(project,project_path,params),
         "project.inspect" => Ok(json!({
+            "series_context":super::series::context(project),
+            "polish_current":super::editorial::reviewed(project),
+            "handoffs":super::joint_qc::packages(project),
+            "delivery": delivery_view(project, project_path).0,
             "project_path": dunce::simplified(project_path).display().to_string(),
             "project": project
         })),
@@ -599,7 +847,7 @@ pub fn execute_on_loaded_project(
                     "单个工程最多保留 {MAX_REVIEW_NOTES} 条审片批注，请先清理已忽略或已处理项"
                 )));
             }
-            let target_type = opt_str(params, "target_type").unwrap_or("range");
+            let target_type = opt_str(params, "target_type").unwrap_or(if params["region"].is_object(){"region"}else{"range"});
             let target_id = opt_str(params, "target_id").map(ToString::to_string);
             let start_ms = params["start_ms"]
                 .as_u64()
@@ -611,11 +859,17 @@ pub fn execute_on_loaded_project(
             let clean_comment =
                 validate_review_note_input(target_type, start_ms, end_ms, category, comment, "open")?;
             let now = now_iso();
-            let note_id = stable_uuid(
-                &project.project_id,
-                &format!("note:{}:{}:{}:{}", project.review_notes.len(), start_ms, end_ms, now),
-            );
+            let note_id=uuid::Uuid::new_v4().to_string();
+            let region=params.get("region").filter(|v|!v.is_null()).map(|r|super::review::region(project_path,project,r)).transpose()?;
+            if let Some(r)=&region{
+                if !(start_ms<=r.frame_ms&&r.frame_ms<=end_ms)||end_ms>super::review::version(project,&r.version_id)?.duration_ms{
+                    return Err(EditorError::invalid_input("批注区间未覆盖指定画面或已越界"))
+                }
+                if let Some(id)=&target_id {super::review::check_target(project,r,target_type,id)?;}
+            }
+            if target_type=="region"&&region.is_none(){return Err(EditorError::invalid_input("区域批注缺少画面"))}
             let note = ReviewNote {
+                update_seq: 1, region, verification: None,
                 note_id,
                 created_revision: project.revision,
                 target_type: target_type.to_string(),
@@ -638,7 +892,23 @@ pub fn execute_on_loaded_project(
             }))
         }
         "review.update" => {
+            let region=params.get("region").filter(|v|!v.is_null()).map(|r|super::review::region(project_path,project,r)).transpose()?;
             let note_id = req_str(params, "note_id")?;
+            let expected=project.review_notes.iter().find(|n|n.note_id==note_id);
+            let prior_region=expected.and_then(|n|n.region.as_ref());
+            let updated_region=if params.get("region").is_some(){region.as_ref()}else{prior_region};
+            if let Some(r)=updated_region{
+                let begin=params["start_ms"].as_u64().or_else(||expected.map(|n|n.start_ms)).unwrap_or(0);
+                let end=params["end_ms"].as_u64().or_else(||expected.map(|n|n.end_ms)).unwrap_or(0);
+                let v=super::review::version(project,&r.version_id)?;
+                if begin>r.frame_ms||end<r.frame_ms||end>v.duration_ms{return Err(EditorError::invalid_input("更新区间未包含批注代表帧"))}
+                if ["region","target_id","target_type"].iter().any(|k|params.get(k).is_some()){
+                    let target=if params.get("target_id").is_some(){params["target_id"].as_str()}else{expected.and_then(|n|n.target_id.as_deref())};
+                    let kind=opt_str(params,"target_type").or_else(||expected.map(|n|n.target_type.as_str())).unwrap_or("region");
+                    if let Some(id)=target{super::review::check_target(project,r,kind,id)?;}
+                }
+            }
+            let has_region = updated_region.is_some();
             let Some(note) = project
                 .review_notes
                 .iter_mut()
@@ -646,6 +916,7 @@ pub fn execute_on_loaded_project(
             else {
                 return Err(EditorError::not_found(format!("未找到批注: {note_id}")));
             };
+            if params["expected_note_seq"].as_u64().is_some_and(|n|n!=note.update_seq){return Err(super::workspace::conflict())}
             let next_target_type = opt_str(params, "target_type").unwrap_or(note.target_type.as_str()).to_string();
             let next_start = params["start_ms"].as_u64().unwrap_or(note.start_ms);
             let next_end = params["end_ms"].as_u64().unwrap_or(note.end_ms);
@@ -660,12 +931,17 @@ pub fn execute_on_loaded_project(
                 &next_comment,
                 &next_status,
             )?;
+            if next_target_type=="region"&&!has_region{return Err(EditorError::invalid_input("区域批注缺少画面"))}
+            if params.get("region").is_some(){note.region=region;}
+            if params.get("target_id").is_some(){note.target_id=params["target_id"].as_str().map(str::to_owned);}
+            if next_status!="addressed"{note.resolved_by_draft_id=None;}
             note.target_type = next_target_type;
             note.start_ms = next_start;
             note.end_ms = next_end;
             note.category = next_category;
             note.comment = clean_comment;
             note.status = next_status;
+            note.update_seq+=1;note.verification=None;
             note.updated_at = now_iso();
             let updated = note.clone();
             project.touch();
@@ -687,12 +963,14 @@ pub fn execute_on_loaded_project(
             else {
                 return Err(EditorError::not_found(format!("未找到批注: {note_id}")));
             };
+            if params["expected_note_seq"].as_u64().is_some_and(|n|n!=note.update_seq){return Err(super::workspace::conflict())}
             note.status = status.to_string();
             if status == "open" {
                 note.resolved_by_draft_id = None;
             } else if let Some(draft_id) = opt_str(params, "resolved_by_draft_id") {
                 note.resolved_by_draft_id = Some(draft_id.to_string());
             }
+            note.update_seq+=1;note.verification=None;
             note.updated_at = now_iso();
             let updated = note.clone();
             project.touch();
@@ -877,6 +1155,9 @@ pub fn execute_on_loaded_project(
             let summary = opt_str(params, "summary").unwrap_or("Agent 提交的剪辑包装草案");
             let ops: Vec<EditOp> = serde_json::from_value(params["ops"].clone())
                 .map_err(|err| EditorError::invalid_input(format!("ops 格式无效: {err}")))?;
+            if ops.iter().any(|op|matches!(op,EditOp::DeleteRange{force_speech_cut:true,..})){
+                return Err(EditorError::speech_protected("外部草案不能绕过对白保护，请按原词逐项试听"))
+            }
             if ops.iter().any(|op| matches!(op, EditOp::SmartPolish { .. })) {
                 return Err(EditorError::invalid_input("请在本地剪辑窗口生成精剪方案"));
             }
@@ -906,8 +1187,15 @@ pub fn execute_on_loaded_project(
             let draft_id = req_str(params, "draft_id")?;
             let expected_revision = params["expected_revision"].as_u64();
             let allow_rebase = params["rebase"].as_bool().unwrap_or(false);
+            if let Some(expected)=params["plan_digest"].as_str(){
+                if project.workspace.draft_inputs.get(draft_id).map(String::as_str)!=Some(expected){return Err(super::workspace::conflict())}
+            }
             let applied =
                 super::draft::apply_draft_with_options(project, draft_id, expected_revision, allow_rebase)?;
+            if let Some(turn)=params["turn_id"].as_str(){
+                super::workspace::checked_id(turn)?;
+                if let Some(row)=project.workspace.decisions.last_mut(){row.turn=turn.into();}
+            }
             Ok(json!({
                 "new_revision": project.revision,
                 "applied_draft": applied,
@@ -981,6 +1269,7 @@ pub fn execute_on_loaded_project(
                 &format!("aclip:{track_id}:{start_ms}:{clean_path}:{}", project.revision),
             );
             let clip = AudioClip {
+                word_anchor: None,
                 clip_id,
                 track_id,
                 label: label.clone(),
@@ -1051,6 +1340,9 @@ pub fn execute_on_loaded_project(
             }))
         }
         "audio.mix" => {
+            if params.get("denoise_backend").is_some()||params.get("denoise_windows").is_some(){
+                return Err(EditorError::invalid_input("请先用 audio.denoise 预览并确认窗口与后端"))
+            }
             push_project_snapshot(project, "更新多轨混音参数");
             let prev_music_duck = project.audio_mix.music_duck;
             let explicit_bgm_vol = params["bgm_volume"].as_f64().is_some();
@@ -1548,6 +1840,7 @@ pub fn execute_on_loaded_project(
                 );
                 let mut cloned = src;
                 cloned.clip_id = new_id.clone();
+                cloned.word_anchor=None;
                 cloned.start_ms = at_ms;
                 cloned.locked = false;
                 push_project_snapshot(project, "粘贴音频片段");
@@ -1676,23 +1969,7 @@ pub fn execute_on_loaded_project(
                     ..o.clone()
                 },
             );
-            project.audio_clips = super::draft::ripple_timed_items(
-                &project.audio_clips,
-                rem_s,
-                rem_e,
-                |c| (c.start_ms, c.end_ms()),
-                |c, ns, ne| {
-                    let mut next = c.clone();
-                    if c.start_ms < rem_e && c.end_ms() > rem_e && c.start_ms >= rem_s {
-                        let cut_head = rem_e - c.start_ms;
-                        let src_adv = ((cut_head as f64) * c.speed.max(0.1)).round() as u64;
-                        next.source_in_ms = c.source_in_ms.saturating_add(src_adv);
-                    }
-                    next.start_ms = ns;
-                    next.duration_ms = ne.saturating_sub(ns).max(1);
-                    next
-                },
-            );
+            super::draft::ripple_audio(project,rem_s,rem_e)?;
             if let Some(ref mut sp) = project.score_plan {
                 sp.cues = super::draft::ripple_timed_items(
                     &sp.cues,
@@ -1809,6 +2086,7 @@ pub fn execute_on_loaded_project(
                 &format!("detach:{}:{}", target.clip_id, project.revision),
             );
             let audio_clip = AudioClip {
+                word_anchor: None,
                 clip_id: aclip_id,
                 track_id: "a2".to_string(),
                 label: format!("原声 · {}", target.label),
@@ -2072,6 +2350,18 @@ pub fn execute_on_loaded_project(
                 .and_then(|id| project.overlays.iter().find(|o| o.overlay_id == id))
                 .or_else(|| project.overlays.iter().find(|o| !before_ids.contains(&o.overlay_id)))
                 .cloned();
+            if slot_type == "character_intro" {
+                let norm = |s: &str| {
+                    s.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>()
+                };
+                let added_key = norm(text);
+                project
+                    .pending_intro_reviews
+                    .retain(|item| norm(&item.name) != added_key);
+            }
             Ok(json!({
                 "revision": project.revision,
                 "overlay": added,
@@ -2230,6 +2520,7 @@ pub fn execute_on_loaded_project(
                         continue;
                     }
                     project.audio_clips.push(AudioClip {
+                        word_anchor: None,
                         clip_id: req.cue_id.clone(),
                         track_id: "a6".to_string(),
                         label: req.label.clone().unwrap_or_else(|| pl.category.clone()),
@@ -2314,7 +2605,12 @@ pub fn execute_on_loaded_project(
                 .map(PathBuf::from)
                 .unwrap_or(default_out);
             let target_lufs = params["target_lufs"].as_f64();
-            let report = render_project_mp4(&tools, project, &output_path, &work_dir, target_lufs)?;
+            let (tmp,dest)=super::workspace::stage(&output_path)?;
+            let mut report = render_project_mp4(&tools, project, &tmp, &work_dir, target_lufs)?;
+            super::workspace::enqueue(project,&tmp,&dest)?;
+            report.output_path=dest.display().to_string();
+            if let Some(r)=project.last_delivery.as_mut(){r.output_path=report.output_path.clone();}
+            project.last_render=Some(report.clone());
             serde_json::to_value(report)
                 .map_err(|e| EditorError::io_error(format!("序列化导出报告失败: {e}")))
         }
@@ -2334,29 +2630,54 @@ pub fn execute_on_loaded_project(
                 params.clone()
             };
             let mut cfg: super::post_finish::PostFinishConfig =
-                serde_json::from_value(cfg_val).unwrap_or_default();
+                serde_json::from_value(cfg_val).map_err(|_|EditorError::invalid_input("请核对精修帧率、补帧及降噪参数"))?;
             if let Some(fps) = params["target_fps"].as_f64() {
                 cfg.target_fps = fps;
             }
             if let Some(lufs) = params["target_lufs"].as_f64() {
                 cfg.target_lufs = Some(lufs);
             }
-            let report = super::post_finish::run_post_finish(
+            let (tmp,dest)=super::workspace::stage(&output_path)?;
+            let clock_dir=work_dir.join("finish-clocks");
+            super::workspace::dir(&clock_dir)?;
+            let pending=tempfile::tempdir_in(&clock_dir).map_err(super::workspace::io_error)?;
+            let clock=pending.path().join("clock.mov");
+            let mut report = super::post_finish::run_with_clock(
                 &tools,
                 project,
-                &output_path,
+                &tmp,
                 &work_dir,
                 &cfg,
+                Some(&clock),
             )?;
+            let mut receipt=super::delivery::DeliveryReceipt::record(project,"render.post_finish",&tmp,report.passed,report.music_audit.as_ref())?;
+            super::workspace::enqueue(project,&tmp,&dest)?;
+            receipt.output_path=dest.display().to_string();
+            report.output_path=receipt.output_path.clone();
+            let staged_report=report.verified_json_path.clone().map(PathBuf::from);
+            if let Some(old)=report.verified_json_path.clone(){
+                let side=dest.with_extension("verified.json");
+                if side.exists(){return Err(super::workspace::conflict())}
+                report.verified_json_path=Some(side.display().to_string());
+                super::workspace::write(Path::new(&old),&report)?;
+                super::workspace::enqueue(project,Path::new(&old),&side)?;
+            }
+            receipt.bind_finish(&cfg,&report,staged_report.as_deref())?;
+            let (staged_clock,clock_path)=super::workspace::stage(&clock_dir.join(format!("{}.mov",receipt.artifact_id)))?;
+            std::fs::rename(&clock,&staged_clock).map_err(super::workspace::io_error)?;
+            receipt.bind_clock(&staged_clock)?;
+            super::workspace::enqueue(project,&staged_clock,&clock_path)?;
+            project.last_delivery=Some(receipt);
             serde_json::to_value(report)
                 .map_err(|e| EditorError::io_error(format!("序列化精修报告失败: {e}")))
         }
+        "export.otio"|"export.fcpxml"|"export.premiere_xml"=>super::nle_export::export(project,project_path,&method[7..],params),
         "export.jianying" => {
             super::entitlement::require_commercial_feature("export_jianying")?;
             let write_local = params["write_local"].as_bool().unwrap_or(true);
             let custom_out = opt_str(params, "out_dir").map(PathBuf::from);
-            let report = export_with_styles(project, write_local, custom_out.as_deref(),
-                opt_str(params,"overlay_mode") == Some("rendered_graphic"))?;
+            let report = super::jianying::prepare_export(project, write_local, custom_out.as_deref(),
+                opt_str(params,"overlay_mode") == Some("rendered_graphic"),true)?;
             serde_json::to_value(report)
                 .map_err(|e| EditorError::io_error(format!("序列化剪映导出报告失败: {e}")))
         }
@@ -2366,12 +2687,20 @@ pub fn execute_on_loaded_project(
         }
         "music.audit" => {
             let tools = resolve_ffmpeg_tools().ok();
-            let video = opt_str(params, "video_path").map(PathBuf::from);
+            let persist = params["persist_audit"].as_bool() == Some(true);
+            let video = opt_str(params,"video_path").map(PathBuf::from).or_else(||
+                if persist { super::music_audit::fresh_last_render_path(project) } else { None });
             let density = opt_str(params, "music_density").or_else(|| opt_str(params, "density"));
             let require_audition_receipt = params["require_audition_receipt"]
                 .as_bool()
                 .unwrap_or(false);
-            let audit = super::music_audit::audit_project_with_options(
+            let evidence = video.as_deref().and_then(|p| super::delivery::for_file(project, p));
+            if let Some(id) = params["expected_artifact_id"].as_str() {
+                if evidence.as_ref().is_none_or(|r| r.artifact_id != id) {
+                    return Err(super::workspace::conflict());
+                }
+            }
+            let mut audit = super::music_audit::audit_project_with_options(
                 project,
                 tools.as_ref(),
                 video.as_deref(),
@@ -2381,20 +2710,29 @@ pub fn execute_on_loaded_project(
                     ..Default::default()
                 },
             );
-            let persist_audit = params["persist_audit"].as_bool() == Some(true)
-                || video.is_some();
-            if persist_audit {
-                if let Some(ref mut last) = project.last_render {
-                    let target_matches = match video.as_deref() {
-                        Some(vp) => {
-                            super::render::canonical_path_key(vp)
-                                == super::render::canonical_path_key(Path::new(&last.output_path))
-                        }
-                        None => true,
-                    };
-                    if target_matches {
-                        last.music_audit = Some(audit.clone());
+            let project_density = super::story_music::MusicDensity::resolve(None,
+                project.audio_mix.music_density.as_deref(),super::script_context::current(project));
+            // 不同密度的临时试听可以查看，不能用宽松档位替换当前项目的正式验收。
+            let same_density = audit["music_density"] == project_density.as_str();
+            let persist_audit = params["persist_audit"].as_bool().unwrap_or(video.is_some());
+            if persist && (evidence.is_none() || !same_density) {
+                return Err(EditorError::invalid_input("请核对当前成片和工程配乐密度后再保存质检结果"));
+            }
+            if persist_audit && !same_density {
+                audit["receipt_status"] = json!("different_density");
+            }
+            if persist_audit && same_density {
+                if let (Some(mut receipt), Some(path)) = (evidence, video.as_deref()) {
+                    if super::delivery::for_file(project, path).as_ref() != Some(&receipt) {
+                        return Err(EditorError::invalid_input("配乐核验期间成片已变更，请重新检查"));
                     }
+                    receipt.set_music(&audit);
+                    if receipt.kind == "render.mp4" {
+                        if let Some(last) = project.last_render.as_mut() {
+                            last.music_audit = Some(audit.clone());
+                        }
+                    }
+                    project.last_delivery = Some(receipt);
                 }
             }
             Ok(audit)
@@ -2484,19 +2822,24 @@ pub fn execute_on_loaded_project(
             let tools = resolve_ffmpeg_tools()?;
             super::separation::separate_project_audio_local(&tools, project, &work_dir, params)
         }
-        "export.stems" => {
-            let tools = resolve_ffmpeg_tools()?;
-            let report =
-                stems::export_project_stems(&tools, project, project_path, &work_dir, params)?;
-            serde_json::to_value(report)
-                .map_err(|e| EditorError::io_error(format!("序列化分轨导出报告失败: {e}")))
-        }
-        "export.clips_zip" => {
-            let tools = resolve_ffmpeg_tools()?;
-            let report =
-                stems::export_project_clips_zip(&tools, project, project_path, &work_dir, params)?;
-            serde_json::to_value(report)
-                .map_err(|e| EditorError::io_error(format!("序列化分镜打包报告失败: {e}")))
+        "export.stems" | "export.clips_zip" => {
+            let tools=resolve_ffmpeg_tools()?;
+            let suffix=if method=="export.clips_zip"{"clips"}else if params["mode"]=="jianying_bgm"{"jianying_bgm"}else{"stems"};
+            let target=opt_str(params,"output_path").map(PathBuf::from).unwrap_or_else(||{
+                project_path.parent().unwrap_or(Path::new(".")).join(format!("{}_{suffix}.zip",stems::sanitize_stem_prefix(&project.name)))
+            });
+            let (tmp,dest)=super::workspace::stage(&target)?;
+            let mut config=params.clone();config["output_path"]=json!(tmp);
+            let scratch=tmp.parent().ok_or_else(super::workspace::conflict)?;
+            let report=if method=="export.stems"{
+                let mut r=stems::export_project_stems(&tools,project,project_path,scratch,&config)?;
+                r.zip_path=dest.display().to_string();project.last_stems_export=Some(r.clone());json!(r)
+            }else{
+                let mut r=stems::export_project_clips_zip(&tools,project,project_path,scratch,&config)?;
+                r.zip_path=dest.display().to_string();project.last_clips_zip_export=Some(r.clone());json!(r)
+            };
+            super::workspace::enqueue(project,&tmp,&dest)?;
+            Ok(report)
         }
         "library.status" => super::sound_library::status_summary_json(),
         "library.configure" => handle_library_configure(params),
@@ -2665,11 +3008,7 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
         PathBuf::from(vp)
     } else if let Some(pp) = opt_str(params, "prev_project_path") {
         let prev_proj = load_project(Path::new(pp))?;
-        let rendered = prev_proj
-            .last_render
-            .as_ref()
-            .map(|r| PathBuf::from(&r.output_path))
-            .filter(|p| p.is_file());
+        let rendered = super::music_audit::fresh_last_render_path(&prev_proj);
         rendered.or_else(|| {
             prev_proj
                 .primary_video_track()
@@ -2682,11 +3021,7 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
         return Err(EditorError::invalid_input("请提供 prev_project_path 或 prev_video_path"));
     };
 
-    let curr_path = project
-        .last_render
-        .as_ref()
-        .map(|r| PathBuf::from(&r.output_path))
-        .filter(|p| p.is_file())
+    let curr_path = super::music_audit::fresh_last_render_path(project)
         .or_else(|| {
             project
                 .primary_video_track()
@@ -2864,6 +3199,7 @@ mod overlay_rpc_tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "a".into(),
+                source_clock: None,
                 preview: None,
             },
         );

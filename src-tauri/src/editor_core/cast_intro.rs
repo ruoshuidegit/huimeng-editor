@@ -29,6 +29,22 @@ pub struct Intro {
     pub confidence: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroReviewItem {
+    pub name: String,
+    /// "needs_review" | "mismatch"
+    pub status: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_mode: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneCard {
     /// 预览用剪前时码；采纳后的时码单独保存以便与变速时钟交叉验证。
@@ -53,7 +69,7 @@ fn locked(p: &ProjectFile) -> bool {
 
 fn already(p: &ProjectFile, name: &str) -> bool {
     let target = key(name);
-    p.overlays
+    super::series::introduced(p,name)||p.overlays
         .iter()
         .any(|v| v.slot_type == "character_intro" && key(&v.text) == target)
         || p.introduced_characters
@@ -88,6 +104,149 @@ pub fn effective_min_ms(p: &ProjectFile, strategy: &SpeedStrategy) -> u64 {
     }
 }
 
+pub(super) fn is_non_visual_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "voice_only" | "mention_only" | "text_only" | "voice" | "phone" | "mention"
+    )
+}
+
+fn is_character_eligible_in_project(p: &ProjectFile, name: &str) -> bool {
+    let target = key(name);
+    if target.is_empty() {
+        return false;
+    }
+    if let Some(ctx) = script_context::current(p) {
+        if ctx.cast.iter().any(|r| {
+            key(&r.name) == target
+                && r.presence_mode.as_deref().is_some_and(is_non_visual_mode)
+        }) {
+            return false;
+        }
+    }
+    if p.cloud_characters.iter().any(|c| {
+        key(&c.name) == target && c.intro_card_eligible == Some(false)
+    }) {
+        return false;
+    }
+    true
+}
+
+fn is_char_non_visual_in_clip(clip: &TrackClip, name: &str) -> bool {
+    let target = key(name);
+    clip.cloud_ref.as_ref().is_some_and(|cr| {
+        cr.character_presences.iter().any(|cp| {
+            key(&cp.name) == target && is_non_visual_mode(&cp.presence_mode)
+        })
+    })
+}
+
+fn visual_chars_in_clip_window(clip: &TrackClip, win_start: u64, win_end: u64) -> Vec<String> {
+    let Some(cr) = clip.cloud_ref.as_ref() else {
+        return vec![];
+    };
+    if !cr.shot_timelines.is_empty() {
+        let mut names = Vec::new();
+        for sub in &cr.shot_timelines {
+            let sub_start_src = sub.offset_ms;
+            let sub_end_src = sub.offset_ms.saturating_add(sub.duration_ms);
+            if sub_end_src <= clip.source_in_ms {
+                continue;
+            }
+            let rel_s = sub_start_src.saturating_sub(clip.source_in_ms);
+            let rel_e = sub_end_src.saturating_sub(clip.source_in_ms);
+            let t_s = clip.start_ms.saturating_add((rel_s as f64 / clip.speed.max(0.1)).round() as u64);
+            let t_e = clip.start_ms.saturating_add((rel_e as f64 / clip.speed.max(0.1)).round() as u64);
+            if t_s < win_end && win_start < t_e {
+                for ch in sub.characters.iter().chain(sub.speakers.iter()) {
+                    if !is_char_non_visual_in_clip(clip, ch)
+                        && !names.iter().any(|n: &String| key(n) == key(ch))
+                    {
+                        names.push(ch.clone());
+                    }
+                }
+            }
+        }
+        return names;
+    }
+    let mut names = Vec::new();
+    for ch in cr.characters.iter().chain(cr.speakers.iter()) {
+        if !is_char_non_visual_in_clip(clip, ch)
+            && !names.iter().any(|n: &String| key(n) == key(ch))
+        {
+            names.push(ch.clone());
+        }
+    }
+    names
+}
+
+fn suggest_char_window_in_decisions(
+    p: &ProjectFile,
+    plan: &SmartPlan,
+    name: &str,
+) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+    let target = key(name);
+    let v1_clips = p
+        .primary_video_track()
+        .map(|t| t.clips.as_slice())
+        .unwrap_or(&[]);
+    for d in &plan.decisions {
+        let Some(clip) = v1_clips.iter().find(|c| c.clip_id == d.clip_id) else {
+            continue;
+        };
+        let Some(cr) = clip.cloud_ref.as_ref() else {
+            continue;
+        };
+        if is_char_non_visual_in_clip(clip, name) {
+            continue;
+        }
+        let pm = cr
+            .character_presences
+            .iter()
+            .find(|cp| key(&cp.name) == target)
+            .map(|cp| cp.presence_mode.clone());
+        if !cr.shot_timelines.is_empty() {
+            for sub in &cr.shot_timelines {
+                let hit = sub.characters.iter().any(|c| key(c) == target)
+                    || sub.speakers.iter().any(|s| key(s) == target);
+                if !hit {
+                    continue;
+                }
+                let sub_start_src = sub.offset_ms;
+                let sub_end_src = sub.offset_ms.saturating_add(sub.duration_ms);
+                if sub_end_src <= clip.source_in_ms {
+                    continue;
+                }
+                let rel_s = sub_start_src.saturating_sub(clip.source_in_ms);
+                let rel_e = sub_end_src.saturating_sub(clip.source_in_ms);
+                let t_s = clip.start_ms.saturating_add((rel_s as f64 / clip.speed.max(0.1)).round() as u64);
+                let t_e = clip.start_ms.saturating_add((rel_e as f64 / clip.speed.max(0.1)).round() as u64);
+                let clamped_s = t_s.max(d.start_ms);
+                let clamped_e = t_e.min(d.end_ms);
+                if clamped_e > clamped_s {
+                    return (
+                        Some(clamped_s),
+                        Some(clamped_e),
+                        Some(clip.clip_id.clone()),
+                        pm,
+                    );
+                }
+            }
+        }
+        if cr.characters.iter().any(|c| key(c) == target)
+            || cr.speakers.iter().any(|s| key(s) == target)
+        {
+            return (
+                Some(d.start_ms),
+                Some(d.end_ms),
+                Some(clip.clip_id.clone()),
+                pm,
+            );
+        }
+    }
+    (None, None, None, None)
+}
+
 pub fn roster(p: &ProjectFile, strategy: &SpeedStrategy) -> Vec<String> {
     if !strategy.auto_intros || locked(p) {
         return vec![];
@@ -97,7 +256,10 @@ pub fn roster(p: &ProjectFile, strategy: &SpeedStrategy) -> Vec<String> {
     };
     let mut names = Vec::<String>::new();
     for name in &ctx.characters {
-        if !already(p, name) && !names.iter().any(|n| key(n) == key(name)) {
+        if is_character_eligible_in_project(p, name)
+            && !already(p, name)
+            && !names.iter().any(|n| key(n) == key(name))
+        {
             names.push(name.clone());
         }
     }
@@ -152,6 +314,7 @@ pub(super) fn card(p: &ProjectFile, name: &str, start_ms: u64, end_ms: u64) -> O
         design.theme_overrides.orientation = Some("horizontal".into());
     }
     let mut item = OverlayItem {
+        word_anchor: None,
         overlay_id: stable_uuid(&p.project_id, &format!("intro:{}", key(name))),
         slot_type: "character_intro".into(),
         text: name.to_owned(),
@@ -220,8 +383,8 @@ fn place(
             .iter()
             .filter(|s| s.start_ms < item.end_ms && item.start_ms < s.end_ms)
         {
-            let style = frame.packaging.subtitle(&cue.role).ok()?;
-            let (px, margin, _) = frame.metrics(&style);
+            let style = frame.packaging.subtitle_for(&cue).ok()?;
+            let (px, margin, _) = frame.subtitle_metrics(&style,cue);
             safe_bottom =
                 safe_bottom.min(frame.height as i32 - margin as i32 - (px * 3.).ceil() as i32);
         }
@@ -352,7 +515,7 @@ fn is_sighting_grounded(p: &ProjectFile, name: &str, start_ms: u64, end_ms: u64)
     })
 }
 
-fn overlay_norm_rect(p: &ProjectFile, item: &OverlayItem) -> Option<Bounds> {
+pub(super) fn overlay_norm_rect(p: &ProjectFile, item: &OverlayItem) -> Option<Bounds> {
     let frame = Frame::from(p);
     let overlap = frame.packaging.subtitle_enabled
         && p.subtitles
@@ -392,6 +555,7 @@ fn append_existing_overlay_obstacles(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn plan(
     p: &ProjectFile,
     plan: &SmartPlan,
@@ -401,11 +565,26 @@ pub(super) fn plan(
     seen: Vec<Sighting>,
     tools: &FfmpegTools,
 ) -> (Vec<Intro>, Vec<String>) {
+    let (cards, _reviews, notes) =
+        plan_with_reviews(p, plan, strategy, projected, at, seen, tools);
+    (cards, notes)
+}
+
+pub(super) fn plan_with_reviews(
+    p: &ProjectFile,
+    plan: &SmartPlan,
+    strategy: &SpeedStrategy,
+    projected: &[TrackClip],
+    at: impl Fn(u64) -> u64,
+    seen: Vec<Sighting>,
+    tools: &FfmpegTools,
+) -> (Vec<Intro>, Vec<IntroReviewItem>, Vec<String>) {
     let names = roster(p, strategy);
     if names.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     }
     let mut notes = Vec::new();
+    let mut reviews = Vec::<IntroReviewItem>::new();
     let mut result = Vec::<Intro>::new();
     let mut busy: Vec<_> = p
         .overlays
@@ -423,13 +602,22 @@ pub(super) fn plan(
         vec![min_ms]
     };
 
-    // Pass 1：按角色聚合视觉候选，严格优先开场/首次出场窗口（最早出场 +15s 内），再择优清晰度与分镜佐证。
-    // 采用双档时长策略：先尝试可读性更好的 >=1500ms（含同镜适度前移/后延），仅无合适长窗时回退至 min_ms。
+    // Pass 1：严格优先实际视频画面视觉识别（Sighting），拒绝非视觉出场片段的误识别候选。
     let mut by_name: HashMap<String, Vec<Sighting>> = HashMap::new();
     for s in seen {
-        if s.usable_for(p.width, p.height) && names.contains(&s.name) {
-            by_name.entry(s.name.clone()).or_default().push(s);
+        if !s.usable_for(p.width, p.height) || !names.contains(&s.name) {
+            continue;
         }
+        let non_visual_clip = p.primary_video_track().is_some_and(|vt| {
+            vt.clips
+                .iter()
+                .filter(|c| c.start_ms < s.end_ms && s.start_ms < c.end_ms())
+                .all(|c| is_char_non_visual_in_clip(c, &s.name))
+        });
+        if non_visual_clip {
+            continue;
+        }
+        by_name.entry(s.name.clone()).or_default().push(s);
     }
 
     for name in &names {
@@ -549,8 +737,8 @@ pub(super) fn plan(
         }
     }
 
-    // Pass 2：对视觉阶段漏掉的角色，基于「对白说话人 + 分镜人物绑定」在首次有效出场镜兜底落位，
-    // 仍运行本机人脸与文字避让，绝不遮挡人脸或字幕。
+    // Pass 2a（受限辅助）：仅在「子窗口内唯一出镜角色 + 在画对白字幕说话人命中」时允许辅助落位，
+    // 彻底移除无视觉证据时凭分镜人物列表在片段起点盲挂的 Pass 2b，无法确认身份者转入待复核清单。
     let v1_clips = p
         .primary_video_track()
         .map(|t| t.clips.as_slice())
@@ -568,62 +756,42 @@ pub(super) fn plan(
             if clip.locked || strategy.exclude_clip_ids.contains(&d.clip_id) {
                 continue;
             }
-            let cr = clip.cloud_ref.as_ref();
-            let in_clip_chars = cr.is_some_and(|r| r.characters.iter().any(|ch| key(ch) == target));
-            let in_clip_speakers = cr.is_some_and(|r| r.speakers.iter().any(|sp| key(sp) == target));
-            let clip_has_char_meta = cr.is_some_and(|r| !r.characters.is_empty());
-
-            // 2a: 在画对白字幕说话人命中（且若分镜有人物元数据则须一致）
+            if is_char_non_visual_in_clip(clip, name) {
+                continue;
+            }
             let speaking_cue = p.subtitles.iter().find(|s| {
                 s.role == "dialogue"
                     && s.start_ms < d.end_ms
                     && d.start_ms < s.end_ms
                     && s.speaker.as_deref().is_some_and(|sp| key(sp) == target)
             });
-            if let Some(cue) = speaking_cue {
-                if !clip_has_char_meta || in_clip_chars || in_clip_speakers {
-                    let mut s_ms = cue.start_ms.max(d.start_ms).saturating_add(45);
-                    let mut e_ms = d.end_ms.saturating_sub(45);
-                    if e_ms > s_ms {
-                        if e_ms.saturating_sub(s_ms) < preferred_min_ms {
-                            if let Some((ea, eb)) =
-                                expand_in_decision(cue.start_ms, cue.end_ms, d.start_ms, d.end_ms, 1800)
-                            {
-                                s_ms = ea;
-                                e_ms = eb;
-                            }
-                        }
-                        grounded_slots.push((0, s_ms, e_ms, 78, "首句对白与分镜人物绑定落位"));
-                        if e_ms.saturating_sub(s_ms) >= preferred_min_ms {
-                            continue;
-                        }
+            let Some(cue) = speaking_cue else {
+                continue;
+            };
+            let win_chars = visual_chars_in_clip_window(
+                clip,
+                cue.start_ms.max(d.start_ms),
+                cue.end_ms.min(d.end_ms),
+            );
+            let is_sole_character = !win_chars.is_empty()
+                && win_chars.iter().all(|c| key(c) == target);
+            if !is_sole_character {
+                continue;
+            }
+            let mut s_ms = cue.start_ms.max(d.start_ms).saturating_add(45);
+            let mut e_ms = d.end_ms.saturating_sub(45);
+            if e_ms > s_ms {
+                if e_ms.saturating_sub(s_ms) < preferred_min_ms {
+                    if let Some((ea, eb)) =
+                        expand_in_decision(cue.start_ms, cue.end_ms, d.start_ms, d.end_ms, 1800)
+                    {
+                        s_ms = ea;
+                        e_ms = eb;
                     }
                 }
-            }
-
-            // 2b: 分镜明确绑定该角色出场（优先单人镜或中近景/近景/特写）
-            if in_clip_chars || in_clip_speakers {
-                let is_close = cr.is_some_and(|r| {
-                    r.characters.len() <= 1
-                        || r.shot_framings.iter().any(|f| {
-                            f.contains("特写") || f.contains("近景") || f.contains("中景")
-                        })
-                });
-                let prio = if in_clip_speakers {
-                    1
-                } else if is_close {
-                    2
-                } else {
-                    3
-                };
-                let s_ms = d.start_ms.saturating_add(60);
-                let e_ms = d.end_ms.saturating_sub(45);
-                if e_ms > s_ms {
-                    grounded_slots.push((prio, s_ms, e_ms, 72, "分镜首次出场镜头绑定落位"));
-                }
+                grounded_slots.push((0, s_ms, e_ms, 78, "单人镜首句对白与分镜人物辅助落位"));
             }
         }
-        // 在首次出场 15s 窗口内优先高优先级（对白说话人 > 单人/中近景 > 多人镜），整体仍优先靠前出场
         if let Some(earliest_g) = grounded_slots.iter().map(|v| v.1).min() {
             let cutoff = earliest_g.saturating_add(15_000);
             grounded_slots.sort_by_key(|&(prio, s_ms, _, _, _)| (s_ms > cutoff, prio, s_ms));
@@ -676,12 +844,96 @@ pub(super) fn plan(
             let why = reasons
                 .get(&name)
                 .copied()
-                .unwrap_or("没有确认身份的清晰露脸或分镜出场绑定");
-            notes.push(format!("{name}：{why}，未加登场卡"));
+                .unwrap_or("未从实际视频画面确认身份与首次清晰露脸时间");
+            let (sug_s, sug_e, clip_id, pm) = suggest_char_window_in_decisions(p, plan, &name);
+            reviews.push(IntroReviewItem {
+                name: name.clone(),
+                status: "needs_review".into(),
+                reason: why.to_string(),
+                suggested_start_ms: sug_s,
+                suggested_end_ms: sug_e,
+                clip_id,
+                presence_mode: pm,
+            });
+            notes.push(format!("{name}：{why}，已转入待复核，避免自动误挂"));
         }
     }
     result.sort_by_key(|r| r.item.start_ms);
-    (result, notes)
+    (result, reviews, notes)
+}
+
+/// 检查已挂人物登场卡是否指向非视觉角色或与当前子镜实际出镜人物不符。
+pub fn audit_intro_cards(p: &ProjectFile) -> Vec<IntroReviewItem> {
+    let mut issues = Vec::new();
+    let v1_clips = p
+        .primary_video_track()
+        .map(|t| t.clips.as_slice())
+        .unwrap_or(&[]);
+    for ov in p.overlays.iter().filter(|o| o.slot_type == "character_intro") {
+        let cname = ov.text.trim();
+        if cname.is_empty() {
+            continue;
+        }
+        if !is_character_eligible_in_project(p, cname) {
+            issues.push(IntroReviewItem {
+                name: cname.to_string(),
+                status: "mismatch".into(),
+                reason: "该角色为非视觉出场（画外音/仅提及/仅文书），不应挂人物介绍卡".into(),
+                suggested_start_ms: Some(ov.start_ms),
+                suggested_end_ms: Some(ov.end_ms),
+                clip_id: None,
+                presence_mode: None,
+            });
+            continue;
+        }
+        let target_key = key(cname);
+        let overlapping: Vec<&TrackClip> = v1_clips
+            .iter()
+            .filter(|c| c.start_ms < ov.end_ms && ov.start_ms < c.end_ms())
+            .collect();
+        if overlapping.is_empty() {
+            continue;
+        }
+        if overlapping
+            .iter()
+            .all(|c| is_char_non_visual_in_clip(c, cname))
+        {
+            issues.push(IntroReviewItem {
+                name: cname.to_string(),
+                status: "mismatch".into(),
+                reason: "人物介绍卡所在片段仅以非视觉方式涉及该角色".into(),
+                suggested_start_ms: Some(ov.start_ms),
+                suggested_end_ms: Some(ov.end_ms),
+                clip_id: overlapping.first().map(|c| c.clip_id.clone()),
+                presence_mode: None,
+            });
+            continue;
+        }
+        let any_has_meta = overlapping.iter().any(|c| {
+            c.cloud_ref
+                .as_ref()
+                .is_some_and(|cr| !cr.shot_timelines.is_empty() || !cr.characters.is_empty())
+        });
+        if any_has_meta {
+            let matched = overlapping.iter().any(|c| {
+                visual_chars_in_clip_window(c, ov.start_ms, ov.end_ms)
+                    .iter()
+                    .any(|n| key(n) == target_key)
+            });
+            if !matched {
+                issues.push(IntroReviewItem {
+                    name: cname.to_string(),
+                    status: "mismatch".into(),
+                    reason: "人物介绍卡所在子镜头未确认该角色实际出镜，请核对画面".into(),
+                    suggested_start_ms: Some(ov.start_ms),
+                    suggested_end_ms: Some(ov.end_ms),
+                    clip_id: overlapping.first().map(|c| c.clip_id.clone()),
+                    presence_mode: None,
+                });
+            }
+        }
+    }
+    issues
 }
 
 fn format_scene_time_label(raw: &str) -> String {
@@ -761,6 +1013,7 @@ fn build_scene_card_item(
         .map(|orient| if orient == "vertical" { Anchor::MiddleLeft } else { Anchor::UpperLeft })
         .unwrap_or(Anchor::UpperLeft);
     let mut item = OverlayItem {
+        word_anchor: None,
         overlay_id: stable_uuid(&p.project_id, &format!("scene:{idx}:{}:{start_ms}", key(location))),
         slot_type: "plot_caption".into(),
         text: location.trim().to_string(),
@@ -799,8 +1052,8 @@ fn place_scene_card(
             .iter()
             .filter(|s| s.start_ms < item.end_ms && item.start_ms < s.end_ms)
         {
-            let style = frame.packaging.subtitle(&cue.role).ok()?;
-            let (px, margin, _) = frame.metrics(&style);
+            let style = frame.packaging.subtitle_for(&cue).ok()?;
+            let (px, margin, _) = frame.subtitle_metrics(&style,cue);
             safe_bottom =
                 safe_bottom.min(frame.height as i32 - margin as i32 - (px * 3.).ceil() as i32);
         }
@@ -967,6 +1220,7 @@ pub(super) fn plan_scene_cards(
     let mut last_out_start: Option<u64> = None;
 
     for (idx, (t_start, t_end, loc, time_label, subtitle, reason)) in transitions.into_iter().enumerate() {
+        if super::series::avoid_location(p,&loc,t_start){continue}
         if result.len() >= 6 {
             break;
         }
@@ -1213,6 +1467,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "unused".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -1258,6 +1513,7 @@ mod tests {
     fn different_aspects_avoid_faces_and_subtitle_band_and_reject_full_screen() {
         let mut p = sample();
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c".into(),
             start_ms: 0,
             end_ms: 2900,
@@ -1336,12 +1592,14 @@ mod tests {
                     identity: "太官署小吏".into(),
                     badge: "主角".into(),
                     clue: "灰衣".into(),
+                    presence_mode: None,
                 },
                 script_context::Character {
                     name: "吕五".into(),
                     identity: "管事".into(),
                     badge: "".into(),
                     clue: "粗眉".into(),
+                    presence_mode: None,
                 },
             ];
         }
@@ -1385,7 +1643,7 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 },
                 TrackClip {
                     clip_id: "c2".into(),
@@ -1419,12 +1677,13 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 },
             ],
         }];
         p.subtitles = vec![
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s1".into(),
                 start_ms: 300,
                 end_ms: 2500,
@@ -1434,6 +1693,7 @@ mod tests {
                 typo_hint: None,
             },
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s2".into(),
                 start_ms: 4500,
                 end_ms: 7500,
@@ -1475,9 +1735,47 @@ mod tests {
             encoder: String::new(),
         };
         let projected = p.primary_video_track().unwrap().clips.clone();
-        // 即使视觉模型返回 0 个 Sighting，Pass 2 也能凭分镜 + 说话人字幕为两位角色落位，且自动规划场景介绍卡
-        let (intros, notes) = plan(&p, &smart, &strategy, &projected, |t| t, vec![], &tools);
+        // 视觉模型返回 0 个 Sighting 时：c1 多角混镜不盲挂（吕五转入待复核），c2 单角镜+对白字幕（高照）经受限 Pass 2a 辅助落位；提供真实 Sighting 时两者正常落牌
+        let (blind_intros, blind_reviews, blind_notes) =
+            plan_with_reviews(&p, &smart, &strategy, &projected, |t| t, vec![], &tools);
+        assert_eq!(blind_intros.len(), 1, "sole-char cue grounds 高照 while multi-char clip withholds 吕五: {blind_intros:?}");
+        assert_eq!(blind_intros[0].item.text, "高照");
+        assert!(blind_intros[0].item.start_ms >= 4500);
+        assert!(!blind_intros.iter().any(|c| c.item.text == "吕五"));
+        assert_eq!(blind_reviews.len(), 1);
+        assert_eq!(blind_reviews[0].name, "吕五");
+        assert!(blind_notes.iter().any(|n| n.contains("已转入待复核")));
+
+        let sightings = vec![
+            Sighting {
+                index: 0,
+                name: "吕五".into(),
+                start_ms: 200,
+                end_ms: 2500,
+                face: [200, 180, 460, 620],
+                avoid: vec![],
+                confidence: 92,
+                evidence: "吕五正脸开口训斥".into(),
+                is_protagonist: Some(true),
+                face_angle: Some("front".into()),
+            },
+            Sighting {
+                index: 1,
+                name: "高照".into(),
+                start_ms: 4200,
+                end_ms: 7200,
+                face: [260, 190, 520, 640],
+                avoid: vec![],
+                confidence: 90,
+                evidence: "高照近景抬眼".into(),
+                is_protagonist: Some(true),
+                face_angle: Some("front".into()),
+            },
+        ];
+        let (intros, reviews, notes) =
+            plan_with_reviews(&p, &smart, &strategy, &projected, |t| t, sightings, &tools);
         assert!(notes.is_empty(), "unexpected notes: {notes:?}");
+        assert!(reviews.is_empty(), "unexpected reviews: {reviews:?}");
         assert_eq!(intros.len(), 2);
         assert!(intros.iter().any(|c| c.item.text == "高照"));
         assert!(intros.iter().any(|c| c.item.text == "吕五"));
@@ -1513,6 +1811,7 @@ mod tests {
                 identity: "太官署小吏".into(),
                 badge: "主角".into(),
                 clue: "灰衣".into(),
+                presence_mode: None,
             }];
         }
         p.tracks = vec![Track {
@@ -1556,7 +1855,7 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 },
                 // 同一场景第 2 镜，4000ms 足够挂场景卡且测试尾句对白回退至整镜 2b
                 TrackClip {
@@ -1591,12 +1890,13 @@ mod tests {
                     transition: None,
                     transition_duration_ms: None,
                     visual_effect: None,
-                    flashback_spans: None,
+                    flashback_spans: None, reverse: false,
                 },
             ],
         }];
         // 台词落在镜头末尾 4500..4800ms，不足 min_ms(400ms)，应不阻断 2b 整镜兜底
         p.subtitles = vec![SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s1".into(),
             start_ms: 4500,
             end_ms: 4800,
@@ -1638,11 +1938,13 @@ mod tests {
         };
         let projected = p.primary_video_track().unwrap().clips.clone();
 
-        let (intros, notes) = plan(&p, &smart, &strategy, &projected, |t| t, vec![], &tools);
-        assert!(notes.is_empty(), "tail cue must fall back to full shot 2b: {notes:?}");
+        let (intros, reviews, notes) =
+            plan_with_reviews(&p, &smart, &strategy, &projected, |t| t, vec![], &tools);
+        assert!(notes.is_empty(), "single-char dialogue cue should assist placement: {notes:?}");
+        assert!(reviews.is_empty());
         assert_eq!(intros.len(), 1);
         assert_eq!(intros[0].item.text, "高照");
-        assert!(intros[0].item.start_ms < 4000);
+        assert!(intros[0].item.start_ms >= 800 && intros[0].item.start_ms < 4500);
 
         let scenes = plan_scene_cards(&p, &smart, &strategy, &projected, |t| t, &intros, &tools);
         assert_eq!(scenes.len(), 1, "short c1 must fall through to c2");
@@ -1651,6 +1953,7 @@ mod tests {
 
         // 验证去重在剪后成片坐标系下比较：剪前 overlay 在 5200ms，经 at(t)=t-5000 投影到 200ms 后应去重
         p.overlays.push(OverlayItem {
+            word_anchor: None,
             overlay_id: "existing-sc".into(),
             slot_type: "plot_caption".into(),
             text: "太官署后堂".into(),
@@ -1691,7 +1994,7 @@ mod tests {
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         };
         let mut p2 = p.clone();
         p2.tracks[0].clips = vec![c1_shift.clone()];
@@ -1734,6 +2037,17 @@ mod tests {
         p.width = 854;
         p.height = 480;
         p.aspect_ratio = "16:9".into();
+        p.subtitles.push(SubtitleCue {
+            words: Vec::new(),
+            avoid_margin_bp: None,
+            cue_id: "s_alin".into(),
+            start_ms: 1200,
+            end_ms: 2800,
+            role: "dialogue".into(),
+            text: "钥匙在这儿。".into(),
+            speaker: Some("阿林".into()),
+            typo_hint: None,
+        });
         p.tracks = vec![Track {
             track_id: "v1".into(),
             kind: "video".into(),
@@ -1770,7 +2084,7 @@ mod tests {
                 transition: None,
                 transition_duration_ms: None,
                 visual_effect: None,
-                flashback_spans: None,
+                flashback_spans: None, reverse: false,
             }],
         }];
         let smart_split = SmartPlan {
@@ -1842,6 +2156,10 @@ mod tests {
         };
         let mut p_short = p.clone();
         p_short.tracks[0].clips[0].duration_ms = 700;
+        if let Some(cue) = p_short.subtitles.iter_mut().find(|s| s.cue_id == "s_alin") {
+            cue.start_ms = 80;
+            cue.end_ms = 620;
+        }
         let proj_short = vec![p_short.tracks[0].clips[0].clone()];
         let (intros_s, _) = plan(&p_short, &smart_short, &strategy, &proj_short, |t| t, vec![], &tools);
         assert_eq!(intros_s.len(), 1);
@@ -1854,6 +2172,17 @@ mod tests {
         p.width = 854;
         p.height = 480;
         p.aspect_ratio = "16:9".into();
+        p.subtitles.push(SubtitleCue {
+            words: Vec::new(),
+            avoid_margin_bp: None,
+            cue_id: "s_alin".into(),
+            start_ms: 1200,
+            end_ms: 2800,
+            role: "dialogue".into(),
+            text: "钥匙在这儿。".into(),
+            speaker: Some("阿林".into()),
+            typo_hint: None,
+        });
         let mut existing =
             build_scene_card_item(&p, 0, "永安崇德殿", "日 内", "", 0, 2500).unwrap();
         existing.anchor = Anchor::MiddleLeft;
@@ -1873,5 +2202,166 @@ mod tests {
             !intro_faces::overlaps(placed_rect, existing_rect),
             "placed intro {placed_rect:?} overlapped existing plot_caption {existing_rect:?}"
         );
+    }
+
+    #[test]
+    fn episode_6_multi_shot_clip_does_not_blindly_place_shen_shixun_at_clip_start() {
+        use crate::editor_core::model::{
+            CloudClipCharacterPresence, CloudClipRef, CloudClipShotTimeline, Track, TrackClip,
+        };
+        use crate::editor_core::smart_polish::{SmartDecision, SmartPlan};
+
+        let mut p = sample();
+        p.width = 1920;
+        p.height = 1080;
+        p.aspect_ratio = "16:9".into();
+        p.packaging.pack_code = "gufeng_ink".into();
+        if let Some(ctx) = p.script_context.as_mut() {
+            ctx.recommended_pack = "gufeng_ink".into();
+            ctx.characters = vec!["秦承玄".into(), "沈世勋".into(), "程耀金".into()];
+            ctx.cast = vec![
+                script_context::Character {
+                    name: "秦承玄".into(),
+                    identity: "废储太子".into(),
+                    badge: "主角".into(),
+                    clue: "".into(),
+                    presence_mode: Some("physical".into()),
+                },
+                script_context::Character {
+                    name: "沈世勋".into(),
+                    identity: "镇军大将".into(),
+                    badge: "".into(),
+                    clue: "".into(),
+                    presence_mode: Some("physical".into()),
+                },
+                script_context::Character {
+                    name: "程耀金".into(),
+                    identity: "统领".into(),
+                    badge: "".into(),
+                    clue: "".into(),
+                    presence_mode: Some("mention_only".into()),
+                },
+            ];
+        }
+        p.tracks = vec![Track {
+            track_id: "v1".into(),
+            kind: "video".into(),
+            name: "V1".into(),
+            locked: false,
+            muted: false,
+            volume: 1.0,
+            clips: vec![TrackClip {
+                clip_id: "c6".into(),
+                media_id: "v".into(),
+                label: "第6集酒宴".into(),
+                start_ms: 104_000,
+                duration_ms: 8000,
+                source_in_ms: 0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                locked: false,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                flip_horizontal: false,
+                rotation: 0,
+                cloud_ref: Some(CloudClipRef {
+                    episode_id: 2806,
+                    episode_number: 6,
+                    draft_id: "d6".into(),
+                    take_id: "t6".into(),
+                    scene_position: 3,
+                    position: 0,
+                    characters: vec!["秦承玄".into(), "沈世勋".into()],
+                    speakers: vec!["秦承玄".into()],
+                    character_presences: vec![
+                        CloudClipCharacterPresence {
+                            name: "秦承玄".into(),
+                            presence_mode: "physical".into(),
+                            shot_ids: vec!["s1".into()],
+                        },
+                        CloudClipCharacterPresence {
+                            name: "沈世勋".into(),
+                            presence_mode: "physical".into(),
+                            shot_ids: vec!["s2".into()],
+                        },
+                        CloudClipCharacterPresence {
+                            name: "程耀金".into(),
+                            presence_mode: "mention_only".into(),
+                            shot_ids: vec!["s1".into()],
+                        },
+                    ],
+                    shot_timelines: vec![
+                        CloudClipShotTimeline {
+                            shot_id: "s1".into(),
+                            offset_ms: 0,
+                            duration_ms: 4000,
+                            characters: vec!["秦承玄".into()],
+                            speakers: vec!["秦承玄".into()],
+                            framing: Some("近景".into()),
+                        },
+                        CloudClipShotTimeline {
+                            shot_id: "s2".into(),
+                            offset_ms: 4000,
+                            duration_ms: 4000,
+                            characters: vec!["沈世勋".into()],
+                            speakers: vec![],
+                            framing: Some("中景".into()),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None, reverse: false,
+            }],
+        }];
+        let smart = SmartPlan {
+            before_ms: 112_000,
+            duration_ms: 112_000,
+            decisions: vec![SmartDecision {
+                clip_id: "c6".into(),
+                start_ms: 104_000,
+                end_ms: 112_000,
+                duration_ms: 8000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let strategy = SpeedStrategy {
+            auto_intros: true,
+            ..Default::default()
+        };
+        let tools = FfmpegTools {
+            ffmpeg_bin: Default::default(),
+            ffprobe_bin: Default::default(),
+            encoder: String::new(),
+        };
+        let projected = p.primary_video_track().unwrap().clips.clone();
+        // 仅确认 104s..108s 是秦承玄，没有沈世勋视觉 Sighting；程耀金为 mention_only 必须排除出待落牌列表。
+        assert_eq!(roster(&p, &strategy), vec!["秦承玄", "沈世勋"]);
+        let sightings = vec![Sighting {
+            index: 0,
+            name: "秦承玄".into(),
+            start_ms: 104_200,
+            end_ms: 107_600,
+            face: [260, 180, 520, 620],
+            avoid: vec![],
+            confidence: 94,
+            evidence: "秦承玄举酒坛正脸清晰".into(),
+            is_protagonist: Some(true),
+            face_angle: Some("front".into()),
+        }];
+        let (intros, reviews, notes) =
+            plan_with_reviews(&p, &smart, &strategy, &projected, |t| t, sightings, &tools);
+        assert_eq!(intros.len(), 1);
+        assert_eq!(intros[0].item.text, "秦承玄");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].name, "沈世勋");
+        assert_eq!(reviews[0].status, "needs_review");
+        assert_eq!(reviews[0].suggested_start_ms, Some(108_000));
+        assert_eq!(reviews[0].suggested_end_ms, Some(112_000));
+        assert!(notes.iter().any(|n| n.contains("沈世勋") && n.contains("已转入待复核")));
     }
 }

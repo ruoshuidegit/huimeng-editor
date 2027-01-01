@@ -4,15 +4,16 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::Write;
+
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub const MAX_TRACK_CLIPS: usize = 200;
+pub const MAX_SCORE_CUES: usize = 100;
 pub const MAX_UNDO_STACK: usize = 20;
 pub const MAX_GAIN_POINTS: usize = 32;
 pub const MAX_TIMELINE_MARKERS: usize = 200;
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "1.1";
 
 /// Structured error returned uniformly by CLI, HTTP RPC, MCP, and Tauri commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +213,8 @@ pub fn resolve_overlay_box(
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreviewAssets {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,8 +225,28 @@ pub struct PreviewAssets {
     pub waveform_peaks: Vec<f32>,
 }
 
+/// ffprobe 的整数时间戳保留十进制字符串，避免 JS 在 2^53 以上丢失精度。
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamClock {
+    pub stream_index:u32,
+    pub time_base:String,
+    pub first_pts:Option<String>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceClock {
+    pub fps_num:Option<u32>,
+    pub fps_den:Option<u32>,
+    pub video:StreamClock,
+    pub audio:Option<StreamClock>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MediaAsset {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_clock: Option<SourceClock>,
     pub media_id: String,
     pub path: String,
     pub duration_ms: u64,
@@ -235,6 +258,30 @@ pub struct MediaAsset {
     pub sha256_prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewAssets>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudClipCharacterPresence {
+    pub name: String,
+    #[serde(default)]
+    pub presence_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shot_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudClipShotTimeline {
+    pub shot_id: String,
+    #[serde(default)]
+    pub offset_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub characters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speakers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +312,12 @@ pub struct CloudClipRef {
     /// 分镜景别提示（如 特写 / 近景 / 中近景 / 全景）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shot_framings: Vec<String>,
+    /// 本片段结构化人物出场模式（physical / flashback / voice_only / mention_only / text_only）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub character_presences: Vec<CloudClipCharacterPresence>,
+    /// 子镜头时间线（相对片段起点的偏移毫秒与实际出镜人物），用于多镜片段人物落点与核验
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shot_timelines: Vec<CloudClipShotTimeline>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +336,10 @@ pub struct CloudCharacterRef {
     /// 本机缓存的角色定妆参考图路径（仅本机转码用于识人，不对外暴露路径）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presence_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_card_eligible: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,7 +406,11 @@ pub fn resolve_clip_trim_window(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackClip {
+    /// 方向已经体现在派生媒体中，后续裁剪和播放统一按正向时钟。
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub reverse: bool,
     pub clip_id: String,
     pub media_id: String,
     pub label: String,
@@ -714,6 +775,7 @@ impl TrackClip {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Track {
     pub track_id: String,
     pub kind: String,
@@ -732,7 +794,12 @@ pub struct TypoHint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubtitleCue {
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub words: Vec<super::words::SubtitleWord>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub avoid_margin_bp: Option<u16>,
     pub cue_id: String,
     pub start_ms: u64,
     pub end_ms: u64,
@@ -745,7 +812,10 @@ pub struct SubtitleCue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverlayItem {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub word_anchor: Option<super::words::WordAnchor>,
     pub overlay_id: String,
     pub slot_type: String,
     pub text: String,
@@ -845,6 +915,8 @@ pub struct TempoCandidate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RhythmSummary {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_clip_id:Option<String>,
     pub analyzed_at: String,
     pub source_used: String,
     pub bpm: Option<f64>,
@@ -927,6 +999,7 @@ pub enum EditOp {
         #[serde(default)]
         bg_color: Option<String>,
     },
+    MoveOverlay { overlay_id:String, anchor:NineGridAnchor },
     RemoveOverlay {
         overlay_id: String,
     },
@@ -1098,6 +1171,7 @@ pub struct ProjectScore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AudioTrackMeta {
     pub track_id: String,
     #[serde(default)]
@@ -1138,11 +1212,14 @@ pub fn compute_score_source_key(project: &ProjectFile) -> String {
             ])
         })
         .collect();
+    if !project.workspace.sound_style.beats.is_empty()||project.workspace.sound_style.series.is_some(){
+        return serde_json::to_string(&(&rows,&project.workspace.sound_style.beats,&project.workspace.sound_style.series)).unwrap_or_default()
+    }
     serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn validate_score_plan(plan: &ScorePlan) -> Result<(), EditorError> {
-    if plan.cues.is_empty() || plan.cues.len() > 100 {
+    if plan.cues.is_empty() || plan.cues.len() > MAX_SCORE_CUES {
         return Err(EditorError::invalid_input("配乐决策段数须在 1 到 100 之间"));
     }
     let mut prev_end = 0u64;
@@ -1328,6 +1405,7 @@ pub struct GainPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimelineMarker {
     pub marker_id: String,
     pub at_ms: u64,
@@ -1337,7 +1415,10 @@ pub struct TimelineMarker {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioClip {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub word_anchor: Option<super::words::WordAnchor>,
     pub clip_id: String,
     pub track_id: String, // "a2" (dub) or "a3" (bgm)
     pub label: String,
@@ -1424,6 +1505,10 @@ pub struct AudioMixSettings {
     pub bgm_floor_db: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_finish_preset: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub denoise_backend:Option<String>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub denoise_windows:Vec<super::dialogue_finish::Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialogue_space_filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1489,7 +1574,7 @@ impl Default for AudioMixSettings {
             bgm_fade_in_ms: None,
             bgm_fade_out_ms: None,
             bgm_floor_db: None,
-            audio_finish_preset: None,
+            audio_finish_preset: None,denoise_backend:None,denoise_windows:Vec::new(),
             dialogue_space_filter: None,
             ambient_bed_lpf_hz: None,
             music_density: None,
@@ -1568,6 +1653,12 @@ impl Default for EpisodeEndingPreset {
 
 pub fn capture_project_snapshot(project: &ProjectFile, label: impl Into<String>) -> ProjectSnapshot {
     ProjectSnapshot {
+        guidance: project.workspace.guidance.snapshot(),
+        main_track_magnet:project.main_track_magnet,
+        edits:project.workspace.edits.clone(),sound_style:project.workspace.sound_style.clone(),
+        review_delta: Default::default(),
+        addressed_versions: Default::default(),
+        source_state: None,
         polish_draft_id: None,
         revision: project.revision,
         label: label.into(),
@@ -1622,6 +1713,7 @@ pub enum DraftStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditDraft {
     pub draft_id: String,
     pub base_revision: u64,
@@ -1637,7 +1729,14 @@ pub struct EditDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewNote {
+    #[serde(default)]
+    pub update_seq: u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub region: Option<super::review::Region>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub verification: Option<String>,
     pub note_id: String,
     pub created_revision: u64,
     pub target_type: String,
@@ -1655,7 +1754,7 @@ pub struct ReviewNote {
     pub updated_at: String,
 }
 
-pub const REVIEW_TARGET_TYPES: &[&str] = &["range", "clip", "subtitle", "score_cue", "marker"];
+pub const REVIEW_TARGET_TYPES: &[&str] = &["range", "clip", "subtitle", "score_cue", "marker", "region", "overlay"];
 pub const REVIEW_CATEGORIES: &[&str] = &["pacing", "cut", "subtitle", "audio", "music", "visual", "other"];
 pub const REVIEW_STATUSES: &[&str] = &["open", "addressed", "dismissed"];
 pub const MAX_REVIEW_COMMENT_CHARS: usize = 500;
@@ -1702,7 +1801,22 @@ pub struct TimingSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectSnapshot {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub main_track_magnet:Option<bool>,
+    #[serde(default,skip_serializing_if="super::editorial::Edits::empty")]
+    pub edits:super::editorial::Edits,
+    #[serde(default,skip_serializing_if="super::sound_style::State::empty")]
+    pub sound_style:super::sound_style::State,
+    #[serde(default,skip_serializing_if="super::words::Guidance::empty")]
+    pub guidance: super::words::Guidance,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub review_delta: Option<super::review::ReviewDelta>,
+    #[serde(default)]
+    pub addressed_versions: std::collections::BTreeMap<String,u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_state: Option<super::workspace::SourceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polish_draft_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1835,7 +1949,16 @@ pub struct ClipsZipExportReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectFile {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub main_track_magnet:Option<bool>,
+    #[serde(default)]
+    pub write_seq: super::workspace::WriteSeq,
+    #[serde(default)]
+    pub workspace: super::workspace::State,
+    #[serde(skip)]
+    pub staged: super::workspace::Staged,
     pub schema_version: String,
     pub project_id: String,
     pub name: String,
@@ -1887,6 +2010,10 @@ pub struct ProjectFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_render: Option<RenderReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<super::delivery::DeliveryReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_nle_export: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
     pub last_jianying_export: Option<JianyingExportReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stems_export: Option<StemsExportReport>,
@@ -1900,6 +2027,8 @@ pub struct ProjectFile {
     pub last_polish_review: Option<PolishReviewRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_notes: Vec<ReviewNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_intro_reviews: Vec<super::cast_intro::IntroReviewItem>,
     pub updated_at: String,
 }
 
@@ -1969,33 +2098,28 @@ impl ProjectFile {
 
     /// 返回去重跳时插黑产生的时间偏移点列表 `(cut_ms, added_black_ms)`，与渲染/剪映/分轨严格对齐。
     pub fn time_jump_shifts_ms(&self) -> Vec<(u64, u64)> {
-        let jumps = self.resolved_time_jumps();
-        if jumps.is_empty() {
-            return Vec::new();
-        }
-        let Some(vtrack) = self.primary_video_track() else {
-            return Vec::new();
-        };
-        let fps = if self.fps > 1.0 { self.fps } else { 30.0 };
-        let mut ordered = vtrack.clips.clone();
-        ordered.sort_by_key(|c| c.start_ms);
-        let mut shifts = Vec::new();
-        for (idx, tj) in &jumps {
-            if *idx + 1 >= ordered.len() {
-                continue;
-            }
-            let gap = ordered[*idx + 1]
-                .start_ms
-                .saturating_sub(ordered[*idx].end_ms());
-            if gap < tj.black_duration_ms {
-                let black_frames = ((tj.black_duration_ms as f64) * fps / 1000.0)
-                    .round()
-                    .max(1.0);
-                let add_ms = (black_frames * 1000.0 / fps).round() as u64;
-                shifts.push((ordered[*idx].end_ms(), add_ms));
+        super::time_map::black_inserts(self)
+            .values()
+            .map(|jump| (jump.cut_ms, jump.duration_ms()))
+            .collect()
+    }
+
+    /// 保留插黑两侧的台词，不把黑场当成对白，也不截掉后半句。
+    pub fn output_subtitles(&self) -> Vec<SubtitleCue> {
+        let mut cues=Vec::new();
+        for cue in &self.subtitles {
+            for (start_ms,end_ms,_) in self.project_interval_across_time_jumps(cue.start_ms,cue.end_ms) {
+                let mut out=cue.clone();
+                out.words.retain_mut(|w|{
+                    let start=self.shift_ms_for_time_jumps(w.start_ms);
+                    if start<start_ms||start>=end_ms{return false}
+                    w.end_ms=end_ms.min(start.saturating_add(w.end_ms.saturating_sub(w.start_ms)));
+                    w.start_ms=start;true
+                });
+                out.start_ms=start_ms;out.end_ms=end_ms;cues.push(out);
             }
         }
-        shifts
+        cues
     }
 
     pub fn shift_ms_for_time_jumps(&self, ms: u64) -> u64 {
@@ -2094,6 +2218,13 @@ impl ProjectFile {
     /// 将跨跳时黑场的音频片段切分为黑场前/后两段（保留原始 source 与按比例插值后的包络关键帧），
     /// 黑场切点两侧加 80ms 短淡出/淡入消除爆音，绝不删除黑场后半段 BGM 或环境音。
     pub fn split_audio_clips_across_time_jumps(&self, clips: Vec<AudioClip>) -> Vec<AudioClip> {
+        self.project_audio_parts(clips,false)
+    }
+    // 混音用临时序号命名滤镜。保留原始实例 ID，确保一个降噪窗不会命中名字相似的另一条配音。
+    pub(super) fn split_dubs_for_mix(&self,clips:Vec<AudioClip>)->Vec<AudioClip>{
+        self.project_audio_parts(clips,true)
+    }
+    fn project_audio_parts(&self, clips:Vec<AudioClip>,keep_id:bool)->Vec<AudioClip>{
         let shifts = self.time_jump_shifts_ms();
         if shifts.is_empty() {
             return clips;
@@ -2119,7 +2250,7 @@ impl ProjectFile {
                     continue;
                 }
                 let mut part = clip.clone();
-                if seg_count > 1 {
+                if seg_count > 1 && !keep_id {
                     part.clip_id = format!("{}__tj{idx}", clip.clip_id);
                 }
                 part.start_ms = r_s;
@@ -2173,33 +2304,25 @@ impl ProjectFile {
 
     pub fn planned_picture_spans(&self) -> Vec<super::shot_qc::PlannedPictureSpan> {
         let mut spans = Vec::new();
-        let fps = if self.fps > 1.0 { self.fps } else { 30.0 };
-        let jumps = self.resolved_time_jumps();
-        let mut shift_ms = 0u64;
-        if !jumps.is_empty() {
-            if let Some(vtrack) = self.primary_video_track() {
-                let mut ordered = vtrack.clips.clone();
-                ordered.sort_by_key(|c| c.start_ms);
-                for (idx, tj) in &jumps {
-                    let gap = ordered[idx + 1].start_ms.saturating_sub(ordered[*idx].end_ms());
-                    if gap < tj.black_duration_ms {
-                        let black_frames = ((tj.black_duration_ms as f64) * fps / 1000.0).round().max(1.0);
-                        let add_ms = (black_frames * 1000.0 / fps).round() as u64;
-                        let start = ordered[*idx].end_ms().saturating_add(shift_ms);
-                        spans.push(super::shot_qc::PlannedPictureSpan {
-                            start_ms: start,
-                            end_ms: start.saturating_add(add_ms),
-                            kind: "planned_black".to_string(),
-                        });
-                        shift_ms = shift_ms.saturating_add(add_ms);
-                    }
-                }
+        let mut shift_ms = 0;
+        for jump in super::time_map::black_inserts(self).values() {
+            spans.push(super::shot_qc::PlannedPictureSpan {
+                start_ms: jump.start_ms,
+                end_ms: jump.end_ms,
+                kind: "planned_black".to_string(),
+            });
+            shift_ms = jump.end_ms - jump.cut_ms;
+        }
+        // 主轨空隙也需要隔离插帧，但只有显式跳时和定格可豁免画面质检。
+        for segment in super::post_finish::plan_cut_isolated_segments(self) {
+            if segment.kind=="planned_freeze" && segment.clip_id.is_some(){
+                spans.push(super::shot_qc::PlannedPictureSpan{start_ms:segment.start_ms,end_ms:segment.end_ms,kind:segment.kind});
             }
         }
-        if let Some(ep) = self.ending_preset.as_ref().filter(|e| e.enabled) {
+        if self.ending_preset.as_ref().is_some_and(|e|e.enabled) {
             let total = self.rendered_total_duration_ms();
             let base = self.total_duration_ms().saturating_add(shift_ms);
-            if total > base && ep.freeze_duration_ms >= 200 {
+            if total > base {
                 spans.push(super::shot_qc::PlannedPictureSpan {
                     start_ms: base,
                     end_ms: total,
@@ -2207,6 +2330,7 @@ impl ProjectFile {
                 });
             }
         }
+        spans.sort_by_key(|s|s.start_ms);
         spans
     }
 
@@ -2277,7 +2401,7 @@ pub fn init_project_from_media_list(
         .unwrap_or("未命名短剧")
         .to_string();
     let project_name = name.filter(|s| !s.trim().is_empty()).unwrap_or(file_stem);
-    let project_id = stable_uuid("proj", &format!("{}:{}", first.path, now_iso()));
+    let project_id = uuid::Uuid::new_v4().to_string();
     let (aspect_ratio, platform_safe_zone) = infer_aspect_and_safe_zone(first.width, first.height);
     let fps = if first.fps > 1.0 { first.fps } else { 30.0 };
     let width = first.width.max(2);
@@ -2314,7 +2438,7 @@ pub fn init_project_from_media_list(
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         });
         cursor = cursor.saturating_add(dur);
         if seen_media.insert(asset.media_id.clone()) {
@@ -2333,6 +2457,10 @@ pub fn init_project_from_media_list(
     };
 
     Ok(ProjectFile {
+        main_track_magnet:Some(true),
+        write_seq: Default::default(),
+        workspace: Default::default(),
+        staged: Default::default(),
         schema_version: SCHEMA_VERSION.to_string(),
         project_id,
         name: project_name,
@@ -2366,13 +2494,16 @@ pub fn init_project_from_media_list(
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         last_render: None,
+        last_delivery: None,
         last_jianying_export: None,
+        last_nle_export: None,
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: None,
         cloud_characters: Vec::new(),
         last_polish_review: None,
         review_notes: Vec::new(),
+        pending_intro_reviews: Vec::new(),
         updated_at: now_iso(),
     })
 }
@@ -2395,10 +2526,7 @@ pub fn init_project_from_cloud_clips(
     } else {
         name.trim().chars().take(80).collect()
     };
-    let project_id = stable_uuid(
-        "cloud_proj",
-        &format!("{}:{}:{}", binding.project_id, first.path, now_iso()),
-    );
+    let project_id = uuid::Uuid::new_v4().to_string();
     let (aspect_ratio, platform_safe_zone) = infer_aspect_and_safe_zone(first.width, first.height);
     let fps = if first.fps > 1.0 { first.fps } else { 30.0 };
     let width = first.width.max(2);
@@ -2438,7 +2566,7 @@ pub fn init_project_from_cloud_clips(
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         });
         cursor = cursor.saturating_add(dur);
         if seen_media.insert(item.asset.media_id.clone()) {
@@ -2447,8 +2575,9 @@ pub fn init_project_from_cloud_clips(
     }
     apply_cloud_flashback_and_transitions(&mut clips, &plans, &asset_durations);
 
-    let mut kept_markers = markers;
-    kept_markers.truncate(MAX_TIMELINE_MARKERS);
+    if markers.len() > MAX_TIMELINE_MARKERS {
+        return Err(EditorError::invalid_input(format!("时间轴标记超过 {MAX_TIMELINE_MARKERS} 条，未导入工程")));
+    }
 
     let track = Track {
         track_id: "v1".to_string(),
@@ -2461,6 +2590,10 @@ pub fn init_project_from_cloud_clips(
     };
 
     Ok(ProjectFile {
+        main_track_magnet:Some(true),
+        write_seq: Default::default(),
+        workspace: Default::default(),
+        staged: Default::default(),
         schema_version: SCHEMA_VERSION.to_string(),
         project_id,
         name: project_name,
@@ -2485,7 +2618,7 @@ pub fn init_project_from_cloud_clips(
         time_jumps: Vec::new(),
         ending_preset: None,
         introduced_characters: Vec::new(),
-        markers: kept_markers,
+        markers,
         findings: Vec::new(),
         pending_drafts: Vec::new(),
         last_analysis: None,
@@ -2494,13 +2627,16 @@ pub fn init_project_from_cloud_clips(
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         last_render: None,
+        last_delivery: None,
         last_jianying_export: None,
+        last_nle_export: None,
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: Some(binding),
         cloud_characters: Vec::new(),
         last_polish_review: None,
         review_notes: Vec::new(),
+        pending_intro_reviews: Vec::new(),
         updated_at: now_iso(),
     })
 }
@@ -2577,7 +2713,7 @@ pub fn append_media_to_project(
             transition: None,
             transition_duration_ms: None,
             visual_effect: None,
-            flashback_spans: None,
+            flashback_spans: None, reverse: false,
         };
         cursor = cursor.saturating_add(dur);
         added.push(clip);
@@ -2594,7 +2730,84 @@ pub fn append_media_to_project(
     Ok(added)
 }
 
+/// 预演和保存共用容量边界。新增静帧或拆分时按净增加量计算。
+pub fn check_clip_capacity(
+    track: &str,
+    existing: usize,
+    additional: usize,
+) -> Result<(), EditorError> {
+    let count = existing.saturating_add(additional);
+    if count > MAX_TRACK_CLIPS {
+        return Err(EditorError::track_clip_limit(track, count));
+    }
+    Ok(())
+}
+
+pub fn check_project_capacity(p: &ProjectFile) -> Result<(), EditorError> {
+    for track in &p.tracks {
+        check_clip_capacity(&track.track_id, track.clips.len(), 0)?;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for clip in &p.audio_clips {
+        let count = counts.entry(&clip.track_id).or_insert(0);
+        *count += 1;
+        check_clip_capacity(&clip.track_id, *count, 0)?;
+        if clip.gain_points.len() > MAX_GAIN_POINTS {
+            return Err(EditorError::invalid_input("单片段增益点超限"));
+        }
+    }
+    if p.markers.len() > MAX_TIMELINE_MARKERS || p.review_notes.len() > MAX_REVIEW_NOTES {
+        return Err(EditorError::invalid_input("时间轴标记或审片批注超限"));
+    }
+    if let Some(plan) = &p.score_plan {
+        if plan.cues.len() > MAX_SCORE_CUES {
+            return Err(EditorError::invalid_input("配乐决策段数超过上限"));
+        }
+    }
+    Ok(())
+}
+
+// 架构升级前，对新版必需字段保守拒写，不能经旧版反序列化静默丢掉。
+fn check_schema(raw: &serde_json::Value, project: &ProjectFile) -> Result<(), EditorError> {
+    use serde_json::Value;
+    fn lost_field(raw: &Value, known: &Value) -> bool {
+        match (raw, known) {
+            (Value::Object(a), Value::Object(b)) => a.iter().any(|(key, value)| {
+                match b.get(key) {
+                    Some(other) => lost_field(value, other),
+                    // 兼容历史版本省略的空值与缺省剪辑策略。
+                    None => {
+                        !(value.is_null()
+                            || value.as_str() == Some("")
+                            || value.as_array().is_some_and(Vec::is_empty)
+                            || (key=="reverse" && value==false && b.contains_key("clip_id") && b.contains_key("media_id"))
+                            || (key == "trim_aggressiveness" && value == "conservative"))
+                    }
+                }
+            }),
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() != b.len() || a.iter().zip(b).any(|(x, y)| lost_field(x, y))
+            }
+            _ => false,
+        }
+    }
+    let encoded = serde_json::to_value(project)
+        .map_err(|_| EditorError::invalid_input("无法校验工程格式"))?;
+    if !matches!(project.schema_version.as_str(), "1.0" | SCHEMA_VERSION) || lost_field(raw, &encoded) {
+        return Err(EditorError::new(
+            "PROJECT_UPGRADE_REQUIRED",
+            409,
+            "工程包含当前客户端无法保留的字段，请升级客户端，原件未改动",
+        ));
+    }
+    Ok(())
+}
+
 pub fn load_project(path: &Path) -> Result<ProjectFile, EditorError> {
+    load_project_at(path,path)
+}
+
+pub(super) fn load_project_at(path:&Path, logical_path:&Path)->Result<ProjectFile,EditorError>{
     let raw = fs::read_to_string(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             EditorError::not_found(format!("找不到工程文件: {}", path.display()))
@@ -2602,41 +2815,40 @@ pub fn load_project(path: &Path) -> Result<ProjectFile, EditorError> {
             EditorError::io_error(format!("读取工程文件失败: {err}"))
         }
     })?;
-    serde_json::from_str::<ProjectFile>(&raw)
-        .map_err(|err| EditorError::invalid_input(format!("工程文件 JSON 格式无效: {err}")))
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| EditorError::invalid_input(format!("工程文件 JSON 格式无效: {err}")))?;
+    if !matches!(json.get("schema_version").and_then(serde_json::Value::as_str),Some("1.0" | SCHEMA_VERSION))
+    {
+        return Err(EditorError::new(
+            "PROJECT_UPGRADE_REQUIRED",
+            409,
+            "无法识别工程版本，原件未改动",
+        ));
+    }
+    if let Some(required)=json.pointer("/workspace/required"){
+        super::workspace::validate_required(required)?;
+    }
+    // 从原文解析，保留 serde 对重复字段的检查。不能先把重复键折叠成最后一个值。
+    let project: ProjectFile = serde_json::from_str(&raw).map_err(|err| {
+        if err.to_string().starts_with("unknown field") {
+            EditorError::new(
+                "PROJECT_UPGRADE_REQUIRED",
+                409,
+                "工程含未支持的字段，请升级客户端，原件未改动",
+            )
+        } else {
+            EditorError::invalid_input(format!("工程字段无效: {err}"))
+        }
+    })?;
+    check_schema(&json, &project)?;
+    project.workspace.validate()?;
+    let project=if project.workspace.portable{super::media_index::rebase_copy(logical_path,project)?}else{project};
+    project.write_seq.bind(&raw);
+    Ok(project)
 }
 
 pub fn save_project_atomic(path: &Path, project: &ProjectFile) -> Result<(), EditorError> {
-    let clean_path = dunce::simplified(path);
-    if let Some(parent) = clean_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| EditorError::io_error(format!("创建工程目录失败: {err}")))?;
-    }
-    let parent = clean_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(
-        ".{}.tmp-{}",
-        clean_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("project"),
-        Uuid::new_v4()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let serialized = serde_json::to_string_pretty(project)
-        .map_err(|err| EditorError::io_error(format!("序列化工程失败: {err}")))?;
-    {
-        let mut file = fs::File::create(&tmp_path)
-            .map_err(|err| EditorError::io_error(format!("写入临时工程文件失败: {err}")))?;
-        file.write_all(serialized.as_bytes())
-            .map_err(|err| EditorError::io_error(format!("写入工程内容失败: {err}")))?;
-        file.sync_all()
-            .map_err(|err| EditorError::io_error(format!("刷盘失败: {err}")))?;
-    }
-    fs::rename(&tmp_path, clean_path).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        EditorError::io_error(format!("原子替换工程文件失败: {err}"))
-    })?;
-    Ok(())
+    super::workspace::commit(path, project)
 }
 
 /// Canonical project directory for locally managed `.hmproj.json` files.
@@ -2769,6 +2981,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1024,
             sha256_prefix: "abcd".into(),
+            source_clock: None,
             preview: None,
         };
         let proj = init_project_from_media(Some("测试短剧".into()), asset);
@@ -2797,6 +3010,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1024,
             sha256_prefix: id.into(),
+            source_clock: None,
             preview: None,
         };
         let mut proj = init_project_from_media_list(
@@ -2844,6 +3058,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 512,
                 sha256_prefix: "old".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2877,6 +3092,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 1024,
                 sha256_prefix: "s".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2963,6 +3179,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 100,
                 sha256_prefix: "t".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -2990,6 +3207,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 100,
                     sha256_prefix: "a".into(),
+                    source_clock: None,
                     preview: None,
                 },
                 MediaAsset {
@@ -3002,6 +3220,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 100,
                     sha256_prefix: "b".into(),
+                    source_clock: None,
                     preview: None,
                 },
             ],
@@ -3057,6 +3276,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1,
                     sha256_prefix: "a".into(),
+                    source_clock: None,
                     preview: None,
                 },
                 MediaAsset {
@@ -3069,6 +3289,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 1,
                     sha256_prefix: "b".into(),
+                    source_clock: None,
                     preview: None,
                 },
             ],

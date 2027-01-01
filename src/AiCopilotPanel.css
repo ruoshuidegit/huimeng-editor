@@ -33,6 +33,12 @@
   flex: 1 1 auto;
 }
 
+.hm-copilot__loc > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
 .hm-copilot__loc time {
   font-variant-numeric: tabular-nums;
   color: var(--primary-color, #5ea1ff);

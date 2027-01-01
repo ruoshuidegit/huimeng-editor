@@ -1,3 +1,4 @@
+import { ModelCenter } from "./TimedTools";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -433,7 +434,7 @@ export default function ProjectHub({
           newName: null,
         });
         await onRefreshProjects();
-        onNotifyOk(`已创建工程副本「${dup.name}」（共享原片，零额外复制视频）`);
+        onNotifyOk(`已创建工程副本「${dup.name}」（共享外部原片，工程内素材随副本保留）`);
       } catch (err) {
         onNotifyError(publicErr(err, "复制工程失败"));
       } finally {
@@ -798,11 +799,11 @@ export default function ProjectHub({
     return (
       <section aria-label="本地工程管理">
         {showHeaderTitle && (
-          <div className="hm-hub-section-head" style={{ marginBottom: 12 }}>
+          <div className="hm-hub-section-head has-gap">
             <h2>本地工程管理 ({projects.length})</h2>
           </div>
         )}
-        <div className="hm-proj-toolbar" style={{ marginBottom: 12 }}>
+        <div className="hm-proj-toolbar has-gap">
           <div className="hm-proj-filters">
             {(
               [
@@ -1231,7 +1232,7 @@ export default function ProjectHub({
             </section>
 
             <section>
-              <div className="hm-hub-section-head" style={{ marginBottom: 10 }}>
+              <div className="hm-hub-section-head has-gap-sm">
                 <h2>快捷小工具</h2>
                 <button
                   type="button"
@@ -1241,7 +1242,7 @@ export default function ProjectHub({
                   查看全部工具 →
                 </button>
               </div>
-              <div className="hm-hub-tools-strip">
+              <div className="hm-hub-tools-strip is-home">
                 {MINI_TOOL_REGISTRY.map((tool) => (
                   <button
                     key={tool.id}
@@ -1273,7 +1274,7 @@ export default function ProjectHub({
             </div>
             {categorizedTools.map((group) => (
               <section key={group.category}>
-                <h3 style={{ margin: "0 0 10px", fontSize: 13, color: "#9ca5bf" }}>
+                <h3 className="hm-tools-category-title">
                   {group.label}
                 </h3>
                 <div className="hm-hub-tools-strip">
@@ -1310,7 +1311,7 @@ export default function ProjectHub({
 
         {section === "archive" && (
           <section>
-            <div className="hm-hub-section-head" style={{ marginBottom: 12 }}>
+            <div className="hm-hub-section-head has-gap">
               <h2>慧梦本地归档视频（~/Movies/Huimeng）</h2>
               <button
                 type="button"
@@ -1363,65 +1364,83 @@ export default function ProjectHub({
         )}
 
         {section === "dubbing" && (
-          <section style={{ maxWidth: 560 }} className="hm-pane-stack">
-            <div className="hm-hub-section-head">
-              <h2>引擎配置与外观主题</h2>
-            </div>
-            <div className="hm-tool-card hm-platform-settings-card">
-              <div>
-                <h3>慧梦 AI 短剧平台（网页端）</h3>
-                <p className="hm-platform-settings-desc">
-                  在网页端完成剧本、资产、分镜与视频生成，回到客户端一键按序拉取剪辑与导出剪映草稿。
-                </p>
-              </div>
-              <button
-                type="button"
-                className="hm-hub-platform-btn"
-                onClick={openPlatformWebsite}
-              >
-                {PLATFORM_WEBSITE_URL} ↗
-              </button>
-            </div>
-            <div className="hm-tool-card">
-              <div className="hm-provider-status">
-                <strong>慧梦云端账号：</strong>
-                {dubStatus?.huimeng_cloud.auth_source === "cli"
-                  ? cloudAuth?.logged_in
-                    ? `当前由环境变量 / huimeng CLI 授权生效（${formatServerHost(dubStatus.huimeng_cloud.base_url)}，覆盖已登录账号 ${cloudAuth.user?.username || ""}）`
-                    : `已自动复用 huimeng CLI 授权（${formatServerHost(dubStatus.huimeng_cloud.base_url)}）`
-                  : dubStatus?.huimeng_cloud.auth_source === "account" || cloudAuth?.logged_in
-                    ? `已登录 ${dubStatus?.huimeng_cloud.account_username || cloudAuth?.user?.username || "当前账号"}（${formatServerHost(dubStatus?.huimeng_cloud.base_url || cloudAuth?.base_url || "https://tapxflow.com")}）· 云端项目拉取、配音与配乐自动复用当前账号`
-                    : "未登录（登录慧梦账号即可使用云端能力，无需手动填写 API Key；也支持 huimeng login CLI 授权）"}
-                <br />
-                <strong>本机系统语音（离线免费）：</strong>
-                可用 {dubStatus?.system_voices.length ?? 0} 个音色
-                {dubStatus?.system_voices[0]
-                  ? `（默认 ${dubStatus.system_voices[0].voice_id}）`
-                  : ""}
-                <br />
-                <strong>慧梦云端语音：</strong>
-                {dubLoading
-                  ? "检测中…"
-                  : dubLoadError
-                    ? `检测失败：${dubLoadError}`
-                    : dubStatus?.huimeng_cloud.message || "点击刷新状态检测"}
-              </div>
-              <div className="hm-action-pair" style={{ marginTop: 12 }}>
+          <section className="hm-settings-page">
+            <header className="hm-hub-page-header">
+              <h2>引擎与设置</h2>
+              <p className="hm-hub-page-subtitle">
+                管理慧梦网页端账号、离线语音、本地模型与缓存空间
+              </p>
+            </header>
+
+            <div className="hm-settings-grid">
+              <div className="hm-tool-card hm-platform-settings-card">
+                <div className="hm-platform-settings-copy">
+                  <h3>慧梦 AI 短剧平台（网页端）</h3>
+                  <p className="hm-platform-settings-desc">
+                    在网页端完成剧本、资产、分镜与视频生成，回到客户端一键按序拉取剪辑与导出剪映草稿。
+                  </p>
+                </div>
                 <button
                   type="button"
-                  className={cloudAuth?.logged_in ? "hm-btn hm-btn-sm" : "hm-btn hm-btn-primary hm-btn-sm"}
-                  onClick={openCloudPullModal}
+                  className="hm-hub-platform-btn"
+                  onClick={openPlatformWebsite}
                 >
-                  {cloudAuth?.logged_in ? "管理账号 / 拉取项目" : "登录慧梦账号"}
+                  {PLATFORM_WEBSITE_URL} ↗
                 </button>
-                <button
-                  type="button"
-                  className="hm-btn hm-btn-sm"
-                  disabled={dubLoading}
-                  onClick={() => setDubRefreshSeq((n) => n + 1)}
-                >
-                  {dubLoading ? "刷新中…" : "刷新状态"}
-                </button>
+              </div>
+
+              <div className="hm-tool-card">
+                <h3>云端账号与语音引擎</h3>
+                <dl className="hm-settings-kv">
+                  <div>
+                    <dt>慧梦云端账号</dt>
+                    <dd>
+                      {dubStatus?.huimeng_cloud.auth_source === "cli"
+                        ? cloudAuth?.logged_in
+                          ? `当前由环境变量 / huimeng CLI 授权生效（${formatServerHost(dubStatus.huimeng_cloud.base_url)}，覆盖已登录账号 ${cloudAuth.user?.username || ""}）`
+                          : `已自动复用 huimeng CLI 授权（${formatServerHost(dubStatus.huimeng_cloud.base_url)}）`
+                        : dubStatus?.huimeng_cloud.auth_source === "account" || cloudAuth?.logged_in
+                          ? `已登录 ${dubStatus?.huimeng_cloud.account_username || cloudAuth?.user?.username || "当前账号"}（${formatServerHost(dubStatus?.huimeng_cloud.base_url || cloudAuth?.base_url || "https://tapxflow.com")}）· 云端项目拉取、配音与配乐自动复用当前账号`
+                          : "未登录（登录慧梦账号即可使用云端能力，无需手动填写 API Key；也支持 huimeng login CLI 授权）"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>本机系统语音（离线免费）</dt>
+                    <dd>
+                      可用 {dubStatus?.system_voices.length ?? 0} 个音色
+                      {dubStatus?.system_voices[0]
+                        ? `（默认 ${dubStatus.system_voices[0].voice_id}）`
+                        : ""}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>慧梦云端语音</dt>
+                    <dd>
+                      {dubLoading
+                        ? "检测中…"
+                        : dubLoadError
+                          ? `检测失败：${dubLoadError}`
+                          : dubStatus?.huimeng_cloud.message || "点击刷新状态检测"}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="hm-action-pair hm-settings-card-actions">
+                  <button
+                    type="button"
+                    className={cloudAuth?.logged_in ? "hm-btn hm-btn-sm" : "hm-btn hm-btn-primary hm-btn-sm"}
+                    onClick={openCloudPullModal}
+                  >
+                    {cloudAuth?.logged_in ? "管理账号 / 拉取项目" : "登录慧梦账号"}
+                  </button>
+                  <button
+                    type="button"
+                    className="hm-btn hm-btn-sm"
+                    disabled={dubLoading}
+                    onClick={() => setDubRefreshSeq((n) => n + 1)}
+                  >
+                    {dubLoading ? "刷新中…" : "刷新状态"}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1451,7 +1470,7 @@ export default function ProjectHub({
                 </div>
               </div>
 
-              {storageError && <p className="hm-storage-note" style={{ color: "#fda4af" }}>{storageError}</p>}
+              {storageError && <p className="hm-storage-note is-error">{storageError}</p>}
 
               {storageOverview ? (
                 <>
@@ -1550,7 +1569,7 @@ export default function ProjectHub({
                   </div>
 
                   {storageOverview.unreadable_projects > 0 && (
-                    <p className="hm-storage-note" style={{ color: "#fcd34d" }}>
+                    <p className="hm-storage-note is-warn">
                       检测到 {storageOverview.unreadable_projects} 个无法读取的工程文件，为防止误删，已暂缓清理孤儿云端素材、配乐缓存与小工具输出。
                     </p>
                   )}
@@ -1579,6 +1598,8 @@ export default function ProjectHub({
                 </p>
               )}
             </div>
+
+            <ModelCenter />
           </section>
         )}
       </main>
@@ -1678,7 +1699,7 @@ export default function ProjectHub({
             )}
 
             {deletePlan && deletePlan.unreadable_sibling_projects > 0 && (
-              <p className="hm-delete-note" style={{ color: "#fcd34d" }}>
+              <p className="hm-delete-note is-warn">
                 检测到 {deletePlan.unreadable_sibling_projects} 个无法读取的工程文件，已暂停自动清理云端缓存以防误删。
               </p>
             )}
@@ -1978,7 +1999,6 @@ export default function ProjectHub({
                   <video
                     controls
                     src={buildMediaUrl(mediaBaseUrl, mediaToken, toolResult.output_path)}
-                    style={{ maxHeight: 200 }}
                   />
                 )}
               {toolResult.sheets && toolResult.sheets.length > 0 && (

@@ -1,4 +1,20 @@
 import type { ProjectFile } from "./LocalEditor";
+import type { LivePointer } from "./LiveProgressBar";
+
+export function currentLivePointer(
+  pointer: LivePointer | null, project: ProjectFile | null, path: string | null,
+): LivePointer | null {
+  if (!pointer || !project || pointer.project_id !== project.project_id ||
+      pointer.active_revision !== project.revision || pointer.project_path !== path) return null;
+  const receipt = project.last_delivery;
+  if (pointer.delivery_artifact_id && pointer.delivery_artifact_id !== receipt?.artifact_id) return null;
+  if (pointer.audit_status === "passed" || pointer.phase === "finalized") {
+    if (!receipt || !pointer.delivery_artifact_id || pointer.current_job ||
+        receipt.project_id !== project.project_id || receipt.revision !== project.revision ||
+        !receipt.technical_passed || !receipt.av_passed || !receipt.music_passed) return null;
+  }
+  return pointer;
+}
 
 interface EditorState {
   viewMode: "home" | "studio";

@@ -1,0 +1,52 @@
+{
+  "contract_version": 1,
+  "baseline": {
+    "editor": "0.5.6", "editor_commit": "1c66e08", "main_commit": "27fe8f0a7",
+    "fixture": "legacy-0.5.6.hmproj.json", "source": "synthetic",
+    "sha256": "bb1d621912aba7515080fee28edd18d9783aa0f834107d6bdadf0f9f3447b46b",
+    "device": "Apple M5 Pro 18-core arm64 64 GiB", "os": "macOS 27.3.1",
+    "ffmpeg": "8.1.2", "video": "libx264 yuv420p CRF 18", "audio": "AAC 48000 Hz stereo 192k",
+    "model_inference": false, "time_interval": "[start,end)", "time_unit": "ms"
+  },
+  "capacity": {"track_clips":200,"markers":200,"gain_points":32,"score_cues":100,"notes":500,"undo":20,"live":8},
+  "contracts": {
+    "source": ["media_id","sha256","stream_index","time_base","first_pts"],
+    "instance": ["clip_id","source_in_ms","duration_ms","speed"],
+    "commit": ["expected_project_id","expected_project_path","expected_revision","expected_cloud_binding"],
+    "selection": ["episode_id","draft_id","take_id","selection_revision","eligible","reasons","start_ms","end_ms"],
+    "artifact": ["project_id","revision","artifact_id","kind","output_path","sha256"],
+    "checks": ["technical_passed","av_passed","music_passed"]
+  },
+  "clocks": {"rates":[[24,1],[25,1],[30,1],[60,1],[24000,1001],[30000,1001]],"audio_hz":48000,
+    "curve":[[0,2.0],[4000,0.6666666666666666]],"source_ms":2000,"project_ms":1375,
+    "gap_ms":400,"black_ms":400,"ending_ms":600,"rendered_ms":9400},
+  "selection": {
+    "episode_id":11, "delivery_fingerprint":"fixture-delivery",
+    "items":[
+      {"draft_id":"shot-a","status":"active","selection_revision":3,"eligible":true,"reasons":[],
+       "selection":{"take_id":"chosen","start_ms":200,"end_ms":2200},
+       "candidates":[{"id":"new","status":"ready","video_url":"fixture/new.mp4"},{"id":"chosen","status":"ready","video_url":"fixture/selected.mp4"}]},
+      {"draft_id":"shot-b","status":"active","selection_revision":0,"eligible":false,"reasons":["not_selected"],
+       "candidates":[{"id":"candidate","status":"ready","video_url":"fixture/candidate.mp4"}]}
+    ]
+  },
+  "evaluation": {
+    "groups":["古装","现代","悬疑","动作","情感","多人对白","雨声环境","快速反转"],
+    "sample_plan_per_group":{"development_episodes":2,"blind_episodes":3,"min_words":100,"min_beats":50,"min_coverage":0.95},
+    "split_unit":"series","reviewers_for_dispute":2,"human_annotations":[],"blind_status":"pending_authorized_samples",
+    "queue_sizes":[1,20,80],"runs_per_condition":3,"cold_warm_separate":true,
+    "wall_clock":"monotonic","measure":["analysis_ms","queue_ms","first_preview_ms","render_ms","review_ms","human_minutes","output_minutes","peak_rss_bytes","peak_disk_bytes","retries","duplicate_analysis"],
+    "initial_budgets":{"peak_rss_gib":8,"temporary_disk_gib":32,"max_decode_workers":2,"cold_p95_ratio":1.2},
+    "initial_tolerance":{"rgb_tile_mad_8bit":12,"beat_ms":70,"loudness_lu":2.5},
+    "metrics": {
+      "Q01":["必保事件","遗漏",0],"Q02":["确认对白","误删",0],
+      "Q03":["可信词锚触发","最大误差帧",1],"Q04":["正确匹配词首尾分别排序","P95毫秒",150],
+      "Q05":["声明外声画区域及故障注入","重大意外改动",0],"Q06":["锁定对象","被修改",0],
+      "Q07":["人工改动","被覆盖",0],"Q08":["各软件版本与模式的必需媒体","在线率",1],
+      "Q09":["无新增模型的既有能力用例","回归",0],"Q10":["中断前已完成分集","丢失",0],
+      "Q11":["同组全部签收成片的基线人工分钟数","返修时间降低率",0.30],
+      "Q12":["陈旧或未核的产物","误签收",0],"Q13":["已确认分集和候选","越范围",0],
+      "Q14":["拒绝与超限操作","部分提交",0]
+    }
+  }
+}

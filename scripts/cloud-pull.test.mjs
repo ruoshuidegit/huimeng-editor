@@ -93,7 +93,7 @@ test("formatEntitlementFeatureLabel maps known features and passes unknown throu
   assert.equal(formatEntitlementFeatureLabel("ai_cloud_polish"), "云端 AI 精剪与定调");
   assert.equal(formatEntitlementFeatureLabel("cli_mcp_access"), "CLI / MCP 自动化");
   assert.equal(formatEntitlementFeatureLabel("future_flag"), "future_flag");
-  assert.equal(PRO_STYLE_PACK_CODES.length, 6);
+  assert.equal(PRO_STYLE_PACK_CODES.length, 14);
 });
 
 test("formatSecurityErrorHint appends actionable guidance idempotently", () => {

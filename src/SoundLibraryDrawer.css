@@ -109,7 +109,7 @@
 }
 
 .hm-sound-lib__play.is-playing {
-  color: #fff;
+  color: var(--hm-on-accent, #090a0d);
   background: var(--primary-color, #5ea1ff);
   border-color: var(--primary-color, #5ea1ff);
 }

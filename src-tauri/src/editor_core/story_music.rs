@@ -2018,6 +2018,8 @@ pub struct SeriesContinuityLedger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<SeriesTailRecord>,
     #[serde(default)]
+    pub tails:std::collections::BTreeMap<u32,SeriesTailRecord>,
+    #[serde(default)]
     pub history: Vec<SeriesEpisodeUsage>,
 }
 
@@ -2713,6 +2715,7 @@ fn enrich_track_from_library(t: &mut Track, entry: &SoundAssetEntry) {
             t.entries_ms = entry.entries_ms.clone();
         }
     }
+    if let Some(bpm)=super::library_tags::trusted_bpm(Path::new(&entry.path)){t.bpm=Some(bpm);}
     t.bank_id = Some(entry.bank_id);
     t.paired_bank_id = entry.paired_bank_id;
     t.is_motif = entry.is_motif;
@@ -2724,6 +2727,7 @@ fn enrich_track_from_library(t: &mut Track, entry: &SoundAssetEntry) {
             t.mood_tags.push(tag.clone());
         }
     }
+    super::library_tags::filter_track(Path::new(&entry.path),&mut t.mood_tags);
 }
 
 #[cfg(test)]
@@ -3499,18 +3503,25 @@ pub fn plan(
         .or_else(|| params["series_key"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let episode_index = params["episode_index"]
-        .as_u64()
+    let fixed=p.workspace.sound_style.series.as_ref();
+    let series_key=series_id.map(|v|super::series::music_scope(p,v)).transpose()?;
+    let series_id=series_key.as_deref();
+    let episode_index = fixed.and_then(|v|v["number"].as_u64()).or_else(||params["episode_index"].as_u64())
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v >= 1)
         .unwrap_or(1);
     let continue_tail = params["continue_tail"].as_bool().unwrap_or(false);
-    let ledger = series_id.and_then(|sid| {
+    let ledger = series_id.filter(|_|fixed.is_none()).and_then(|sid| {
         super::model::editor_data_root()
             .ok()
-            .map(|root| load_series_continuity(&root, sid))
+            .map(|root| {
+                let mut ledger=load_series_continuity(&root,sid);
+                ledger.tail=ledger.tails.get(&episode_index.saturating_sub(1)).cloned()
+                    .or_else(||ledger.tail.filter(|v|v.episode_index.checked_add(1)==Some(episode_index)));
+                ledger
+            })
     });
-    let cooldown_paths: HashSet<String> = ledger
+    let mut cooldown_paths: HashSet<String> = ledger
         .as_ref()
         .map(|l| {
             l.history
@@ -3663,6 +3674,8 @@ pub fn plan(
                 track.is_diegetic_candidate = true;
             }
         }
+        if super::series::cooling(p,Path::new(path)){cooldown_paths.insert(path.clone());}
+        super::library_tags::filter_track(Path::new(path),&mut track.mood_tags);
         pool.push(track);
     }
     let _ = skipped_corrupt_tracks;
@@ -3790,6 +3803,7 @@ pub fn plan(
                                             &format!("story:{}:{at}:twin{twin_seg}", p.revision),
                                         );
                                         clips.push(AudioClip {
+                                            word_anchor: None,
                                             clip_id: id,
                                             track_id: "a3".into(),
                                             path: twin.path.clone(),
@@ -3920,6 +3934,7 @@ pub fn plan(
                         180.min(duration / 4)
                     };
                     let clip = AudioClip {
+                        word_anchor: None,
                         clip_id: id,
                         track_id: "a3".into(),
                         path: t.path.clone(),
@@ -4132,8 +4147,10 @@ pub fn plan(
                 .map(|c| c.path.clone())
                 .collect()
         };
-        if let Some(sid) = series_id {
-            if let Ok(root) = super::model::editor_data_root() {
+        if let Some(sid) = series_id.filter(|_|p.workspace.sound_style.series.is_none()) {
+            let root=super::model::editor_data_root()?;
+            {
+                let _guard=super::workspace::lock(&root.join("series-continuity").join(format!("{sid}.lock")))?;
                 let mut next_ledger = load_series_continuity(&root, sid);
                 next_ledger.series_id = sid.to_string();
                 next_ledger.history.retain(|h| h.episode_index != episode_index);
@@ -4141,6 +4158,9 @@ pub fn plan(
                     episode_index,
                     used_paths: used_paths_ep,
                 });
+                next_ledger.history.sort_by_key(|e|e.episode_index);
+                next_ledger.tails.remove(&episode_index);
+                next_ledger.tail=None;
                 if let Some(tc) = last_tail_clip {
                     if tc.end_ms() >= total.saturating_sub(6_000) {
                         let origin = tc.stem_origin.as_deref().unwrap_or("");
@@ -4151,12 +4171,14 @@ pub fn plan(
                             path: tc.path,
                             bank_id,
                             profile_id: prof_id,
-                            end_source_offset_ms: tc.source_in_ms.saturating_add(tc.duration_ms),
+                            end_source_offset_ms: tc.source_in_ms.saturating_add((tc.duration_ms as f64*tc.speed).round()as u64),
                             vocal_class: if origin.starts_with("vocal_song_") { "vocal".into() } else { "instrumental".into() },
                         });
                     }
                 }
-                let _ = save_series_continuity(&root, &next_ledger);
+                if let Some(tail)=next_ledger.tail.take(){next_ledger.tails.insert(episode_index,tail);}
+                next_ledger.tail=next_ledger.tails.values().next_back().cloned();
+                save_series_continuity(&root,&next_ledger)?;
             }
         }
         if let Some(mut sp) = build_score_plan_from_movements(p, &movement_scenes, &active_a3) {
@@ -4250,6 +4272,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "test".into(),
+                source_clock: None,
                 preview: None,
             },
         )
@@ -4292,6 +4315,7 @@ mod tests {
         use crate::editor_core::{draft::undo_last, rpc::execute_on_loaded_project};
         let mut p = project();
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "line".into(),
             text: "到了。".into(),
             role: "dialogue".into(),
@@ -4326,6 +4350,7 @@ mod tests {
     fn local_match_uses_story_turns_and_actor_emotion_without_reading_lines_aloud() {
         let mut project = project();
         project.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "s".into(),
             text: "我舍不得你……".into(),
             role: "monologue".into(),
@@ -4498,6 +4523,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "test".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -4655,6 +4681,7 @@ mod tests {
                     has_audio: true,
                     size_bytes: 0,
                     sha256_prefix: "multi".into(),
+                    source_clock: None,
                     preview: None,
                 },
             );
@@ -4978,6 +5005,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 100,
                 sha256_prefix: "abcd".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -5026,6 +5054,7 @@ mod tests {
 
         // 若切点 9_400 位于字幕 9_000..9_900 中间，不得强行切断对白
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 9_000,
             end_ms: 9_900,
@@ -5178,6 +5207,7 @@ mod tests {
         ];
         let clips = vec![
             AudioClip {
+                word_anchor: None,
                 clip_id: "c0".into(),
                 track_id: "a3".into(),
                 path: "/lib/lively.mp3".into(),
@@ -5200,6 +5230,7 @@ mod tests {
                 waveform_peaks: vec![],
             },
             AudioClip {
+                word_anchor: None,
                 clip_id: "c1".into(),
                 track_id: "a3".into(),
                 path: "/lib/tense.mp3".into(),
@@ -5369,6 +5400,7 @@ mod tests {
 
         // 无 direction 的 raw infer 同样不让轻喜剧吵架词误落 lament
         p.subtitles.push(SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c1".into(),
             start_ms: 0,
             end_ms: 5_000,
@@ -5547,6 +5579,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 0,
                 sha256_prefix: "endhook".into(),
+                source_clock: None,
                 preview: None,
             },
         );

@@ -416,7 +416,7 @@ mod tests {
             ver: 1,
             uid: 42,
             member_level: 4,
-            features: vec!["export_clean_mp4".into(), "style_pack_pro".into()],
+            features: vec!["export_clean_mp4".into(), "style_pack_pro".into(), "export_jianying".into()],
             device_id_hash: dev_hash.into(),
             min_client_ver: "0.3.0".into(),
             iat: now - 60,
@@ -428,6 +428,8 @@ mod tests {
 
         let ok = verify_signed_lease_at(&env, &pub_arr, dev_hash, "0.3.1", Some(&hwm), now).unwrap();
         assert_eq!(ok.uid, 42);
+        assert!(ok.features.iter().any(|f| f==super::super::nle_export::FEATURE));
+        assert_eq!(verify_signed_lease_at(&env,&pub_arr,dev_hash,"0.3.1",None,lease.exp+1).unwrap_err(),LeaseVerifyError::Expired);
 
         assert_eq!(
             verify_signed_lease_at(&env, &pub_arr, "sha256:other", "0.3.1", Some(&hwm), now)

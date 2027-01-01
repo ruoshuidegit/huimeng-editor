@@ -49,6 +49,7 @@
   ],
   "shortcuts": {
     "playPause": "Space",
+    "reviewRegion": "Shift+N",
     "undo": "Mod+Z",
     "redo": [
       "Mod+Shift+Z",

@@ -68,7 +68,11 @@ fn folder(p: &ProjectFile, dir: &Path) -> PathBuf {
 
 fn key(project: &ProjectFile, tools: &FfmpegTools, lufs: f64) -> Result<String, EditorError> {
     let mut h = Sha256::new();
-    h.update(b"hm-render-v2");
+    h.update(b"hm-render-v7-graphic-bitrate");
+    h.update(super::workspace::digest(&super::media_index::sources(project)?)?);
+    if !project.time_jumps.is_empty() {
+        h.update(super::time_map::BLACK_CLOCK_VERSION);
+    }
     let policy = super::entitlement::resolve_export_security_policy();
     if let Some(ref tid) = policy.trace_id {
         h.update(b"|tr|");
@@ -231,6 +235,14 @@ pub fn export(
     let mut report = result.report;
     report.output_path = output.display().to_string();
     report.rendered_revision = Some(project.revision);
+    let mut receipt = super::delivery::DeliveryReceipt::record(
+        project, "render.mp4", output, report.audit_passed, report.music_audit.as_ref(),
+    )?;
+    receipt.bind_render(&report, result.target_lufs, project.rendered_total_duration_ms());
+    if receipt.sha256 != result.movie_digest {
+        return Err(EditorError::invalid_input("导出文件已被替换，请重新导出"));
+    }
+    project.last_delivery = Some(receipt);
     project.last_render = Some(report.clone());
     project.touch();
     Ok(report)
@@ -275,6 +287,7 @@ mod tests {
                 has_audio: true,
                 size_bytes: 100,
                 sha256_prefix: "sample".into(),
+                source_clock: None,
                 preview: None,
             },
         );
@@ -323,6 +336,10 @@ mod tests {
         let dest = dir.join("release.mp4");
         export(&tools, &mut project, &dest, dir, Some(-16.)).unwrap();
         first.verify().unwrap();
+        let receipt = crate::editor_core::delivery::inspect(&project);
+        assert_eq!(receipt["sha256"], digest(&dest).unwrap());
+        assert_eq!(receipt["kind"], "render.mp4");
+        assert_ne!(receipt["status"], "passed");
         let hit = acquire(&tools, &project, dir, None).unwrap();
         assert!(hit.reused && hit.is_export(&dest).unwrap());
         // 模拟文件完整但响度超出目标，回执必须原样保留，不能误报通过。
@@ -351,6 +368,81 @@ mod tests {
         assert_eq!(key(&project, &tools, -14.).unwrap(), prior);
         assert!(export(&tools, &mut project, &input, dir, Some(-14.)).is_err());
         fs::write(&input, b"new-source").unwrap();
-        assert_ne!(key(&project, &tools, -14.).unwrap(), prior);
+        // 同路径换片需要先确认新来源，即使重新渲染也不得套用旧分析。
+        assert_eq!(key(&project,&tools,-14.).unwrap_err().code,"SOURCE_CHANGED");
+        assert!(acquire(&tools,&project,dir,None).is_err());
     }
+}
+
+/// 精修与普通成片即使同一 revision 也不能混用参考。缓存清理后只认同一产物的封存时钟。
+pub(super) fn finish_basis(
+    project: &ProjectFile,
+    path: &Path,
+    receipt: &super::delivery::DeliveryReceipt,
+) -> Result<PathBuf, EditorError> {
+    let missing = || {
+        EditorError::new(
+            "FINISH_REFERENCE_REQUIRED",
+            409,
+            "当前精修成片缺少匹配的独立参考，请重新精修或选择同版参考片",
+        )
+    };
+    let expected = receipt.clock_digest().ok_or_else(missing)?;
+    if receipt.kind != "render.post_finish"
+        || expected == receipt.sha256
+        || !receipt.matches(project)
+    {
+        return Err(super::workspace::conflict());
+    }
+    let id = super::workspace::checked_id(&receipt.artifact_id)?;
+    let cached = super::rpc::project_work_dir(path)
+        .join("finish-clocks")
+        .join(format!("{id}.mov"));
+    if known_file(&cached, expected) {
+        return Ok(cached);
+    }
+    if let Some(v) = project.workspace.versions.iter().find(|v| {
+        v.artifact_id == id && v.sha256 == receipt.sha256 && v.revision == project.revision
+    }) {
+        super::review::movie(path, v)?;
+        let clock = super::review::version_dir(path, &v.id)?.join("clock.mov");
+        if known_file(&clock, expected) {
+            return Ok(clock);
+        }
+    }
+    Err(missing())
+}
+
+/// 封存只复制内容与本次产物匹配的独立参考时钟。
+pub(super) fn copy_basis(
+    project: &ProjectFile,
+    path: &Path,
+    sha: &str,
+    to: &Path,
+) -> Result<Option<String>, EditorError> {
+    let (source, expected) = if let Some(r) = project
+        .last_delivery
+        .as_ref()
+        .filter(|r| r.kind == "render.post_finish" && r.sha256 == sha)
+    {
+        let Some(hash) = r.clock_digest() else {
+            return Ok(None);
+        };
+        (finish_basis(project, path, r)?, hash.to_owned())
+    } else {
+        let dir = folder(project, &super::rpc::project_work_dir(path));
+        let Some(receipt) = read_receipt(&dir).filter(|r| r.movie_digest == sha) else {
+            return Ok(None);
+        };
+        (dir.join("clock.mov"), receipt.basis_digest)
+    };
+    if !known_file(&source, &expected) {
+        return Err(super::workspace::conflict());
+    }
+    let target = to.join("clock.mov");
+    fs::copy(source, &target).map_err(io_error)?;
+    if !known_file(&target, &expected) {
+        return Err(super::workspace::conflict());
+    }
+    Ok(Some(expected))
 }

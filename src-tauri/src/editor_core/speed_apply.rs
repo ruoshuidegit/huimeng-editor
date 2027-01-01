@@ -5,13 +5,27 @@ use super::draft::{merge_intervals, speech_protected_spans};
 use super::model::{stable_uuid, AudioClip, EditorError, ProjectFile, TrackClip, MAX_TRACK_CLIPS};
 use super::smart_polish::{SmartDecision, SmartPlan};
 use super::speed_policy::elapsed_ms;
+use super::time_map::TimeMap as Span;
 
 fn invalid(message: &str) -> EditorError {
     EditorError::invalid_input(message)
 }
 
-fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), EditorError> {
+pub(super) fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), EditorError> {
+    if plan.removals.iter().any(|r|super::editorial::protects(project,r.start_ms,r.end_ms)){
+        return Err(EditorError::speech_protected("待裁片段包含人工必保事件"));
+    }
+    // 两种策略都核对单独登记的人声区间以及未写入工程的自动字幕。
+    for r in &plan.removals{
+        let hit=|s:u64,e:u64|s<e&&r.start_ms<e&&s<r.end_ms;
+        if plan.auto_subtitles.iter().any(|cue|hit(cue.start_ms,cue.end_ms))
+            || project.findings.iter().any(|f|f.in_speech&&hit(f.start_ms,f.end_ms))
+            || project.last_analysis.as_ref().and_then(|v|v.speech_spans.as_ref()).is_some_and(|spans|spans.iter().any(|&(a,b)|hit(a,b))){
+            return Err(EditorError::speech_protected("待裁片段包含已标记对白或语音区间"))
+        }
+    }
     if plan.trim_aggressiveness == "aggressive" {
+        let confirmed=super::words::protect(project);
         let total = project.total_duration_ms();
         for r in &plan.removals {
             let (a, b) = (r.start_ms, r.end_ms);
@@ -19,14 +33,10 @@ fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), Edit
                 return Err(invalid("待裁片段超出工程时间范围，请重新分析"));
             }
             let touches = |left, right| a < right && left < b;
-            if project
+            if confirmed.iter().any(|&(s,e)|touches(s,e)) || project
                 .subtitles
                 .iter()
                 .any(|s| s.start_ms < s.end_ms && touches(s.start_ms, s.end_ms))
-                || plan
-                    .auto_subtitles
-                    .iter()
-                    .any(|s| s.start_ms < s.end_ms && touches(s.start_ms, s.end_ms))
                 || project.audio_clips.iter().any(|c| {
                     c.track_id == "a2"
                         && !c.muted
@@ -58,10 +68,6 @@ fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), Edit
         }
         let touches = |left, right| a < right && left < b;
         if protected.iter().any(|&(left, right)| touches(left, right))
-            || project
-                .findings
-                .iter()
-                .any(|f| f.in_speech && touches(f.start_ms, f.end_ms))
             || project
                 .audio_clips
                 .iter()
@@ -109,33 +115,6 @@ fn join_unchanged(plan: &SmartPlan) -> Result<Vec<SmartDecision>, EditorError> {
         return Err(invalid("自动精剪不能移除全部画面"));
     }
     Ok(kept)
-}
-
-/// 左闭右开的原时间轴区间。废段时长变为零，未列出的主轨空隙维持原长。
-struct Span<'a> {
-    start: u64,
-    end: u64,
-    output: u64,
-    duration: u64,
-    points: &'a [(u64, f64)],
-}
-
-impl Span<'_> {
-    fn at(&self, time: u64) -> u64 {
-        if time >= self.end {
-            return (self.output + self.duration).saturating_add(time - self.end);
-        }
-        if self.duration == 0 || time <= self.start {
-            return self.output;
-        }
-        let Some(&(source, _)) = self.points.last() else {
-            return self.output + (time - self.start);
-        };
-        let pos = source as f64 * ((time - self.start) as f64 / (self.end - self.start) as f64);
-        let total = elapsed_ms(self.points, source as f64);
-        let projected = self.duration as f64 * elapsed_ms(self.points, pos) / total;
-        self.output + (projected.round() as u64).min(self.duration)
-    }
 }
 
 struct Clock<'a>(Vec<Span<'a>>);
@@ -201,6 +180,70 @@ impl Clock<'_> {
         clip.start_ms = start;
         clip.duration_ms = duration;
         Ok(())
+    }
+
+    // 将独立对白拆成有共同源端点的线性段，检查实际词边界，不能按总长推算中段。
+    fn dub_parts(&self,p:&mut ProjectFile,mut c:AudioClip,locked:bool)->Result<Vec<AudioClip>,EditorError>{
+        let (s,e)=(c.start_ms,c.end_ms());
+        if e<=s||!c.speed.is_finite()||c.speed<=0.||c.effective_source_duration_ms()<((e-s) as f64*c.speed).round() as u64{
+            return Err(EditorError::speech_protected("独立对白源区间不足，不能保证同步"))
+        }
+        let mut edges=vec![s,e];
+        for span in self.0.iter().filter(|v|v.start<e&&s<v.end){
+            edges.extend([span.start,span.end]);
+            if let Some(&(last,_))=span.points.last().filter(|v|v.0>0){
+                for &(x,_) in span.points{
+                    edges.push(span.start+((span.end-span.start)as f64*x as f64/last as f64).round()as u64);
+                }
+            }
+        }
+        edges.retain(|&v|s<=v&&v<=e);
+        edges.sort_unstable();edges.dedup();
+        let deviates=|a:u64,b:u64,t:u64| {
+            self.at(t).abs_diff(self.at(a)+((self.at(b)-self.at(a))as f64*((t-a)as f64/(b-a)as f64)).round()as u64)>2
+        };
+        if !edges.windows(2).any(|w|deviates(s,e,w[0])||deviates(s,e,w[0]+(w[1]-w[0])/2)){
+            self.dub(&mut c,locked)?;
+            return Ok(vec![c])
+        }
+        if locked||c.locked{return Err(EditorError::locked_target("配音已锁定，无法分段变速"))}
+        let words=super::words::spoken(p).into_iter().filter(|w|w.clip_instance_id==c.clip_id&&w.trusted).collect::<Vec<_>>();
+        let internal=|t|words.iter().any(|w|w.start_ms<t&&t<w.end_ms);
+        edges.retain(|t|!internal(*t));
+        for w in &words{edges.extend([w.start_ms,w.end_ms]);}
+        edges.sort_unstable();edges.dedup();
+        let mut pieces=vec![];
+        let source=|t:u64|c.source_in_ms+((t-s)as f64*c.speed).round()as u64;
+        let mut i=0;
+        while i+1<edges.len(){
+            if edges.len()>201{return Err(invalid("配音曲线过于复杂，请缩短变速区间"))}
+            let (a,b)=(edges[i],edges[i+1]);
+            let middle=a+(b-a)/2;
+            if middle>a&&!internal(middle)&&deviates(a,b,middle){edges.insert(i+1,middle);continue}
+            let (left,right)=(a-s,b-s);
+            let mut part=c.clone();
+            if source(b)<=source(a)||left!=0&&left<c.fade_in_ms||right<c.duration_ms&&right>c.duration_ms.saturating_sub(c.fade_out_ms)
+                ||c.gain_points.iter().filter(|pt|left<pt.time_ms&&pt.time_ms<right).count()+2>32 {
+                return Err(invalid("变速分段会截断淡化或增益曲线，请调整配音"))
+            }
+            if i!=0{
+                part.clip_id=stable_uuid(&p.project_id,&format!("dub:{}:{}:{a}",p.revision,c.clip_id));
+                super::words::inherit(p,&c.clip_id,&part.clip_id);
+                if let Some(link)=p.workspace.edits.links.get(&format!("audio:{}",c.clip_id)).cloned(){
+                    p.workspace.edits.links.insert(format!("audio:{}",part.clip_id),link);
+                }
+                part.fade_in_ms=0;
+            }
+            if b!=e{part.fade_out_ms=0;}
+            part.gain_points=super::automix::slice_gain_points_window(&c.gain_points,left,right);
+            part.source_in_ms=source(a);
+            part.start_ms=a;part.duration_ms=b-a;
+            part.speed=(source(b)-source(a))as f64/(b-a)as f64;
+            self.dub(&mut part,false)?;
+            pieces.push(part);
+            i+=1;
+        }
+        Ok(pieces)
     }
 
     fn slice_separated_clip(&self, project_id: &str, clip: AudioClip) -> Vec<AudioClip> {
@@ -597,6 +640,23 @@ pub(super) fn audit_clock(
 }
 
 /// 让避让检测和真实写入共用变速曲线、删除区间及轨道空隙的映射。
+fn register_sources(project:&mut ProjectFile,track:&[TrackClip],kept:&[SmartDecision],old_video_clips:&[TrackClip])->Result<(),EditorError>{
+    // 精剪后即使历史快照已回收，仍能由派生片段追溯到原词。复制则始终获得独立实例。
+    for (item,d) in track.iter().zip(kept){
+        super::words::inherit(project,&d.clip_id,&item.clip_id);
+        if let Some(media)=&d.rendered_media_id{
+            let original=old_video_clips.iter().find(|v|v.clip_id==d.clip_id).ok_or_else(||invalid("缺少变速原片"))?;
+            let advance=((d.start_ms-original.start_ms) as f64*original.speed).round() as u64;
+            let len=((d.end_ms-original.start_ms) as f64*original.speed).round() as u64-advance;
+            super::words::derive(project,media,super::words::Derived{
+                parent:original.media_id.clone(),source_start:original.source_in_ms+advance,
+                source_length:len,duration:d.duration_ms,points:d.points.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn plan_intros_and_scenes(
     p: &ProjectFile,
     plan: &SmartPlan,
@@ -606,6 +666,7 @@ pub(super) fn plan_intros_and_scenes(
 ) -> Result<
     (
         Vec<super::cast_intro::Intro>,
+        Vec<super::cast_intro::IntroReviewItem>,
         Vec<super::cast_intro::SceneCard>,
         Vec<String>,
     ),
@@ -613,7 +674,10 @@ pub(super) fn plan_intros_and_scenes(
 > {
     let kept = join_unchanged(plan)?;
     let (track, clock) = build_track(p, plan, &kept)?;
-    let (intros, notes) = super::cast_intro::plan(
+    let mut projected=p.clone();
+    register_sources(&mut projected,&track,&kept,&p.primary_video_track().ok_or_else(||invalid("主轨不存在"))?.clips)?;
+    let p=&projected;
+    let (intros, reviews, notes) = super::cast_intro::plan_with_reviews(
         p,
         plan,
         strategy,
@@ -631,10 +695,20 @@ pub(super) fn plan_intros_and_scenes(
         &intros,
         tools,
     );
-    Ok((intros, scene_cards, notes))
+    Ok((intros, reviews, scene_cards, notes))
 }
 
-pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>, EditorError> {
+pub fn apply(project:&mut ProjectFile,plan:&SmartPlan)->Result<Vec<String>,EditorError>{
+    let mut next=project.clone();
+    let result=apply_inner(&mut next,plan)?;
+    super::dialogue_finish::remap(project,&mut next)?;
+    super::words::preserve(project,&mut next);
+    super::words::reanchor_linked_items(&mut next)?;
+    *project=next;
+    Ok(result)
+}
+
+fn apply_inner(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>, EditorError> {
     if project.total_duration_ms() != plan.before_ms || !(1.0..=240.0).contains(&project.fps) {
         return Err(invalid("原工程时长或帧率已变化，请重新分析"));
     }
@@ -643,6 +717,7 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
     let (track, clock) = build_track(project, plan, &kept)?;
     // 只有登场卡/场景卡/自动字幕时不重写原片段的属性，也不丢失分析、节拍或手工设置。
     if (!plan.intro_cards.is_empty()
+        || !plan.pending_intro_reviews.is_empty()
         || !plan.scene_cards.is_empty()
         || !plan.auto_subtitles.is_empty())
         && plan.removals.is_empty()
@@ -650,6 +725,9 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
     {
         super::cast_intro::append(project, plan, |t| clock.at(t))?;
         super::cast_intro::append_scene_cards(project, plan, |t| clock.at(t))?;
+        if !plan.pending_intro_reviews.is_empty() {
+            project.pending_intro_reviews = plan.pending_intro_reviews.clone();
+        }
         if project.subtitles.is_empty() && !plan.auto_subtitles.is_empty() {
             project.subtitles = plan.auto_subtitles.clone();
             project.packaging.subtitle_enabled = true;
@@ -667,20 +745,46 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
             c
         })
         .unwrap_or_default();
+    let parts=track.iter().zip(&kept).map(|(c,d)|(d.clip_id.as_str(),d.start_ms,d.end_ms,c.clip_id.as_str())).collect::<Vec<_>>();
+    super::editorial::remap_links(project,&parts)?;
+    let independent_cues=super::editorial::independent_cues(project);
     let mut audio = project.audio_clips.clone();
     let a2_locked = project
         .audio_tracks
         .iter()
         .any(|t| t.track_id == "a2" && t.locked);
     let mut kept_audio = Vec::with_capacity(audio.len());
+    for event in &mut project.workspace.edits.protected {
+        event.start_ms=clock.at(event.start_ms);
+        event.end_ms=clock.at(event.end_ms);
+        let Some(owner)=track.iter().find(|c|c.start_ms<=event.start_ms&&event.end_ms<=c.end_ms()) else {
+            return Err(invalid("变速会拆分必保事件"))
+        };
+        event.clip_id=owner.clip_id.clone();
+    }
     for mut clip in audio.drain(..) {
+        let link=project.workspace.edits.links.get(&format!("audio:{}",clip.clip_id));
+        if link.is_some_and(|v|v=="independent") || clip.word_anchor.is_some() ||
+            (link.is_none()&&super::editorial::cross_bed(&old_video_clips,&clip)) {
+            kept_audio.push(clip);
+            continue;
+        }
+        if link.is_some() && (clip.locked||project.audio_tracks.iter().any(|t|t.track_id==clip.track_id&&t.locked))&&clock.at(clip.start_ms)!=clip.start_ms{
+            return Err(EditorError::locked_target("已配对的锁定片段无法随剪点移动"))
+        }
+        if matches!(clip.track_id.as_str(),"a5"|"a6")&&clip.stem_origin.as_deref()!=Some("separated")
+            &&!clip.locked&&!project.audio_tracks.iter().any(|t|t.track_id==clip.track_id&&t.locked){
+            let start=clock.at(clip.start_ms);
+            if clock.at(clip.end_ms())>start{clip.start_ms=start;kept_audio.push(clip);}
+            continue
+        }
         if clip.track_id == "a2"
             && !clip.muted
             && clip.volume > 0.001
-            && clip.stem_origin.as_deref() != Some("separated")
+            && (clip.stem_origin.as_deref() != Some("separated") || (!plan.removals.iter().any(|r|r.start_ms<clip.end_ms()&&clip.start_ms<r.end_ms)
+                &&clock.0.iter().any(|s|s.start<clip.end_ms()&&clip.start_ms<s.end&&s.points.windows(2).any(|w|w[0].1!=w[1].1))))
         {
-            clock.dub(&mut clip, a2_locked)?;
-            kept_audio.push(clip);
+            kept_audio.extend(clock.dub_parts(project,clip,a2_locked)?);
         } else if clip.stem_origin.as_deref() == Some("separated")
             && matches!(clip.track_id.as_str(), "a2" | "a4" | "a5" | "a6")
         {
@@ -691,7 +795,14 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
             if tid_locked || clip.locked {
                 kept_audio.push(clip);
             } else {
-                kept_audio.extend(clock.slice_separated_clip(&project.project_id, clip));
+                // A2 子片段继承原音频的词表身份，但仍各自使用实际播放实例和源入点。
+                let parent=clip.clip_id.clone();
+                let voice=clip.track_id=="a2";
+                let pieces=clock.slice_separated_clip(&project.project_id,clip);
+                if voice{
+                    for part in &pieces{super::words::inherit(project,&parent,&part.clip_id);}
+                }
+                kept_audio.extend(pieces);
             }
         } else if clip.track_id == "a2" {
             if a2_locked || clip.locked {
@@ -801,6 +912,7 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
             "精剪会导致字幕时长归零，请核对切点",
         ));
     }
+    register_sources(project,&track,&kept,&old_video_clips)?;
     project
         .primary_video_track_mut()
         .ok_or_else(|| invalid("主轨不存在"))?
@@ -857,6 +969,7 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         }
     }
     project.subtitles.retain_mut(|cue| {
+        if independent_cues.contains(&cue.cue_id){return true}
         cue.start_ms = clock.at(cue.start_ms);
         cue.end_ms = clock.at(cue.end_ms);
         cue.start_ms < cue.end_ms
@@ -888,13 +1001,31 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         }
     }
     project.overlays.retain_mut(|item| {
+        if project.workspace.edits.links.get(&format!("overlay:{}",item.overlay_id)).is_some_and(|v|v=="independent"){return true}
         item.start_ms = clock.at(item.start_ms);
         item.end_ms = clock.at(item.end_ms);
         item.start_ms < item.end_ms
     });
     super::cast_intro::append(project, plan, |t| clock.at(t))?;
     super::cast_intro::append_scene_cards(project, plan, |t| clock.at(t))?;
+    if !plan.pending_intro_reviews.is_empty() {
+        project.pending_intro_reviews = plan
+            .pending_intro_reviews
+            .iter()
+            .map(|r| {
+                let mut item = r.clone();
+                if let Some(s) = item.suggested_start_ms {
+                    item.suggested_start_ms = Some(clock.at(s));
+                }
+                if let Some(e) = item.suggested_end_ms {
+                    item.suggested_end_ms = Some(clock.at(e));
+                }
+                item
+            })
+            .collect();
+    }
     project.markers.retain_mut(|marker| {
+        if project.workspace.edits.links.get(&format!("marker:{}",marker.marker_id)).is_some_and(|v|v=="independent"){return true}
         if plan
             .removals
             .iter()
@@ -936,6 +1067,7 @@ mod tests {
             has_audio: true,
             size_bytes: 4,
             sha256_prefix: "test".into(),
+            source_clock: None,
             preview: None,
         }
     }
@@ -980,6 +1112,7 @@ mod tests {
 
     fn audio(track: &str) -> AudioClip {
         AudioClip {
+            word_anchor: None,
             clip_id: track.into(),
             track_id: track.into(),
             label: "测试".into(),
@@ -1017,6 +1150,7 @@ mod tests {
 
     fn subtitle(start_ms: u64, end_ms: u64) -> SubtitleCue {
         SubtitleCue {
+            words: Vec::new(), avoid_margin_bp: None,
             cue_id: "c".into(),
             start_ms,
             end_ms,
@@ -1034,6 +1168,7 @@ mod tests {
         let bgm = serde_json::to_value(&p.audio_clips[1]).unwrap();
         p.subtitles.push(subtitle(1000, 3000));
         p.overlays.push(OverlayItem {
+            word_anchor: None,
             overlay_id: "o".into(),
             slot_type: "label".into(),
             text: "瞬间".into(),
@@ -1366,6 +1501,7 @@ mod tests {
             volume: 1.0,
         });
         let mk_audio = |id: &str, tid: &str, start_ms: u64, dur_ms: u64, src_dur_ms: u64| AudioClip {
+            word_anchor: None,
             clip_id: id.into(),
             track_id: tid.into(),
             label: id.into(),
@@ -1637,6 +1773,7 @@ mod tests {
         p.tracks[0].clips[0].duration_ms = 10_000;
         p.subtitles = vec![
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s1".into(),
                 start_ms: 4_000,
                 end_ms: 4_000,
@@ -1646,6 +1783,7 @@ mod tests {
                 typo_hint: None,
             },
             SubtitleCue {
+                words: Vec::new(), avoid_margin_bp: None,
                 cue_id: "s2".into(),
                 start_ms: 5_000,
                 end_ms: 6_500,

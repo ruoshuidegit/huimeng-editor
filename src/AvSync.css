@@ -7,24 +7,25 @@
 .hm-av-open span.is-ok { background: #55d5a1; }
 .hm-av-open span.is-warning { background: #f5b84b; }
 .hm-av-dialog {
-  --av-line: rgb(255 255 255 / 11%);
-  --av-muted: #afb8ce;
+  --av-line: var(--hairline);
+  --av-muted: var(--text-secondary);
   width: min(648px, calc(100vw - 44px));
   padding: 0;
-  background: var(--hm-surface);
-  color: #eef1fa;
-  border: 1px solid var(--av-line);
-  border-radius: 16px;
-  box-shadow: 0 25px 90px rgb(0 0 0 / 48%);
+  background: var(--overlay-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl, 16px);
+  box-shadow: var(--shadow-lg);
   max-height: calc(100dvh - 44px);
-  font: 13px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font: 13px/1.55 var(--font-family);
   font-variant-numeric: tabular-nums;
 }
+.hm-av-dialog:modal { overscroll-behavior: contain; }
 .hm-av-dialog[open] {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
-.hm-av-dialog::backdrop { background: rgb(0 0 0 / 58%); }
+.hm-av-dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px); }
 .hm-av-dialog :is(header, footer, h2, label), .hm-av-line, .hm-av-file, .hm-av-tabs {
   display: flex;
   align-items: center;
@@ -32,7 +33,7 @@
 }
 .hm-av-dialog header, .hm-av-dialog footer {
   padding: 14px 20px;
-  background: var(--hm-surface);
+  background: var(--overlay-bg);
 }
 .hm-av-dialog header { justify-content: space-between; border-bottom: 1px solid var(--av-line); }
 .hm-av-dialog h2 { font-size: 16px; margin: 0; font-weight: 650; }
@@ -50,10 +51,12 @@
 .hm-av-dialog input { margin: 0; accent-color: var(--hm-accent-bright); }
 .hm-av-body {
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   gap: 16px;
   padding: 16px 20px;
   scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 .hm-av-body > div:empty { display: none; }
 .hm-av-body section { display: grid; gap: 7px; }
@@ -141,7 +144,15 @@
 }
 .hm-qc-summary { display: flex; gap: 8px 18px; flex-wrap: wrap; color: var(--av-muted); font-size: 12px; }
 .hm-qc-summary b { color: #e9effe; font-weight: 550; }
-.hm-qc-problems { display: grid; gap: 8px; max-height: 208px; overflow-y: auto; }
+.hm-qc-problems {
+  display: grid;
+  gap: 8px;
+  max-height: 208px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
 .hm-qc-problems > div {
   display: grid;
   grid-template-columns: 80px 85px minmax(0, 1fr) 44px;
@@ -160,7 +171,19 @@
 .hm-av-dialog .hm-qc-details .hm-av-tabs {
   display: inline-flex; flex-wrap: wrap; margin: 10px 0; gap: 3px;
 }
-.hm-qc-table { max-height: 312px; overflow: auto; scrollbar-width: thin; }
+.hm-qc-table {
+  max-height: 312px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+@supports not (scrollbar-color: auto) {
+  .hm-av-body, .hm-qc-problems, .hm-qc-table { scrollbar-width: auto; }
+  .hm-av-body::-webkit-scrollbar, .hm-qc-problems::-webkit-scrollbar, .hm-qc-table::-webkit-scrollbar { width: 7px; height: 7px; }
+  .hm-av-body::-webkit-scrollbar-thumb, .hm-qc-problems::-webkit-scrollbar-thumb, .hm-qc-table::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 999px; }
+  .hm-av-body::-webkit-scrollbar-track, .hm-qc-problems::-webkit-scrollbar-track, .hm-qc-table::-webkit-scrollbar-track { background: transparent; }
+}
 .hm-qc-table table { min-width: 510px; border-spacing: 0; }
 .hm-qc-table th { position: sticky; top: 0; background: var(--hm-surface-2); }
 .hm-qc-table td { border-bottom: 1px solid var(--av-line); }

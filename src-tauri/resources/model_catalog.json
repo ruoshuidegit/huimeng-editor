@@ -1,0 +1,46 @@
+[
+  {
+    "id": "sensevoice-small-int8",
+    "display_name": "SenseVoice Small INT8",
+    "version": "8252588d202c1f74e859010434b2128655d903d0",
+    "group": "speech",
+    "capability": ["speech.transcribe", "speech.align"],
+    "runtime": "tract-onnx",
+    "validation": "unverified",
+    "platforms": ["macos-aarch64", "macos-x86_64", "windows-x86_64"],
+    "min_ram_mb": 4096, "size_bytes": 239549735, "installed_bytes": 239549735,
+    "license": "FunASR Model License · 转换版及词表许可待核",
+    "license_url": "https://huggingface.co/FunAudioLLM/SenseVoiceSmall",
+    "source": "https://huggingface.co/nocmt/SenseVoiceSmall-INT8-ONNX",
+    "codeTrust": "data-only",
+    "mirror_urls": [], "dependencies": [],
+    "input": "16 kHz 单声道，80 维对数梅尔频谱，LFR 和 CMVN 参数随图",
+    "output": "CTC logits · 转写和指定文本强制对齐分开记录",
+    "preprocessing": "fbank80-lfr-v1", "vocabulary": "sherpa-tokens-8252588d",
+    "files": [
+      {"name":"model.int8.onnx","size_bytes":239233841,"sha256":"c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"},
+      {"name":"tokens.txt","size_bytes":315894,"sha256":"f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"}
+    ]
+  },
+  {
+    "id": "ppocr-v4-det",
+    "display_name": "PP-OCRv4 文字框检测",
+    "version": "1cfba2e90fc938db55889873735088de210cc173",
+    "group": "vision", "capability": ["layout.detect"],
+    "runtime": "tract-onnx",
+    "validation": "unverified",
+    "platforms": ["macos-aarch64", "macos-x86_64", "windows-x86_64"],
+    "min_ram_mb": 2048, "size_bytes": 4745517, "installed_bytes": 4745517,
+    "license": "PaddleOCR / RapidOCR · 转换版许可待核",
+    "license_url": "https://huggingface.co/SWHL/RapidOCR",
+    "source": "https://huggingface.co/SWHL/RapidOCR",
+    "codeTrust": "data-only",
+    "mirror_urls": [], "dependencies": [],
+    "input": "按成片画幅缩放的 32 倍数图像，BGR NCHW",
+    "output": "文字概率图与坐标，不识别或保存原文",
+    "preprocessing": "db-det-v4-640", "vocabulary": null,
+    "files": [
+      {"name":"ch_PP-OCRv4_det_infer.onnx","folder":"PP-OCRv4/","size_bytes":4745517,"sha256":"d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"}
+    ]
+  }
+]
