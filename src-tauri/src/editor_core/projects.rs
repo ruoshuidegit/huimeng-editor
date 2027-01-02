@@ -90,7 +90,8 @@ pub(super) fn snapshot_id(path: &Path, project: &ProjectFile) -> Result<String, 
         .write_seq
         .digest()
         .ok_or_else(super::workspace::conflict)?;
-    super::workspace::digest(&(dunce::simplified(path), &project.project_id, digest))
+    let normalized: PathBuf = dunce::simplified(path).components().collect();
+    super::workspace::digest(&(&normalized, &project.project_id, digest))
 }
 
 pub(crate) fn load_selection(
