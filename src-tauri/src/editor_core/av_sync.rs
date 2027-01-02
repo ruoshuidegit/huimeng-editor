@@ -468,7 +468,8 @@ pub fn run_with_progress(
     } else {
         project
     };
-    let mut rendered = None;
+    let mut recovery_lufs = None;
+    let mut finish_reference = false;
     let reference = if let Some(path) = explicit_reference {
         let path = local_video(path)?;
         if path == video {
@@ -483,14 +484,29 @@ pub fn run_with_progress(
         progress("正在核对工程版本");
         super::smart_polish::verify_media(p)?;
         files.extend(snapshot(p)?);
-        if let Some(post)=p.last_delivery.as_ref().filter(|r|r.kind=="render.post_finish" &&
-            (super::render::canonical_path_key(Path::new(&r.output_path))==super::render::canonical_path_key(&video)
-              ||super::delivery::fingerprint(&video).is_ok_and(|sha|sha==r.sha256))){
+        let delivery = p.last_delivery.as_ref().filter(|r| {
+            super::render::canonical_path_key(Path::new(&r.output_path))
+                == super::render::canonical_path_key(&video)
+                || super::delivery::fingerprint(&video).is_ok_and(|sha| sha == r.sha256)
+        });
+        let sealed = delivery
+            .map(|r| render_store::sealed_clock(p, path, r))
+            .transpose()?
+            .flatten();
+        if let Some(post)=delivery.filter(|r|r.kind=="render.post_finish") {
+            finish_reference=true;
             progress("正在核对精修版独立参考");
-            render_store::finish_basis(p,path,post)?
-        }else{
+            match sealed {
+                Some(clock)=>clock,
+                None=>render_store::finish_basis(p,path,post)?,
+            }
+        } else if let Some(clock)=sealed {
+            progress("正在使用本次封存的独立参考");
+            recovery_lufs=Some(delivery.and_then(|r|r.target_lufs()).unwrap_or(p.target_lufs));
+            clock
+        } else {
             let work = super::rpc::project_work_dir(path);
-            let r = render_store::acquire(&tools, p, &work, None)?;
+            let r = render_store::acquire(&tools, p, &work, delivery.and_then(|r|r.target_lufs()))?;
             if r.report.decoded_duration_ms.abs_diff(p.rendered_total_duration_ms()) > 120 {
                 return Err(EditorError::invalid_input("参考片时长异常，未自动修复"));
             }
@@ -498,7 +514,7 @@ pub fn run_with_progress(
                 progress("正在使用同版参考");
             }
             // 与主文件完全相同的直出副本不能用于自证，必须使用编码前独立分流的信号。
-            let same = r.is_export(&video)?;
+            let same = r.is_export(&video)? || delivery.is_some_and(|receipt|receipt.matches(p));
             let selected = if same {
                 r.basis.clone()
             } else {
@@ -509,7 +525,7 @@ pub fn run_with_progress(
                 files.insert(r.basis.clone(), stamp(&r.basis)?);
             }
             r.verify()?;
-            rendered = Some(r);
+            if same { recovery_lufs=Some(r.target_lufs); }
             selected
         }
     };
@@ -558,7 +574,7 @@ pub fn run_with_progress(
     let Some(before) = report.audit.as_ref().filter(|a| a.can_repair) else {
         return Ok(report);
     };
-    if timeline.is_some()&&rendered.is_none()&&before.has_content_repair(){
+    if finish_reference && before.has_content_repair(){
         report.status=SyncStatus::Uncertain;
         report.message="轻量精修参考仅供核验，修复画面或声音需要同版高清参考，未另存副本。".into();
         return Ok(report)
@@ -594,7 +610,7 @@ pub fn run_with_progress(
             // 编码前的轻量画面只负责定位。仅有实际损伤且缺乏全分辨率参考时，
             // 才按原时间线使用独立软件编码恢复素材，不能放大缩略图补帧。
             let recovery = dir.path().join("repair-source.mp4");
-            let patch_source = if rendered.as_ref().is_some_and(|r| r.basis == reference) {
+            let patch_source = if let Some(target_lufs) = recovery_lufs {
                 progress("正在为受损区间恢复高清素材");
                 let p = timeline.ok_or_else(|| EditorError::invalid_input("缺少修复工程"))?;
                 let mut sw = tools.clone();
@@ -605,7 +621,7 @@ pub fn run_with_progress(
                     &recovery,
                     &dir.path().join("check.mov"),
                     dir.path(),
-                    rendered.as_ref().unwrap().target_lufs,
+                    target_lufs,
                 )?;
                 if !report.audit_passed {
                     return Err(EditorError::invalid_input("高清参考未通过检查"));

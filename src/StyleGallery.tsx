@@ -14,8 +14,9 @@ const ThemeTile = memo(function ThemeTile({ code, active, onSelect }: {
   const p = catalog.packs[code];
   const cover = { ...sampleCard(code, "chapter_card"), design: { fields: {}, theme_overrides: {} } };
   return (
-    <button type="button" className="hs-tile" aria-label={p.name} title={p.description}
-      aria-pressed={active} onClick={() => onSelect(code)}>
+    <div className="hs-tile" data-active={active}>
+      <button type="button" className="hs-cover-action" aria-label={p.name} title={p.description}
+        aria-pressed={active} onClick={() => onSelect(code)} />
       <span className="hs-cover">
         <Scene code={code} small />
         <Artwork fit frame={{ width: 1280, height: 720, packaging: defaultPackaging(code), platform_safe_zone: "standard" }}
@@ -23,7 +24,7 @@ const ThemeTile = memo(function ThemeTile({ code, active, onSelect }: {
         {active && <i><Icon name="check" /></i>}
       </span>
       <span className="hs-caption"><strong>{p.name}</strong><small>{p.category}</small></span>
-    </button>
+    </div>
   );
 });
 

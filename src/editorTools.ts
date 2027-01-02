@@ -19,6 +19,7 @@ export interface RecentFileItem {
 }
 
 export interface ProjectSummary {
+  snapshot_id: string;
   project_id: string;
   name: string;
   project_path: string;
@@ -82,6 +83,7 @@ export interface ClearProjectCacheResponse {
 }
 
 export interface StorageOverview {
+  projects_snapshot: string;
   data_root: string;
   total_bytes: number;
   projects_total_bytes: number;
@@ -284,6 +286,7 @@ export function formatDurationShort(ms: number): string {
 }
 
 export function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
@@ -330,6 +333,11 @@ export function registerMediaHandle(filePath: string, handle?: string | null): v
   if (filePath && handle) {
     mediaHandleMap.set(filePath, handle);
   }
+}
+
+// 封面、素材图、接触表和时间轴只使用本地媒体服务已授权的句柄。
+export function registeredMediaUrl(baseUrl: string, token: string, filePath: string): string {
+  return mediaHandleMap.has(filePath) ? buildMediaUrl(baseUrl, token, filePath) : "";
 }
 
 export function buildMediaUrl(baseUrl: string, token: string, filePath: string): string {

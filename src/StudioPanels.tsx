@@ -5,7 +5,8 @@ import type { EditorBootstrap, LeftTab, ProjectFile, TrackClip } from "./LocalEd
 import { Scene } from "./StyleScene";
 import { Artwork, sampleCard } from "./TimelineStyle";
 import catalog from "./timelineStyles.json";
-import { baseName, buildMediaUrl, formatBytes, formatClock } from "./editorTools";
+import { MediaImage } from "./MediaImage";
+import { baseName, formatBytes, formatClock } from "./editorTools";
 
 // 对自动生成的文件名显示有意义的序号；悬停和属性面板始终可查看完整文件名。
 export function clipTitle(clip: TrackClip, index: number) {
@@ -32,10 +33,9 @@ export const ClipBin = memo(function ClipBin({ project, clips, bootstrap, curren
     return clips.map((clip, index) => {
       const asset = byId.get(clip.media_id);
       const poster = asset?.preview?.poster_path;
-      const src = bootstrap && poster ? buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, poster) : "";
       const title = clipTitle(clip, index);
       const file = asset && baseName(asset.path);
-      return { clip, asset, index, title, file, src, searchable: [index + 1, title, file, clip.label].join(" ").toLowerCase() };
+      return { clip, asset, index, title, file, poster, searchable: [index + 1, title, file, clip.label].join(" ").toLowerCase() };
     });
   }, [project.source_media, clips, bootstrap]);
   const query = search.trim().toLowerCase();
@@ -67,14 +67,15 @@ export const ClipBin = memo(function ClipBin({ project, clips, bootstrap, curren
         </div>
       </div>
       <ul className={"hm-bin-clips" + (list ? " is-list" : "")}>
-        {visible.map(({ clip, asset, index, title, file, src }) => (
+        {visible.map(({ clip, asset, index, title, file, poster }) => (
           <li key={clip.clip_id}>
             <button type="button" aria-pressed={clip.clip_id === currentId}
               title={[file || clip.label, "轨道起点 " + formatClock(clip.start_ms),
                 asset && [asset.width + "×" + asset.height, formatBytes(asset.size_bytes)].join(" · ")].filter(Boolean).join("\n")}
               onClick={() => select(clip)}>
               <span className="hm-bin-frame">
-                {src ? <img src={src} alt="" loading="lazy" /> : <Icon name="media" size={24} />}
+                <MediaImage base={bootstrap?.media_base_url ?? ""} token={bootstrap?.media_token ?? ""}
+                  path={poster} alt="" loading="lazy" fallback={<Icon name="media" size={24} />} />
                 <time>{formatClock(clip.duration_ms)}</time>
                 {clip.locked && <i><Icon name="lock" size={12} /></i>}
               </span>
@@ -127,12 +128,14 @@ export const ProjectOverview = memo(function ProjectOverview({ project, duration
           <button type="button" className="hm-link-btn" onClick={() => onTab("overlay")}>调整样式</button>
         </div>
       </div>
-      <button type="button" className="hm-overview-theme" title="打开剪辑样式库浏览全部主题" onClick={() => onOpenGallery ? onOpenGallery() : onTab("overlay")}>
+      <div className="hm-overview-theme">
+        <button type="button" className="hs-cover-action" aria-label={pack.name}
+          title="打开剪辑样式库浏览全部主题" onClick={() => onOpenGallery ? onOpenGallery() : onTab("overlay")} />
         <Scene code={code} small />
         <Artwork fit frame={{ ...project, width: 1280, height: 720 }} item={{
           ...sampleCard(code, "chapter_card"), text: pack.name, design: { fields: {}, theme_overrides: {} },
         }} />
-      </button>
+      </div>
     </section>}
     <section>
       <h3>轨道内容</h3>

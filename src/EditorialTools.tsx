@@ -76,11 +76,13 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
   const [comparison,setComparison]=useState("");
   const [available,setAvailable]=useState<string[]>([]);
   const [saved,setSaved]=useState<string>("");
+  const [statusCheck,refreshStatus]=useState(0);
   useEffect(()=>{
     let active=true;
     setSaved("");
     if(tab!==3 || !version || !p.last_delivery) return;
     const latest=p.last_delivery;
+    if(!versions.some(v=>v.id===version && v.artifact_id===latest.artifact_id && v.revision===p.revision)) return;
     const stored=p.workspace?.acceptance?.[latest.artifact_id];
     void workspaceAction(p,"qc.status").then(({data})=>{
       if(!active) return;
@@ -89,7 +91,7 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
         stored ? "已保存本版质检记录 · "+(states[String(data.joint_status)]??"待核对") : "当前成片尚未签收");
     }).catch(()=>{if(active)setSaved("无法核实签收记录，请重新打开工程。")});
     return ()=>{active=false};
-  },[tab,version,p.write_seq,p.project_id,p.last_delivery?.artifact_id]);
+  },[tab,version,p.write_seq,p.project_id,p.last_delivery?.artifact_id,statusCheck]);
   const [loading,setLoading]=useState(false);
   const [lookupError,setLookupError]=useState(false);
   const selectedVersion=versions.find(v=>v.id===version);
@@ -107,18 +109,19 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
       if(!active) return;
       const ids=res.data.ids as string[];
       setAvailable(ids);
-      if(ids.length===1) setComparison(ids[0]);
+      if(ids.length===1) {check([]);setComparison(ids[0]);}
     }).catch(()=>{if(active) setLookupError(true)}).finally(()=>{if(active) setLoading(false)});
     return ()=>{active=false};
   },[tab,version,currentVersion,parentIndex,p.project_id,p.write_seq,incompatible]);
   useEffect(() => {
     check([]);
     setIntent("");
-  }, [p.project_id,p.revision,p.last_delivery?.artifact_id,version]);
+  }, [p.project_id,p.revision,p.write_seq,p.last_delivery?.artifact_id,version]);
   const [adjacent,setAdjacent]=useState("");
   const [other,setOther]=useState("");
   const [following,setFollowing]=useState("");
   const [followingVersion,setFollowingVersion]=useState("");
+  useEffect(()=>{check([])},[adjacent,other,following,followingVersion]);
   const [line,setLine]=useState("");
   const [handoff,setHandoff]=useState("clips_zip");
   const [intent,setIntent]=useState("");
@@ -126,8 +129,10 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
   const plan=smartPlan(draft);
   const rows=plan?.evidence??[];
   const reset=()=>{setCommit(undefined);show(undefined)};
+  const changeComparison=(id:string)=>{reset();check([]);setComparison(id)};
   const run=async(method:string,args:Data,save=false)=>{
     setBusy(true);reset();
+    if(method==="qc.joint" || method==="qc.accept" || method==="qc.record") setSaved("");
     try {
       const res=await workspaceAction(p,method,args);
       show(res.data);
@@ -139,7 +144,13 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
         const submit=method==="qc.joint"?(res.data.status==="passed"?"qc.accept":"qc.record"):method;
         setCommit({method:submit,args:{...args,plan:res.data.plan,confirm:true}});
       }
-    }catch(e){show({提示:String(e)})}finally{setBusy(false)}
+    }catch(e){
+      if(method==="qc.accept" || method==="qc.record") check([]);
+      show({提示:String(e)});
+    }finally{
+      setBusy(false);
+      if(method==="qc.joint" || method==="qc.accept" || method==="qc.record") refreshStatus(n=>n+1);
+    }
   };
   const timeline=(action:string,extra:Data={})=>run("timeline.plan",{action,clip_ids:ids,clip_id:ids[0],at_ms:target,...extra});
   const player=(id?:string,span?:number[])=>{
@@ -229,7 +240,7 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
       </div>)}</div>
     </>}
     {tab===3&&<>
-      {saved && <p role="status">{saved}</p>}
+      {saved && <p role="status">已存状态 · {saved}</p>}
       <p>先封存当前成片，在「封存审片」播放并登记试听。逐项勾选代表已审完整范围、已核实列出的疑点并确认通过。返修还需对照原版、逐条复核原问题。</p>
       <select value={version} onChange={e=>{setVersion(e.target.value);check([])}}><option value="">选择封存版</option>
         {versions.map(v=><option key={v.id} value={v.id}>r{v.revision} · {v.id} · {v.duration_ms} ms</option>)}</select>
@@ -240,18 +251,18 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
             ? "基准为封存 "+(parentIndex+1)+"，联合质检将重新核实所选记录。"
             : "缺少与封存 "+(parentIndex+1)+" 的完整通过记录，请在「封存审片」中对照画面及存在的声音。"}</p>
         {available.length>0 && <label>已通过的返修对照<select value={available.includes(comparison)?comparison:""}
-          onChange={e=>setComparison(e.target.value)}><option value="">选择对照记录</option>
+          onChange={e=>changeComparison(e.target.value)}><option value="">选择对照记录</option>
           {available.map(id=><option key={id} value={id}>{id.slice(0,12)}</option>)}</select></label>}
-        <label>返修对照编号<input disabled={loading || incompatible} value={comparison} onChange={e=>setComparison(e.target.value)}/></label>
+        <label>返修对照编号<input disabled={loading || incompatible} value={comparison} onChange={e=>changeComparison(e.target.value)}/></label>
       </>}
-      {!p.cloud_binding&&!p.workspace?.sound_style?.series?<button onClick={()=>{reset();setSingle(!standalone);check(items=>items.filter(k=>k!=="cross_episode"))}}>{standalone?"✓ ":""}独立单集，无相邻集</button>:<>
+      {!p.cloud_binding&&!p.workspace?.sound_style?.series?<button onClick={()=>{reset();setSingle(!standalone);check([])}}>{standalone?"✓ ":""}独立单集，无相邻集</button>:<>
         <label>相邻工程路径<input value={adjacent} onChange={e=>setAdjacent(e.target.value)}/></label>
         <label>相邻封存版本<input value={other} onChange={e=>setOther(e.target.value)}/></label>
         <label>另一相邻工程（如有）<input value={following} onChange={e=>setFollowing(e.target.value)}/></label>
         <label>另一封存版本<input value={followingVersion} onChange={e=>setFollowingVersion(e.target.value)}/></label></>}
-      <label>审片人<input value={reviewer} onChange={e=>setReviewer(e.target.value)} /></label>
-      <label>确认依据与创作意图<textarea value={intent} onChange={e=>setIntent(e.target.value)} /></label>
-      {Object.entries(labels).map(([key,name])=><button key={key} aria-pressed={verified.includes(key)} disabled={key==="cross_episode" && standalone} onClick={()=>{reset();check(toggle(verified,key))}}>{verified.includes(key)?"✓ ":""}{name}</button>)}
+      <label>审片人<input value={reviewer} onChange={e=>{check([]);setReviewer(e.target.value)}} /></label>
+      <label>确认依据与创作意图<textarea value={intent} onChange={e=>{check([]);setIntent(e.target.value)}} /></label>
+      {Object.entries(labels).map(([key,name])=><button key={key} aria-pressed={verified.includes(key)} disabled={loading || !currentVersion || key==="cross_episode" && standalone} onClick={()=>{reset();check(toggle(verified,key))}}>{verified.includes(key)?"✓ ":""}{name}</button>)}
       <button disabled={!currentVersion || loading} onClick={audit}>核对联合质检</button>
       <h3>独立交接</h3><select value={handoff} onChange={e=>setHandoff(e.target.value)}>
         <option value="clips_zip">分镜 ZIP</option><option value="stems">分轨 ZIP</option><option value="jianying">剪映工程</option>
@@ -260,7 +271,7 @@ export default function EditorialTools({p,at,close,apply,url}:Props) {
       <button disabled={!reviewer.trim()||!intent.trim()} onClick={()=>run("qc.handoff",{kind:handoff,reviewer,reason:intent})}>核对交接文件与清单</button>
     </>}
     </section><section>
-      <h3 aria-live="polite">{busy?"正在核对…":result?.status==="passed" && commit?.method==="qc.accept" ? "通过 · 待确认签收" : result?.status?states[String(result.status)]??String(result.status):"变更预览"}</h3>
+      <h3 aria-live="polite">{busy?"正在核对…":commit?.method==="qc.accept" ? "本次核对通过 · 待确认签收" : commit?.method==="qc.record" ? "本次核对 · "+(states[String(result?.status)]??"待核对")+"（未保存）" : result?.status?states[String(result.status)]??String(result.status):"变更预览"}</h3>
       {commit&&<><button onClick={()=>run(commit.method,commit.args,true)}>{["qc.accept","qc.handoff"].includes(commit.method)?"确认签收":commit.method==="qc.record"?"保存未通过记录":"确认应用"}</button>
         <button onClick={reset}>拒绝并保留原状</button></>}
       {result?<ReviewResult data={result}/>:<p>操作前先检查影响范围，预览不会改写工程或云端选片。</p>}

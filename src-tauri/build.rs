@@ -54,7 +54,14 @@ fn encrypt_score_rules_snapshot() {
     let rules_path = manifest_dir.join("src/editor_core/score_rules.json");
     println!("cargo:rerun-if-changed={}", rules_path.display());
 
-    let plain = fs::read(&rules_path).expect("读取 score_rules.json 失败");
+    let raw_plain = fs::read(&rules_path).expect("读取 score_rules.json 失败");
+    let plain: Vec<u8> = if raw_plain.contains(&b'\r') {
+        let text = String::from_utf8(raw_plain).expect("score_rules.json 必须为合法 UTF-8");
+        text.replace("\r\n", "\n").into_bytes()
+    } else {
+        raw_plain
+    };
+    let rules_sha256 = hex::encode(Sha256::digest(&plain));
     let rules_json: serde_json::Value =
         serde_json::from_slice(&plain).expect("解析 score_rules.json 失败");
     let profile_ids: std::collections::HashSet<&str> = rules_json["profiles"]
@@ -102,7 +109,8 @@ fn encrypt_score_rules_snapshot() {
     let key_rs = format!(
         "const SCORE_RULES_KEY_MASK_A: [u8; 32] = {mask_a:?};\n\
          const SCORE_RULES_KEY_MASK_B: [u8; 32] = {mask_b:?};\n\
-         const SCORE_RULES_NONCE: [u8; 12] = {nonce_bytes:?};\n"
+         const SCORE_RULES_NONCE: [u8; 12] = {nonce_bytes:?};\n\
+         pub const SCORE_RULES_SHA256: &str = \"{rules_sha256}\";\n"
     );
     fs::write(out_dir.join("score_rules_key.rs"), key_rs).expect("写入配乐规则密钥分片失败");
 }

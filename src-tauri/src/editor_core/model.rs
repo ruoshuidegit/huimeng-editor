@@ -211,8 +211,11 @@ pub fn resolve_overlay_box(
     (clamped_x, clamped_y)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreviewAssets {
+    // 仅兼容曾在工程内写入封面校验值的开发版本。新缓存复用原版 proof。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_proof: Option<String>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2842,7 +2845,11 @@ pub(super) fn load_project_at(path:&Path, logical_path:&Path)->Result<ProjectFil
     })?;
     check_schema(&json, &project)?;
     project.workspace.validate()?;
-    let project=if project.workspace.portable{super::media_index::rebase_copy(logical_path,project)?}else{project};
+    let mut project = project;
+    if project.schema_version == SCHEMA_VERSION {
+        project = super::media_index::rebase_copy(logical_path, project)?;
+        super::ffmpeg::rebase_previews(logical_path, &mut project);
+    }
     project.write_seq.bind(&raw);
     Ok(project)
 }

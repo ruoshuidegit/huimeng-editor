@@ -65,8 +65,13 @@ pub fn build_encoder_args_for_resolution(
     width: u32,
     height: u32,
 ) -> Vec<&'static str> {
-    let pixels = (width as u64).saturating_mul(height as u64);
-    if pixels <= 500_000 {
+    composite_encoder_args(encoder, width, height, false)
+}
+
+// 小画布烧字时仅 VideoToolbox 使用现有的中档码率。编码、预览及回退共用同一份参数表。
+fn composite_encoder_args(encoder:&str,width:u32,height:u32,graphics:bool)->Vec<&'static str> {
+    let pixels=u64::from(width)*u64::from(height);
+    if pixels<=500_000 && !(graphics && encoder=="h264_videotoolbox") {
         match encoder {
             "h264_videotoolbox" => {
                 vec!["-c:v", "h264_videotoolbox", "-b:v", "1800k", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
@@ -121,32 +126,6 @@ pub fn build_encoder_args_for_resolution(
             }
         }
     }
-}
-
-// 低分辨率视频烧字时，VideoToolbox 的最低码率档会把字形变化的量化误差
-// 扩散到相邻运动块。使用已有中档码率余量，普通无图层转码沿用原配置。
-fn composite_encoder_args(
-    encoder: &str,
-    width: u32,
-    height: u32,
-    graphics: bool,
-) -> Vec<&'static str> {
-    if graphics && encoder == "h264_videotoolbox" && u64::from(width) * u64::from(height) <= 500_000
-    {
-        return vec![
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "3500k",
-            "-maxrate",
-            "4800k",
-            "-bufsize",
-            "9600k",
-            "-pix_fmt",
-            "yuv420p",
-        ];
-    }
-    build_encoder_args_for_resolution(encoder, width, height)
 }
 
 /// Build an FFmpeg `aeval` filter string combining piecewise-linear gain keyframes
@@ -2119,10 +2098,34 @@ mod tests {
     #[test]
     fn composite_encoder_preserves_plain_output_and_protects_small_burned_text() {
         let vt = "h264_videotoolbox";
-        assert_eq!(composite_encoder_args(vt,640,360,false),build_encoder_args_for_resolution(vt,640,360));
-        assert_eq!(composite_encoder_args(vt,640,360,true),build_encoder_args_for_resolution(vt,1280,720));
-        assert_eq!(composite_encoder_args(vt,1920,1080,true),build_encoder_args_for_resolution(vt,1920,1080));
-        assert_eq!(composite_encoder_args("libx264",640,360,true),build_encoder_args_for_resolution("libx264",640,360));
+        assert_eq!(
+            composite_encoder_args(vt, 640, 360, false),
+            build_encoder_args_for_resolution(vt, 640, 360)
+        );
+        assert_eq!(
+            composite_encoder_args(vt, 640, 360, true),
+            build_encoder_args_for_resolution(vt, 1280, 720)
+        );
+        assert_eq!(
+            composite_encoder_args(vt, 1920, 1080, true),
+            build_encoder_args_for_resolution(vt, 1920, 1080)
+        );
+        for encoder in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf"] {
+            assert_eq!(
+                composite_encoder_args(encoder, 640, 360, true),
+                build_encoder_args_for_resolution(encoder, 640, 360)
+            );
+        }
+        for (width, height, graphics, rate) in [
+            (1000, 500, false, "1800k"),
+            (1000, 500, true, "3500k"),
+            (1002, 500, false, "3500k"),
+            (1000, 1000, true, "3500k"),
+            (1002, 1000, true, "6000k"),
+        ] {
+            let args = composite_encoder_args(vt, width, height, graphics);
+            assert!(args.windows(2).any(|pair| pair == ["-b:v", rate]));
+        }
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub struct GcOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageOverview {
+    #[serde(default)]
+    pub projects_snapshot: String,
     pub data_root: String,
     pub total_bytes: u64,
     pub projects_total_bytes: u64,
@@ -243,19 +245,92 @@ pub fn collect_project_referenced_paths(project: &ProjectFile) -> HashSet<PathBu
     refs
 }
 
+// 清缓存时同时保护成片。导出冲突检查仍只看工程输入，允许返修后写回原成片路径。
+pub(super) fn cache_protected_paths(project: &ProjectFile) -> HashSet<PathBuf> {
+    let mut paths = collect_project_referenced_paths(project);
+    for path in [
+        project.last_delivery.as_ref().map(|v| &v.output_path),
+        project.last_render.as_ref().map(|v| &v.output_path),
+        project.last_stems_export.as_ref().map(|v| &v.zip_path),
+        project.last_clips_zip_export.as_ref().map(|v| &v.zip_path),
+        project.last_jianying_export.as_ref().map(|v| &v.draft_dir),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(file) = fs::canonicalize(path) {
+            paths.insert(file);
+        }
+    }
+    paths
+}
+
+// 最近的导出版本仍可从工作台回看。只保护已发布的文件，不把它们加入导出输入冲突检查。
+pub(super) fn project_cache_refs(path: &Path, project: &ProjectFile) -> HashSet<PathBuf> {
+    let mut refs = cache_protected_paths(project);
+    if let Some(pointer) =
+        super::live::read_live_pointer(path).filter(|ptr| ptr.project_id == project.project_id)
+    {
+        for entry in pointer.versions {
+            if matches!(entry.kind.as_str(), "render.mp4" | "render.post_finish") {
+                if let Some(file) = entry.preview_path.and_then(|p| fs::canonicalize(p).ok()) {
+                    refs.insert(file);
+                }
+            }
+        }
+    }
+    refs
+}
+
 pub fn collect_other_projects_refs_in(
     projects_root: &Path,
     exclude_dir: Option<&Path>,
 ) -> (HashSet<PathBuf>, usize) {
+    let (refs, unreadable, _) = scan_project_references(projects_root, exclude_dir);
+    (refs, unreadable)
+}
+
+fn scan_project_references(
+    projects_root: &Path,
+    exclude_dir: Option<&Path>,
+) -> (
+    HashSet<PathBuf>,
+    usize,
+    std::collections::BTreeMap<PathBuf, String>,
+) {
+    scan_with_projects(projects_root, exclude_dir, |_, _, _| {})
+}
+
+// 列表、清理统计和清理执行使用同一批工程收集引用，避免在两轮读取之间混入迁移结果。
+pub(super) fn scan_with_projects(
+    projects_root: &Path,
+    exclude_dir: Option<&Path>,
+    mut visit: impl FnMut(&Path, &ProjectFile, &HashSet<PathBuf>),
+) -> (
+    HashSet<PathBuf>,
+    usize,
+    std::collections::BTreeMap<PathBuf, String>,
+) {
+    let mut snapshots = std::collections::BTreeMap::new();
     let mut refs = HashSet::new();
     let mut unreadable_count = 0usize;
-    let Ok(entries) = fs::read_dir(projects_root) else {
-        return (refs, unreadable_count);
+    let entries = match fs::read_dir(projects_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (refs, 0, snapshots),
+        Err(_) => return (refs, 1, snapshots),
     };
     let excluded = exclude_dir.map(canonical_or_clean);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable_count += 1;
+            continue;
+        };
+        if entry.file_name().to_string_lossy().starts_with(".hm-copy-") {
+            continue;
+        }
         let dir = entry.path();
         let Ok(meta) = fs::symlink_metadata(&dir) else {
+            unreadable_count += 1;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -267,15 +342,29 @@ pub fn collect_other_projects_refs_in(
             }
         }
         let candidate = dir.join("project.hmproj.json");
-        if !candidate.is_file() {
-            continue;
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                unreadable_count += 1;
+                continue;
+            }
         }
         match load_project(&candidate) {
-            Ok(proj) => refs.extend(collect_project_referenced_paths(&proj)),
+            Ok(proj) => {
+                if let Ok(id) = super::projects::snapshot_id(&candidate, &proj) {
+                    let local = project_cache_refs(&candidate, &proj);
+                    visit(&candidate, &proj, &local);
+                    snapshots.insert(candidate, id);
+                    refs.extend(local);
+                } else {
+                    unreadable_count += 1;
+                }
+            }
             Err(_) => unreadable_count += 1,
         }
     }
-    (refs, unreadable_count)
+    (refs, unreadable_count, snapshots)
 }
 
 fn dir_contains_any_ref(dir: &Path, refs: &HashSet<PathBuf>) -> bool {
@@ -365,7 +454,7 @@ pub fn inspect_project_cache_targets(
     project: Option<&ProjectFile>,
 ) -> (Vec<PathBuf>, u64) {
     let refs = project
-        .map(collect_project_referenced_paths)
+        .map(cache_protected_paths)
         .unwrap_or_default();
     inspect_project_cache_targets_with_refs(project_dir, &refs)
 }
@@ -465,6 +554,9 @@ fn validate_managed_project_dir(
     if !project_dir.is_dir() {
         return Err(EditorError::not_found("目标工程目录不存在"));
     }
+    if !project_path.is_file() || project_path.is_symlink() {
+        return Err(super::workspace::conflict());
+    }
     let dir_meta = fs::symlink_metadata(project_dir)
         .map_err(|err| EditorError::io_error(format!("校验目标工程目录失败: {err}")))?;
     if dir_meta.file_type().is_symlink() {
@@ -556,12 +648,21 @@ pub fn inspect_project_delete_in(
                 .to_string()
         });
     let project_dir_bytes = dir_size_bytes(&canon_dir);
-    let project_cache_bytes = loaded
-        .as_ref()
-        .map(|p| inspect_project_cache_targets(&canon_dir, Some(p)).1)
-        .unwrap_or_else(|| inspect_project_cache_targets(&canon_dir, None).1);
     let (other_refs, unreadable_sibling_projects) =
         collect_other_projects_refs_in(&canon_projects_root, Some(&canon_dir));
+    let project_cache_bytes = loaded
+        .as_ref()
+        .filter(|_| unreadable_sibling_projects == 0)
+        .map_or(0, |project| {
+            let mut refs = project_cache_refs(project_path, project);
+            refs.extend(
+                other_refs
+                    .iter()
+                    .filter(|p| p.starts_with(&canon_dir))
+                    .cloned(),
+            );
+            inspect_project_cache_targets_with_refs(&canon_dir, &refs).1
+        });
     let (exclusive_files, shared_cloud_cache_file_count) = loaded
         .as_ref()
         .map(|p| partition_cloud_cache_refs(data_root, p, &other_refs, unreadable_sibling_projects))
@@ -640,15 +741,38 @@ pub fn delete_project_with_options_in(
     project_path: &Path,
     delete_exclusive_cloud_cache: bool,
 ) -> Result<ProjectDeleteOutcome, EditorError> {
+    delete_checked_in(data_root, project_path, delete_exclusive_cloud_cache, None)
+}
+
+pub(crate) fn delete_checked_in(
+    data_root: &Path,
+    project_path: &Path,
+    delete_exclusive_cloud_cache: bool,
+    expected: Option<(&str, &ProjectDeletePlan)>,
+) -> Result<ProjectDeleteOutcome, EditorError> {
     let projects_root = data_root.join("projects");
     let (canon_dir, canon_projects_root) =
         validate_managed_project_dir(&projects_root, project_path)?;
+    if let Some((id, plan)) = expected {
+        super::projects::load_selection(project_path, Some(id))?;
+        let latest = inspect_project_delete_in(data_root, project_path)?;
+        if super::workspace::digest(&latest)? != super::workspace::digest(plan)? {
+            return Err(EditorError::invalid_input(
+                "目录或占用已变化，请重新核对删除范围",
+            ));
+        }
+    }
     let freed_project_bytes = dir_size_bytes(&canon_dir);
+    let (other_refs, unreadable_siblings) =
+        collect_other_projects_refs_in(&canon_projects_root, Some(&canon_dir));
+    if dir_contains_any_ref(&canon_dir, &other_refs) {
+        return Err(EditorError::invalid_input(
+            "其他工程仍在引用此目录中的素材，请先重连素材后再删除",
+        ));
+    }
 
     let exclusive_files = if delete_exclusive_cloud_cache {
         if let Ok(loaded) = load_project(project_path) {
-            let (other_refs, unreadable_siblings) =
-                collect_other_projects_refs_in(&canon_projects_root, Some(&canon_dir));
             if unreadable_siblings == 0 {
                 partition_cloud_cache_refs(data_root, &loaded, &other_refs, 0).0
             } else {
@@ -661,6 +785,9 @@ pub fn delete_project_with_options_in(
         Vec::new()
     };
 
+    if let Some((id, _)) = expected {
+        super::projects::load_selection(project_path, Some(id))?;
+    }
     fs::remove_dir_all(&canon_dir)
         .map_err(|err| EditorError::io_error(format!("删除工程目录失败: {err}")))?;
 
@@ -726,15 +853,65 @@ pub fn clear_project_cache_in(
     projects_root: &Path,
     project_path: &Path,
 ) -> Result<CacheClearOutcome, EditorError> {
+    clear_checked_in(projects_root, project_path, None, None)
+}
+
+pub(crate) fn clear_checked_in(
+    projects_root: &Path,
+    project_path: &Path,
+    expected: Option<&str>,
+    shared: Option<&HashSet<PathBuf>>,
+) -> Result<CacheClearOutcome, EditorError> {
     let (canon_dir, _) = validate_managed_project_dir(projects_root, project_path)?;
-    let _lock=super::workspace::lock(&super::workspace::root(project_path).join("write.lock"))?;
-    let project = load_project(project_path)?;
+    let _lock = super::workspace::lock(&super::workspace::root(project_path).join("write.lock"))?;
+    let project = super::projects::load_selection(project_path, expected)?;
     let cache_dir = canon_dir.join(".hm_cache");
-    let (targets, _) = inspect_project_cache_targets(&canon_dir, Some(&project));
+    let mut refs = project_cache_refs(project_path, &project);
+    if let Some(all) = shared {
+        refs.extend(all.iter().filter(|f| f.starts_with(&canon_dir)).cloned());
+    }
+    // 批量扫描完成后，另一个工程可能刚开始引用本目录。只为确有候选的工程重新核实。
+    let candidates = inspect_project_cache_targets_with_refs(&canon_dir, &refs).0;
+    let _cache_lock = if !candidates.is_empty() {
+        Some(super::workspace::try_cache_lock(&cache_dir)?)
+    } else {
+        None
+    };
+    if shared.is_none() || !candidates.is_empty() {
+        let (others, unreadable) = collect_other_projects_refs_in(projects_root, Some(&canon_dir));
+        if unreadable > 0 {
+            return Err(EditorError::invalid_input(
+                "其他工程无法读取，暂不能核实缓存引用，请检查后重试",
+            ));
+        }
+        refs.extend(others);
+    }
+    // 只缩小先前扫描范围，扫描期间新建的缓存留给下次操作。
+    let targets = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        inspect_project_cache_targets_with_refs(&canon_dir, &refs)
+            .0
+            .into_iter()
+            .filter(|target| candidates.binary_search(target).is_ok())
+            .collect()
+    };
+    super::workspace::check_base(project_path, &project)?;
     let mut freed_bytes = 0u64;
     let mut removed_entries = 0usize;
     for target in targets {
+        if cache_dir.is_symlink()
+            || project_path.is_symlink()
+            || project_path.parent().is_some_and(Path::is_symlink)
+        {
+            return Err(super::workspace::conflict());
+        }
         let removed = remove_path_checked(&cache_dir, &target);
+        if removed == 0 && target.try_exists().map_err(super::workspace::io_error)? {
+            return Err(EditorError::io_error(
+                "部分缓存仍在使用或无法清理，请刷新后重试",
+            ));
+        }
         if removed > 0 || !target.exists() {
             freed_bytes = freed_bytes.saturating_add(removed);
             removed_entries += 1;
@@ -790,11 +967,14 @@ fn is_dir_older_than(dir: &Path, min_age: Duration) -> bool {
 pub fn gc_stale_temp_dirs_with_age_in(data_root: &Path, min_age: Duration) -> GcOutcome {
     let mut outcome = GcOutcome::default();
     let projects_root = data_root.join("projects");
+    let (refs, unreadable) = collect_other_projects_refs_in(&projects_root, None);
+    if unreadable != 0 { return outcome; }
     let Ok(proj_entries) = fs::read_dir(&projects_root) else {
         return outcome;
     };
     for proj_entry in proj_entries.flatten() {
         let proj_dir = proj_entry.path();
+        if proj_entry.file_name().to_string_lossy().starts_with(".hm-copy-") { continue; }
         let Ok(proj_meta) = fs::symlink_metadata(&proj_dir) else {
             continue;
         };
@@ -802,10 +982,9 @@ pub fn gc_stale_temp_dirs_with_age_in(data_root: &Path, min_age: Duration) -> Gc
             continue;
         }
         let proj_file = proj_dir.join("project.hmproj.json");
-        let Ok(project) = load_project(&proj_file) else {
+        if !proj_file.is_file() || proj_file.is_symlink() {
             continue;
-        };
-        let refs = collect_project_referenced_paths(&project);
+        }
         let cache_dir = proj_dir.join(".hm_cache");
         let Ok(cache_meta) = fs::symlink_metadata(&cache_dir) else {
             continue;
@@ -816,6 +995,10 @@ pub fn gc_stale_temp_dirs_with_age_in(data_root: &Path, min_age: Duration) -> Gc
         let Ok(cache_entries) = fs::read_dir(&cache_dir) else {
             continue;
         };
+        let _cache_lock = if cache_dir.join("render.lock").exists() {
+            let Ok(lock) = super::workspace::try_cache_lock(&cache_dir) else {continue};
+            Some(lock)
+        } else {None};
         for cache_entry in cache_entries.flatten() {
             let path = cache_entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1011,7 +1194,7 @@ fn collect_cleanable_toolbox_files(
 
 pub fn inspect_storage_overview_in(data_root: &Path) -> Result<StorageOverview, EditorError> {
     let projects_root = data_root.join("projects");
-    let (all_refs, unreadable_projects) = collect_other_projects_refs_in(&projects_root, None);
+    let (all_refs, unreadable_projects, snapshots) = scan_project_references(&projects_root, None);
 
     let mut projects_total_bytes = 0u64;
     let mut projects_cache_bytes = 0u64;
@@ -1031,9 +1214,9 @@ pub fn inspect_storage_overview_in(data_root: &Path) -> Result<StorageOverview, 
             }
             projects_count += 1;
             projects_total_bytes = projects_total_bytes.saturating_add(dir_size_bytes(&dir));
-            if let Ok(proj) = load_project(&proj_file) {
-                projects_cache_bytes =
-                    projects_cache_bytes.saturating_add(project_cache_bytes(&dir, &proj));
+            if unreadable_projects == 0 {
+                projects_cache_bytes = projects_cache_bytes.saturating_add(
+                    inspect_project_cache_targets_with_refs(&dir, &all_refs).1);
             }
         }
     }
@@ -1062,6 +1245,7 @@ pub fn inspect_storage_overview_in(data_root: &Path) -> Result<StorageOverview, 
     let total_bytes = dir_size_bytes(data_root);
 
     Ok(StorageOverview {
+        projects_snapshot: super::workspace::digest(&snapshots)?,
         data_root: dunce::simplified(data_root).display().to_string(),
         total_bytes,
         projects_total_bytes,
@@ -1089,33 +1273,41 @@ pub fn cleanup_storage_in(
     data_root: &Path,
     req: &StorageCleanupRequest,
 ) -> Result<StorageCleanupOutcome, EditorError> {
+    cleanup_checked_in(data_root, req, None)
+}
+
+pub(crate) fn cleanup_checked_in(
+    data_root: &Path,
+    req: &StorageCleanupRequest,
+    expected: Option<&str>,
+) -> Result<StorageCleanupOutcome, EditorError> {
     let projects_root = data_root.join("projects");
-    let (all_refs, unreadable_projects) = collect_other_projects_refs_in(&projects_root, None);
+    let (all_refs, unreadable_projects, snapshots) = scan_project_references(&projects_root, None);
+    if let Some(key) = expected {
+        if unreadable_projects > 0 || super::workspace::digest(&snapshots)? != key {
+            return Err(EditorError::invalid_input(
+                "工程列表或引用已变化，请刷新统计后重新核对",
+            ));
+        }
+    }
     let mut freed_bytes = 0u64;
     let mut removed_entries = 0usize;
 
-    if req.clear_project_caches {
-        if let Ok(entries) = fs::read_dir(&projects_root) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&dir) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-                let proj_file = dir.join("project.hmproj.json");
-                if !proj_file.is_file() {
-                    continue;
-                }
-                if let Ok(res) = clear_project_cache_in(&projects_root, &proj_file) {
-                    freed_bytes = freed_bytes.saturating_add(res.freed_bytes);
-                    removed_entries += res.removed_entries;
-                }
-            }
+    if req.clear_project_caches && unreadable_projects == 0 {
+        for (path, id) in &snapshots {
+            let res = clear_checked_in(&projects_root, path, Some(id), Some(&all_refs))?;
+            freed_bytes = freed_bytes.saturating_add(res.freed_bytes);
+            removed_entries += res.removed_entries;
         }
     }
 
+    // 清理工程缓存期间可能发生重连，不能再用旧清单判断孤儿资源。
+    if req.clear_project_caches && (req.clear_orphan_cloud_cache || req.clear_orphan_scoring_jobs || req.clear_toolbox_outputs) {
+        let (_, pending, latest) = scan_project_references(&projects_root,None);
+        if pending!=unreadable_projects || latest!=snapshots {
+            return Err(EditorError::invalid_input("工程引用已变化，已停止后续清理，请刷新统计后重试"));
+        }
+    }
     if req.clear_orphan_cloud_cache && unreadable_projects == 0 {
         let cloud_root = data_root.join("cloud-cache");
         let (orphans, _) = collect_orphan_cloud_cache_files(data_root, &all_refs, 0);
@@ -1200,6 +1392,7 @@ mod tests {
             sha256_prefix: "abcd".into(),
             source_clock: None,
             preview: poster.map(|p| PreviewAssets {
+                poster_proof: None,
                 proof: None,
                 poster_path: Some(p.display().to_string()),
                 filmstrip_path: None,
@@ -1358,6 +1551,125 @@ mod tests {
         assert_eq!(plan.in_dir_exports.len(), 1);
         assert_eq!(plan.in_dir_exports[0].name, "自动精剪成品.mp4");
         assert_eq!(plan.in_dir_exports[0].size_bytes, 4096);
+    }
+
+    #[test]
+    fn output_in_cache_is_protected_without_becoming_a_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let dir = root.join("episode");
+        let cache = dir.join(".hm_cache/previews");
+        fs::create_dir_all(&cache).unwrap();
+        let out = cache.join("result.mp4");
+        fs::write(&out, b"delivery").unwrap();
+        let mut p = super::super::phase_one::init(temp.path());
+        p.last_delivery = Some(
+            super::super::delivery::DeliveryReceipt::record(&p, "render.mp4", &out, true, None)
+                .unwrap(),
+        );
+        let path = dir.join("project.hmproj.json");
+        save_project_atomic(&path, &p).unwrap();
+        assert!(!collect_project_referenced_paths(&p).contains(&out.canonicalize().unwrap()));
+        assert!(cache_protected_paths(&p).contains(&out.canonicalize().unwrap()));
+        assert_eq!(clear_project_cache_in(&root, &path).unwrap().freed_bytes, 0);
+        assert!(out.is_file());
+    }
+
+    #[test]
+    fn concurrent_render_and_late_sibling_reference_block_cache_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let owner = root.join("a/project.hmproj.json");
+        let other = root.join("b/project.hmproj.json");
+        let cache = root.join("a/.hm_cache");
+        let temp = cache.join("render-test/encode-active/ref.mp4");
+        fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        fs::write(&temp, b"active").unwrap();
+        let p = super::super::phase_one::init(dir.path());
+        save_project_atomic(&owner, &p).unwrap();
+        let (prior, _, snapshots) = scan_project_references(&root, None);
+        let rendering = super::super::workspace::lock(&cache.join("render.lock")).unwrap();
+        assert!(clear_project_cache_in(&root, &owner).is_err());
+        assert_eq!(gc_stale_temp_dirs_in(dir.path()).freed_bytes, 0);
+        assert_eq!(fs::read(&temp).unwrap(), b"active");
+        drop(rendering);
+        // 在全局扫描和实际清理之间，另一工程把该文件选为原片。
+        let sibling = init_project_from_media(None, make_media("other", &temp, None));
+        save_project_atomic(&other, &sibling).unwrap();
+        let result =
+            clear_checked_in(&root, &owner, Some(&snapshots[&owner]), Some(&prior)).unwrap();
+        assert_eq!(result.freed_bytes, 0);
+        assert_eq!(fs::read(&temp).unwrap(), b"active");
+    }
+
+    #[test]
+    fn cross_project_cache_references_survive_single_bulk_and_startup_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let a = root.join("a/project.hmproj.json");
+        let b = root.join("b/project.hmproj.json");
+        let cache = root.join("a/.hm_cache");
+        let shared = cache.join("preview-a1-shared/take.wav");
+        let own = cache.join("render_overlays/temporary.png");
+        for file in [&shared, &own] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"test").unwrap();
+        }
+        let raw = temp.path().join("raw.mp4");
+        fs::write(&raw, b"clip").unwrap();
+        let p = init_project_from_media(None, make_media("m1", &raw, None));
+        save_project_atomic(&a, &p).unwrap();
+        let mut other = init_project_from_media(None, make_media("m2", &raw, None));
+        other.audio_clips.push(make_audio_clip("a2", &shared));
+        save_project_atomic(&b, &other).unwrap();
+        let listed = super::super::projects::list_projects_in(&root);
+        assert_eq!(listed.iter().map(|s| s.cache_bytes).sum::<u64>(), 4);
+        assert_eq!(
+            inspect_storage_overview_in(temp.path())
+                .unwrap()
+                .projects_cache_bytes,
+            4
+        );
+        let old_scope = inspect_storage_overview_in(temp.path())
+            .unwrap()
+            .projects_snapshot;
+        super::super::projects::rename_project(&b, "重命名").unwrap();
+        let request = StorageCleanupRequest {
+            clear_project_caches: true,
+            clear_orphan_cloud_cache: false,
+            clear_orphan_scoring_jobs: false,
+            clear_toolbox_outputs: false,
+        };
+        assert!(cleanup_checked_in(temp.path(), &request, Some(&old_scope)).is_err());
+        assert!(own.is_file());
+        assert!(delete_project_with_options_in(temp.path(), &a, false).is_err());
+        assert_eq!(clear_project_cache_in(&root, &a).unwrap().freed_bytes, 4);
+        assert!(shared.is_file() && !own.exists());
+        assert_eq!(gc_stale_temp_dirs_in(temp.path()).freed_bytes, 0);
+        let req = StorageCleanupRequest {
+            clear_project_caches: true,
+            clear_orphan_cloud_cache: false,
+            clear_orphan_scoring_jobs: false,
+            clear_toolbox_outputs: false,
+        };
+        assert_eq!(
+            cleanup_storage_in(temp.path(), &req).unwrap().freed_bytes,
+            0
+        );
+        assert!(shared.is_file());
+        fs::write(&b, b"bad").unwrap();
+        assert!(clear_project_cache_in(&root, &a).is_err());
+        assert_eq!(
+            inspect_storage_overview_in(temp.path())
+                .unwrap()
+                .projects_cache_bytes,
+            0
+        );
+        assert_eq!(
+            cleanup_storage_in(temp.path(), &req).unwrap().freed_bytes,
+            0
+        );
+        assert!(shared.is_file());
     }
 
     #[test]

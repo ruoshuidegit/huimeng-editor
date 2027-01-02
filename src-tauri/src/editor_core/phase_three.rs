@@ -461,6 +461,7 @@ fn sealed_joint_eight_layers_incomplete_fail_pass_and_expire() {
         receipt[key] = json!(true)
     }
     p.last_delivery = Some(serde_json::from_value(receipt).unwrap());
+    super::music_audit::record_fixture_mix(&p);
     let version = call(&mut p, &path, "version.seal", json!({}));
     let mut args = json!({"version_id":version["id"],"standalone":true,"checks":{}});
     let legacy = call(&mut p, &path, "qc.joint", args.clone());

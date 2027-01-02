@@ -37,23 +37,44 @@ export function acceptFix(res: EditorActionResult) {
     plan_digest: res.data.plan_digest, idempotency_key: crypto.randomUUID() });
 }
 
-export function ReviewThumbnail({ project, note }: { project: ProjectFile; note: ReviewNote }) {
+type ThumbnailProps = { project: ProjectFile; note: ReviewNote; onJump: () => void; onRetry?: () => void };
+
+export function ReviewThumbnail(props: ThumbnailProps) {
+  const {project, note} = props;
+  // 同一批注可以换帧、改框或随工程切换。旧图不能留在新位置，失败重试也要用新快照。
+  const key = JSON.stringify([project.project_id, project.write_seq, note.note_id, note.update_seq, note.region]);
+  return <CropThumbnail key={key} {...props} />;
+}
+
+function CropThumbnail({ project, note, onJump, onRetry }: ThumbnailProps) {
   const [src, setSrc] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const marker = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let current = true;
     const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (!current || !entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
       workspaceAction(project, "review.image", { note_id: note.note_id })
-      .then(r => { if (current) setSrc(String(r.data.image)); })
-      .catch(() => { if (current) setSrc("unavailable"); });
+        .then(({data}) => {
+          if (!current) return;
+          const matches = data.note_id === note.note_id && data.version_id === note.region?.version_id;
+          setSrc(matches && typeof data.image === "string" && data.image.startsWith("data:image/png;base64,")
+            ? data.image : "unavailable");
+        })
+        .catch(() => { if (current) setSrc("unavailable"); });
     });
     if (marker.current) observer.observe(marker.current);
     return () => { current = false; observer.disconnect(); };
-  }, [project.project_id, note.note_id, note.update_seq]);
-  if (!src || src === "unavailable") return <span ref={marker}>{src ? "原版不可用，请核对封存文件" : "读取画面…"}</span>;
-  return <img alt="批注所在合成帧" src={src} style={{ maxWidth: 104, maxHeight: 56, objectFit: "contain" }} />;
+  }, [attempt, project.project_id, project.write_seq, note.note_id, note.update_seq]);
+  if (!src) return <span ref={marker}>读取画面…</span>;
+  if (src === "unavailable") return <button type="button" className="hm-link-btn"
+    title="请检查封存文件是否完整，再重新读取裁图"
+    onClick={() => { setSrc(""); setAttempt(n => n+1); onRetry?.(); }}>裁图不可用 · 重试</button>;
+  return <button type="button" className="hm-link-btn" onClick={onJump} aria-label="查看批注所在合成帧">
+    <img alt="批注所在合成帧" src={src} onError={() => setSrc("unavailable")}
+      style={{maxWidth:104,maxHeight:56,objectFit:"contain"}} />
+  </button>;
 }
 
 export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
@@ -89,16 +110,35 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
   const request = {media_id:mediaId, capability, start_ms:startMs, end_ms:endMs ? +endMs : undefined};
   const [queue, setQueue] = useState("");
   const [url, setUrl] = useState("");
+  const [viewFailed, setViewFailed] = useState(false);
+  const [viewAttempt, setViewAttempt] = useState(0);
+  const retryView = () => setViewAttempt(n => n+1);
   const [playbackId, setPlaybackId] = useState("");
   const playback = useRef(new ReviewPlayback());
   const [heard, setHeard] = useState(0);
   const [listening, setListening] = useState(false);
   const [receiptMs, setReceiptMs] = useState(0);
+  const clock = useRef({id:"",running:false,chain:Promise.resolve(),failed:false});
+  function playbackState(playing:boolean) {
+    const state=clock.current;
+    if(!state.id || state.running===playing) return;
+    state.running=playing;
+    state.chain=state.chain.then(()=>invoke<void>("editor_review_playback",{playbackId:state.id,playing}))
+      .catch(()=>{
+        state.failed=true;
+        if(clock.current===state) show("封存播放会话已变化，请重新打开审片页后再试听。");
+      });
+  }
+  function interrupt() {
+    playback.current.stop();
+    playbackState(false);
+  }
   function sample(el: HTMLVideoElement, ending=false) {
     const audible = (!el.paused || ending) && !el.seeking && !el.muted && el.volume > 0 &&
       el.playbackRate === 1 && !document.hidden;
+    if (!ending) playbackState(audible);
     playback.current.sample(Math.floor(el.currentTime*1000),performance.now(),audible);
-    if (ending) playback.current.stop();
+    if (ending) interrupt();
     setHeard(playback.current.spans(el.played, Math.floor(el.duration*1000))
       .reduce((total,[a,b])=>total+b-a,0));
   }
@@ -112,6 +152,8 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
   const canSeal = sameRevision && verifiedArtifact === p.last_delivery?.artifact_id;
   useEffect(() => {
     setUnavailable(false);
+    setReceiptMs(0);
+    setVerifiedArtifact(undefined);
     if (!sameRevision) return;
     let active = true;
     void workspaceAction(p, "qc.saved").then(({data}) => {
@@ -124,9 +166,9 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
       setUnavailable(!fresh);
     }).catch(() => { if (active) { setVerifiedArtifact(undefined); setUnavailable(true); } });
     return () => { active = false; };
-  }, [sameRevision, p.last_delivery?.artifact_id,p.write_seq]);
+  }, [sameRevision, p.project_id,p.last_delivery?.artifact_id,p.write_seq]);
   const latestArtifact = canSeal && v?.artifact_id === p.last_delivery?.artifact_id;
-  const requiredMs = Math.min(15000,Math.ceil((v?.duration_ms ?? 0)/4));
+  const [requiredMs,setRequiredMs] = useState(0);
   const parentIndex = versions.findIndex(x => x.id === v?.parent);
   const baseVersion = versions.find(x => x.id === before);
   const silent = v?.has_audio === false && baseVersion?.has_audio === false;
@@ -143,21 +185,39 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
     }).catch(()=>{if(current)setDiffError("无法载入历史对照，请重新核验。");});
     return ()=>{current=false;};
   },[version,before,expect,latestArtifact,v?.parent,p.project_id,p.write_seq]);
-  useEffect(() => { setComparison(undefined); setVerdict(""); setDiffError(""); }, [version,before,expect,p.revision]);
+  useEffect(() => { setComparison(undefined); setVerdict(""); setDiffError(""); }, [version,before,expect,p.project_id,p.revision,p.last_delivery?.artifact_id]);
+  useEffect(() => { confirm(undefined); }, [version,p.project_id]);
   useEffect(() => {
+    setViewFailed(false);
     setUrl("");
     setPlaybackId("");
+    clock.current={id:"",running:false,chain:Promise.resolve(),failed:false};
     playback.current=new ReviewPlayback();
     setHeard(0);
     setListening(false);
     if (!version) return;
     let active = true;
-    workspaceAction(p, "version.view", { id: version }).then(r => { if (active) {setUrl(String(r.data.url)); setPlaybackId(String(r.data.playback_id ?? ""));} })
-      .catch(() => { if (active) show("封存文件不可用，请检查文件与摘要。"); });
-    return () => { active = false; };
-  }, [version, p.project_id]);
+    const visibility = () => {
+      if(document.hidden) interrupt();
+      else if(video.current && !video.current.paused) sample(video.current);
+    };
+    document.addEventListener("visibilitychange",visibility);
+    workspaceAction(p, "version.view", { id: version }).then(r => {
+      if(!active) return;
+      clock.current.id=String(r.data.playback_id ?? "");
+      setRequiredMs(Number(r.data.required_ms ?? Math.min(15000,Math.ceil((v?.duration_ms ?? 0)/4))));
+      setUrl(String(r.data.url));
+      setPlaybackId(clock.current.id);
+    }).catch(() => { if (active) setViewFailed(true); });
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange",visibility);
+      interrupt();
+    };
+  }, [version, p.project_id, viewAttempt]);
   const run = async (act: () => Promise<EditorActionResult>, label = "", preview?: (r: EditorActionResult) => void) => {
     setBusy(true);
+    confirm(undefined);
     show("");
     setDiffError("");
     setVerdict("");
@@ -188,7 +248,8 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
       if (video.current) { video.current.pause(); video.current.currentTime=t/1000; }
       return;
     }
-    select(n.region.version_id); setTarget(""); setEnd("");
+    if (viewFailed && version === n.region.version_id) retryView();
+    select(n.region.version_id); setTarget(""); setEnd(""); setExpect(undefined);
     setMs(n.region.frame_ms);
     setBox(n.region.rect);
     setBefore(n.region.version_id);
@@ -207,14 +268,17 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
         {p.schema_version !== "1.1" ? <button onClick={() => run(() => workspaceAction(p, "project.upgrade"), "", offerCopy)}>只读旧工程 · 创建升级副本</button>
         : <button disabled={!canSeal} onClick={() => run(() => workspaceAction(p, "version.seal"), "已封存当前成片", r => {
           const next = String(r.data.id);
-          if (next !== version) { setBefore(String(r.data.parent ?? version)); select(next); setMs(0); setExpect(undefined); setBox(undefined); }
+          if (next !== version) { setBefore(String(r.data.parent ?? version)); select(next); setMs(0); setEnd(""); setTarget(""); setExpect(undefined); setBox(undefined); }
         })}>封存当前导出</button>}
         {sameRevision && !canSeal && <p role="status">{unavailable ? "成片、素材或回执无法核实，请恢复文件后重新打开，或重新导出。" : "正在核对本次导出…"}</p>}
         {p.last_delivery && !sameRevision && <p role="status">时间轴已修改，请重新导出后封存。仍可查看历史版本。</p>}
         {v && canSeal && !latestArtifact && <p>正在查看历史封存版，复核当前成片请切换至最新封存。</p>}
-        {v && <select value={version} onChange={e => { select(e.target.value); setBox(undefined); setTarget(""); }}>{choices}</select>}
+        {v && <select value={version} onChange={e => { select(e.target.value); setBox(undefined); setTarget(""); setEnd(""); setExpect(undefined); }}>{choices}</select>}
         <button onClick={() => run(() => workspaceAction(p, "project.recover"), "已核对发布状态并重新载入")}>恢复未完成提交</button>
-        {v && url ? <>
+        {v && viewFailed ? <div role="alert">
+          封存文件不可用，请检查文件与摘要。
+          <button type="button" onClick={retryView}>重试加载封存版</button>
+        </div> : v && url ? <>
           <div className="hm-review-frame" style={{ aspectRatio: v.width / v.height, width: `min(100%, ${48 * v.width / v.height}vh)` }}
             onPointerDown={e => {
               const el=video.current;
@@ -232,9 +296,15 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
             <video key={version} src={url} ref={video} onLoadedMetadata={e => { e.currentTarget.currentTime = Math.min(ms,v.duration_ms-1)/1000; }}
               onPlaying={e=>{setListening(true);sample(e.currentTarget)}}
               onPause={e=>{sample(e.currentTarget,true);setListening(false)}}
-              onEnded={()=>{playback.current.stop();setListening(false)}}
-              onSeeking={()=>playback.current.stop()} onWaiting={()=>playback.current.stop()}
-              onVolumeChange={()=>playback.current.stop()} onRateChange={()=>playback.current.stop()}
+              onEnded={()=>{interrupt();setListening(false)}}
+              onSeeking={interrupt} onWaiting={interrupt}
+              onError={e => {
+                if (video.current !== e.currentTarget) return;
+                interrupt();
+                setListening(false);
+                setViewFailed(true);
+              }}
+              onVolumeChange={interrupt} onRateChange={interrupt}
               onTimeUpdate={e => { const el=e.currentTarget;setMs(Math.min(v.duration_ms-1,Math.floor(el.currentTime*1000)));
                 if(!el.paused) sample(el);
               }} />
@@ -243,7 +313,8 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
           <button onClick={() => { const el = video.current; if (el?.paused) {
             setBox(undefined);
             if(el.ended || ms >= v.duration_ms-1) el.currentTime=0;
-            void el.play().catch(()=>show("播放失败，请检查封存文件和音频设备后重试。"));
+            if(!document.hidden && !el.muted && el.volume>0 && el.playbackRate===1) playbackState(true);
+            void el.play().catch(()=>{interrupt();show("播放失败，请检查封存文件和音频设备后重试。")});
           } else el?.pause(); }}>{listening ? "暂停" : "播放封存版"}</button>
           {latestArtifact && v.has_audio && <>
             <span>本次已播 {heard} ms · 本版已登记 {receiptMs} ms · 至少 {requiredMs} ms</span>
@@ -251,7 +322,14 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
               const el=video.current;
               if(!el || !el.paused) return;
               const spans=playback.current.spans(el.played,v.duration_ms);
-              void run(()=>workspaceAction(p,"version.audition",{id:version,playback_id:playbackId,spans,confirm:true}),
+              void run(async()=>{
+                const state=clock.current;
+                await state.chain;
+                if(state!==clock.current || state.failed || state.running || state.id!==playbackId) {
+                  throw new Error("试听会话已变化，请暂停或重新打开审片页。");
+                }
+                return workspaceAction(p,"version.audition",{id:version,playback_id:playbackId,spans,confirm:true});
+              },
                 "已登记播放区间并复查配乐", r=>{
                   const a=r.data.audition_receipt as {mix_heard_ms?:number;ready_for_signoff?:boolean};
                   setReceiptMs(a?.mix_heard_ms ?? 0);
@@ -274,11 +352,11 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
             start_ms: ms, end_ms: end ? +end : ms, comment, category: "visual", target_type: target ? "overlay" : "region",
             target_id: target || undefined, region: {version_id: version, frame_ms: ms, rect: box}, idempotency_key: crypto.randomUUID(),
           }), "已保存封存帧批注", () => { setComment(""); setEnd(""); })}>保存框选批注</button>
-        </> : <p>请先导出 MP4，再封存成片。审片画面包含本次导出的字幕与包装。</p>}
+        </> : v ? <p role="status">正在核对封存文件…</p> : <p>请先导出 MP4，再封存成片。审片画面包含本次导出的字幕与包装。</p>}
         <details><summary>画面与声音对照</summary>
-          <select value={before} onChange={e => setBefore(e.target.value)}><option value="">选择基准</option>{choices}</select> 对照当前封存
+          <select value={before} onChange={e => {setBefore(e.target.value);setExpect(undefined);}}><option value="">选择基准</option>{choices}</select> 对照当前封存
           {parentIndex >= 0 && before !== v?.parent && <p>本次对照仅供审片。联合质检须以封存 {parentIndex + 1} 为基准。
-            <button onClick={() => setBefore(v?.parent ?? "")}>切换到上一封存版</button></p>}
+            <button onClick={() => {setBefore(v?.parent ?? "");setExpect(undefined);}}>切换到上一封存版</button></p>}
           {incompatibleVersions(v,baseVersion) && <p role="alert">两版帧率或画布不一致，无法证明逐帧对照通过。请对照同规格导出。</p>}
           <p>空数组要求零变化。时间单位为毫秒，画框坐标为万分比。含声音的成片需同时对照总混，才能用于联合质检。</p>
           <button disabled={!box || !v} onClick={() => {
@@ -298,7 +376,7 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
               ]}))}>采用配乐批注区间（含过渡）{range[0]}–{range[1]} ms</button>;
             })}
           <textarea value={expect ?? defaults} aria-label="预期变化范围" onChange={e => setExpect(e.target.value)} />
-          <button disabled={!before || !v || before === version} onClick={() => {
+          <button disabled={!before || !v || before === version || incompatibleVersions(v,baseVersion)} onClick={() => {
             setComparison(undefined);
             setVerdict("");
             void run(() => workspaceAction(p,"qc.diff_regression",{before,after:version,expect:JSON.parse(expect ?? defaults)}),"",r => {
@@ -310,7 +388,7 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
           }}>对照封存版本</button>
           {priorComparison && !comparison && <button onClick={()=>{
             setComparison({before,after:version,id:priorComparison});
-            setVerdict("已选同版完整对照，复核时将重新验证。");
+            setVerdict("已选择历史对照，复核时将重新验证。上方预期仅用于发起新对照。");
           }}>使用已通过的同版对照 · {priorComparison.slice(0,12)}</button>}
           {diffError && <p role="alert">{diffError}</p>}
           {verdict && <p role="status">{verdict}</p>}
@@ -357,9 +435,11 @@ export function ReviewWorkspace({ project: p, at, initialNote, close, apply }: {
           const move = ["overlay","region"].includes(n.target_type) && overlayMove(n.comment, n.target_id);
           const overlay = p.overlays.find(o => o.overlay_id === n.target_id);
           return <article key={n.note_id}>
-            <button onClick={() => jump(n)}>{n.region && <ReviewThumbnail project={p} note={n} />} {noteTime(n)} ms · {n.status === "addressed" ? "已处理" : n.status === "open" ? "待处理" : "已忽略"}</button>
+            {n.region && <ReviewThumbnail project={p} note={n} onJump={() => jump(n)}
+              onRetry={viewFailed && version===n.region.version_id ? retryView : undefined} />}
+            <button onClick={() => jump(n)}>{noteTime(n)} ms · {n.status === "addressed" ? "已处理" : n.status === "open" ? "待处理" : "已忽略"}</button>
             {n.status==="addressed" && n.verification!==version+":passed" && latestArtifact && v?.parent && !comparison && <p>请先完成画面与声音对照，再复核本条意见。</p>}
-            <p>{n.comment} · {n.verification === version + ":passed" ? "本版已通过" : n.verification?.endsWith(":failed") ? "需返修" : "待复核"}</p>
+            <p>{n.comment} · {n.verification === version + ":passed" ? "本版已记录复核通过，证据有效性以联合质检为准" : n.verification?.endsWith(":failed") ? "需返修" : "待复核"}</p>
             {n.region && recipient.trim() && ["grant","revoke","grant_status"].map(op => <button key={op} onClick={() => run(() => workspaceAction(p,"review."+op,{recipient,note_id:n.note_id}))}>
               {op === "grant" ? "授权读取本帧裁图" : op === "revoke" ? "撤销授权" : "查看领取状态"}</button>)}
             {n.status === "open" && move && overlay && n.created_revision === p.revision &&

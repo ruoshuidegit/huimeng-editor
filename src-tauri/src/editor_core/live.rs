@@ -177,7 +177,7 @@ pub fn read_live_pointer(project_path: &Path) -> Option<LivePointer> {
 }
 
 /// 仅复核签收指针。其他任务完成后，同版上一次 MP4 的通过记录不能改变本次任务状态。
-pub(super) fn current_pointer(
+pub(crate) fn current_pointer(
     path: &Path,
     project: &super::model::ProjectFile,
     delivery: &serde_json::Value,
@@ -376,10 +376,9 @@ pub fn publish_live_version(
     }
     ptr.updated_at = now;
     write_live_pointer_atomic(project_path, &ptr)?;
-    let _ = prune_preview_cache_lru(
-        &preview_cache_dir_for(project_path),
-        DEFAULT_PREVIEW_CACHE_MAX_BYTES,
-    );
+    if let Err(err) = prune_with_owner(&preview_cache_dir_for(project_path), DEFAULT_PREVIEW_CACHE_MAX_BYTES, Some(project_path)) {
+        eprintln!("未回收预览缓存：{}",err.code);
+    }
     Ok(ptr)
 }
 
@@ -415,7 +414,23 @@ fn clear_job(
 
 /// 按 LRU（优先 accessed，其次 modified）淘汰超出上限的预览 MP4，绝不删除源媒体或工程文件。
 pub fn prune_preview_cache_lru(cache_dir: &Path, max_bytes: u64) -> Result<u64, EditorError> {
-    if !cache_dir.is_dir() {
+    let owner = cache_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|name| name == ".hm_cache"))
+        .and_then(Path::parent)
+        .map(|p| p.join("project.hmproj.json"));
+    prune_with_owner(cache_dir, max_bytes, owner.as_deref())
+}
+
+fn prune_with_owner(
+    cache_dir: &Path,
+    max_bytes: u64,
+    owner: Option<&Path>,
+) -> Result<u64, EditorError> {
+    if !cache_dir.is_dir()
+        || cache_dir.is_symlink()
+        || cache_dir.parent().is_some_and(Path::is_symlink)
+    {
         return Ok(0);
     }
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
@@ -451,11 +466,39 @@ pub fn prune_preview_cache_lru(cache_dir: &Path, max_bytes: u64) -> Result<u64, 
     if total <= max_bytes {
         return Ok(0);
     }
+    // 只有实际超额时才扫描工程引用。不能让自动淘汰绕开手动清理的保护。
+    let mut protected = std::collections::HashSet::new();
+    if let Some(path) = owner {
+        let Ok(p) = super::model::load_project(path) else {
+            return Ok(0);
+        };
+        protected = super::storage::project_cache_refs(path, &p);
+        if path.file_name().is_some_and(|n| n == "project.hmproj.json") {
+            if let Some(root) = path
+                .parent()
+                .and_then(Path::parent)
+                .filter(|p| p.file_name().is_some_and(|s| s == "projects"))
+            {
+                let (other, unknown) =
+                    super::storage::collect_other_projects_refs_in(root, path.parent());
+                if unknown != 0 {
+                    return Ok(0);
+                }
+                protected.extend(other);
+            }
+        }
+    }
     entries.sort_by_key(|(_, _, ts)| *ts);
     let mut removed: u64 = 0;
     for (path, len, _) in entries {
         if total <= max_bytes {
             break;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if path.is_symlink() || protected.contains(&canonical) {
+            continue;
         }
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
@@ -519,6 +562,58 @@ mod tests {
         write_live_pointer_atomic(&proj_path, &stale_ptr).unwrap();
         let reloaded = read_live_pointer(&proj_path).unwrap();
         assert!(reloaded.current_job.unwrap().stale);
+    }
+
+    #[test]
+    fn preview_cache_lru_preserves_shared_input_and_export_history() {
+        use super::super::model::{init_project_from_media, save_project_atomic};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("projects");
+        let a = home.join("a/project.hmproj.json");
+        let b = home.join("b/project.hmproj.json");
+        let cache = preview_cache_dir_for(&a);
+        fs::create_dir_all(&cache).unwrap();
+        let p = super::super::phase_one::init(root.path());
+        save_project_atomic(&a, &p).unwrap();
+        let shared = cache.join("used-by-b.mp4");
+        let published = cache.join("published.mp4");
+        let unused = cache.join("unused.mp4");
+        for path in [&shared, &published, &unused] {
+            fs::write(path, b"sample").unwrap();
+        }
+        let mut media = p.source_media[0].clone();
+        media.path = shared.display().to_string();
+        let other = init_project_from_media(None, media);
+        save_project_atomic(&b, &other).unwrap();
+        publish_live_version(
+            &a,
+            &p.project_id,
+            LiveVersionEntry {
+                version_id: "saved".into(),
+                label: "已导出".into(),
+                kind: "render.mp4".into(),
+                created_at: now_iso(),
+                revision: p.revision,
+                preview_path: Some(published.display().to_string()),
+            },
+            LivePhase::ReviewReady,
+            LiveAuditStatus::Auditing,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prune_preview_cache_lru(&cache, 0).unwrap(), 6);
+        assert!(shared.is_file() && published.is_file() && !unused.exists());
+        assert_eq!(
+            super::super::storage::clear_project_cache_in(&home, &a)
+                .unwrap()
+                .freed_bytes,
+            0
+        );
+        fs::write(&b, b"invalid").unwrap();
+        fs::write(&unused, b"new").unwrap();
+        assert_eq!(prune_preview_cache_lru(&cache, 0).unwrap(), 0);
+        assert!(unused.is_file());
     }
 
     #[test]

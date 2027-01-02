@@ -564,6 +564,7 @@ fn current_neighbor_requires_matching_plan_seal_and_audition() {
             receipt[field] = json!(true)
         }
         p.last_delivery = Some(serde_json::from_value(receipt).unwrap());
+        super::music_audit::record_fixture_mix(&p);
         versions.push(call(p, path, "version.seal", json!({})));
         save_project_atomic(path, p).unwrap();
     }

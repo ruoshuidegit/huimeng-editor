@@ -9,6 +9,24 @@ interface Snapshot {
   project_path: string | null;
 }
 
+// 列表加载、启动快照和用户刷新共享顺序；较晚完成的旧请求不能覆盖新结果。
+export class LatestRequest {
+  private seq = 0;
+  begin() {
+    const seq = ++this.seq;
+    return () => seq === this.seq;
+  }
+}
+
+export function editorTarget(project: Version | null, path: string | null) {
+  if (!project || !path) return null;
+  return {project_id: project.project_id, project_path: path, revision: project.revision, write_seq: project.write_seq ?? 0};
+}
+
+export function sameEditor(a: Snapshot, b: Snapshot): boolean {
+  return a.project_path === b.project_path && a.project?.project_id === b.project?.project_id;
+}
+
 // 同一写入会先后通过桌面事件和命令回执到达。批注和草案可能只推进 write_seq。
 export function alreadyLoaded(active: Snapshot, incoming: Snapshot): boolean {
   if (!active.project || !incoming.project || !active.project_path ||

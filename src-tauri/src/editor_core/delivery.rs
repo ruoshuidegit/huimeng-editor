@@ -79,7 +79,7 @@ pub(super) fn input_key(project: &ProjectFile, legacy: bool) -> Result<String, E
         return Ok(hex::encode(h.finalize()));
     }
     // 修改时间和 inode 仅用于检查读取过程是否稳定，内容恢复后可以续交原任务。
-    h.update(include_bytes!("score_rules.json"));
+    super::scoring::update_delivery_rules(&mut h);
     h.update(super::workspace::digest(&project.workspace.episodes)?);
     Ok(format!("content-v2-{}", hex::encode(h.finalize())))
 }
@@ -130,6 +130,7 @@ fn music_evidence(report: &Value) -> Value {
         "has_audio":mp4["mp4_has_audio"], "detected":mp4["bgm_detected_in_mp4"],
         "audible_segments":mp4["bgm_audible_segment_count"],"segments":mp4["bgm_total_segment_count"],
         "mix_heard_ms":report["audition_receipt"]["mix_heard_ms"],
+        "mix_spans_ms":report["audition_receipt"]["mix_spans_ms"],
         "density":report["music_density"]
     })
 }
@@ -249,6 +250,10 @@ impl DeliveryReceipt {
             .ok_or_else(super::workspace::conflict)?["clock_sha256"] = json!(digest);
         Ok(())
     }
+    pub(super) fn target_lufs(&self) -> Option<f64> {
+        self.technical_evidence.as_ref()?.get("target_lufs")?.as_f64()
+    }
+
     pub(super) fn clock_digest(&self) -> Option<&str> {
         self.finish.as_ref()?.get("clock_sha256")?.as_str()
     }
@@ -406,6 +411,46 @@ pub(crate) fn inspect(project: &ProjectFile) -> Value {
     if !r.matches(project) {
         return json!({"status": "stale"});
     }
+    let mut evidence = r.music_evidence.clone();
+    let audition_passed = if r.audition_passed
+        || evidence
+            .as_ref()
+            .is_some_and(|e| e["mix_heard_ms"].as_u64().unwrap_or(0) > 0)
+    {
+        let heard =
+            super::music_audit::evaluate_audition_receipt(project, Some(Path::new(&r.output_path)));
+        let actual = heard["mix_heard_ms"].as_u64().unwrap_or(0);
+        let enough = evidence.as_ref().is_none_or(|e| {
+            let covered = heard["mix_spans_ms"].as_array();
+            actual >= e["mix_heard_ms"].as_u64().unwrap_or(0)
+                && e["mix_spans_ms"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|sample| {
+                        covered.is_some_and(|spans| {
+                            spans.iter().any(|s| {
+                                s[0].as_u64()
+                                    .zip(sample[0].as_u64())
+                                    .is_some_and(|(x, a)| x <= a)
+                                    && s[1]
+                                        .as_u64()
+                                        .zip(sample[1].as_u64())
+                                        .is_some_and(|(y, b)| b <= y)
+                            })
+                        })
+                    })
+        });
+        if !enough {
+            if let Some(e) = evidence.as_mut() {
+                e["mix_heard_ms"] = heard["mix_heard_ms"].clone();
+                e["mix_spans_ms"] = heard["mix_spans_ms"].clone();
+            }
+        }
+        r.audition_passed && enough && heard["ready_for_signoff"] == true
+    } else {
+        false
+    };
     let repair = r.repair.as_ref().map(|copy| {
         let fresh = fingerprint(Path::new(&copy.output_path)).is_ok_and(|sha| sha == copy.sha256);
         json!({"output_path": copy.output_path, "sha256": copy.sha256,
@@ -417,8 +462,8 @@ pub(crate) fn inspect(project: &ProjectFile) -> Value {
         "artifact_id": r.artifact_id, "kind": r.kind, "output_path": r.output_path,
         "sha256": r.sha256, "technical_status":r.status(),"joint_status":"insufficient",
         "status": if r.status()=="passed"{"pending"}else{r.status()}, "technical_passed": r.technical_passed,
-        "technical_evidence":r.technical_evidence, "music_evidence":r.music_evidence,
-        "post_finish":r.finish,"av_passed": r.av_passed, "audition_passed":r.audition_passed, "music_passed": r.music_passed, "repair": repair,
+        "technical_evidence":r.technical_evidence, "music_evidence":evidence,
+        "post_finish":r.finish,"av_passed": r.av_passed, "audition_passed":audition_passed, "music_passed": r.music_passed, "repair": repair,
     })
 }
 

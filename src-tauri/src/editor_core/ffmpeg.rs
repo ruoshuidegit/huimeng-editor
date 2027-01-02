@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::draft::{merge_intervals, overlaps_speech};
 use super::model::{
     default_archive_dir, editor_data_root, now_iso, stable_uuid, AnalysisSummary, AuditFinding,
-    EditorError, FindingKind, MediaAsset, ProjectFile, ShotSegment, SubtitleCue, TrackClip,
+    EditorError, FindingKind, MediaAsset, PreviewAssets, ProjectFile, ShotSegment, SubtitleCue, TrackClip,
     TypoHint,
 };
 
@@ -555,13 +555,279 @@ pub fn compute_waveform_peaks(samples: &[i16], bars: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Lazily generate and cache poster frame, 16-tile filmstrip sprite, and normalized audio waveform.
-pub(crate) fn preview_proof(preview:&super::model::PreviewAssets,source:&str)->Option<String>{
-    let mut hashes=vec![source.to_string()];
-    for f in preview.poster_path.iter().chain(preview.filmstrip_path.iter()){
-        hashes.push(super::delivery::fingerprint(Path::new(f)).ok()?);
+fn preview_digest(preview: &PreviewAssets, source: &str, strip: Option<&str>) -> Option<String> {
+    let mut hashes = vec![source.to_owned()];
+    if let Some(path) = &preview.poster_path {
+        hashes.push(super::delivery::fingerprint(Path::new(path)).ok()?);
     }
-    super::workspace::digest(&(hashes,&preview.waveform_peaks,preview.filmstrip_frames)).ok()
+    if let Some(hash) = strip {
+        hashes.push(hash.to_owned());
+    }
+    super::workspace::digest(&(hashes, &preview.waveform_peaks, preview.filmstrip_frames)).ok()
+}
+
+pub(crate) fn preview_proof(preview: &PreviewAssets, source: &str) -> Option<String> {
+    let strip = preview
+        .filmstrip_path
+        .as_ref()
+        .map(|path| super::delivery::fingerprint(Path::new(path)))
+        .transpose()
+        .ok()?;
+    preview_digest(preview, source, strip.as_deref())
+}
+
+// 旧版 0.5.7 会拒绝含未知字段的工程。胶片摘要只随缓存保存，不能用来验证胶片本身。
+// 缺图时仅用它和当前封面重算工程里原有的整组 proof，无须改动工程格式。
+fn cache_strip_digest(dir: &Path) {
+    let file = dir.join("filmstrip.sha256");
+    if file.is_symlink() {
+        return;
+    }
+    if let Ok(hash) = super::delivery::fingerprint(&dir.join("filmstrip.jpg")) {
+        if cached_strip_digest(dir).as_ref() == Some(&hash) {
+            return;
+        }
+        if let Err(err) = super::workspace::atomic(&file, hash.as_bytes()) {
+            eprintln!("无法保存封面辅助校验信息：{}", err.code);
+        }
+    }
+}
+
+fn cached_strip_digest(dir: &Path) -> Option<String> {
+    let file = dir.join("filmstrip.sha256");
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() != 64 {
+        return None;
+    }
+    let raw = fs::read_to_string(file).ok()?;
+    raw.bytes().all(|c| c.is_ascii_hexdigit()).then_some(raw)
+}
+
+// Windows 设备名即便在其他系统上建工程也不能作为缓存目录名。
+fn cache_component(raw: &str) -> Option<&str> {
+    let id = super::workspace::checked_id(raw).ok()?;
+    let upper = id.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+    {
+        return None;
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_cache_names_are_portable() {
+    for id in [
+        "CON", "nul", "coM1", "LPT9", "aux", "prn", "..", "a:b", "a/b", r"a\b",
+    ] {
+        assert!(cache_component(id).is_none());
+    }
+    for id in ["m_abcd", "LPT10", "connected", "a-b"] {
+        assert_eq!(cache_component(id), Some(id));
+    }
+}
+
+// 缓存随工程走。既不沿用其他工程的绝对路径，也不扫描相邻目录猜测素材。
+fn preview_dir(cache: &Path, asset: &MediaAsset) -> Option<PathBuf> {
+    let dir = cache
+        .join("preview")
+        .join(cache_component(&asset.media_id)?);
+    if dir
+        .ancestors()
+        .take_while(|p| p.file_name().is_some())
+        .any(|p| p.is_symlink() && p != Path::new("/tmp") && p != Path::new("/var"))
+    {
+        return None;
+    }
+    Some(dir)
+}
+
+fn preview_file(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some(dunce::canonicalize(path).ok()?.display().to_string())
+}
+
+fn poster_proof(file: &str, source: &str) -> Option<String> {
+    let hash = super::delivery::fingerprint(Path::new(file)).ok()?;
+    super::workspace::digest(&(source, hash)).ok()
+}
+
+pub(super) fn local_preview(cache: &Path, asset: &MediaAsset) -> Option<PreviewAssets> {
+    let mut preview = asset.preview.clone()?;
+    let expected = preview.proof.as_ref()?;
+    let dir = preview_dir(cache, asset)?;
+    if preview.poster_path.is_some() {
+        preview.poster_path = Some(preview_file(&dir, "poster.jpg")?);
+    }
+    if preview.filmstrip_path.is_some() {
+        preview.filmstrip_path = Some(preview_file(&dir, "filmstrip.jpg")?);
+    }
+    (preview_proof(&preview, &asset.sha256_prefix).as_ref()? == expected).then_some(preview)
+}
+
+pub(super) fn local_poster(cache: &Path, asset: &MediaAsset) -> Option<String> {
+    let preview = asset.preview.as_ref()?;
+    let dir = preview_dir(cache, asset)?;
+    let path = preview_file(&dir, "poster.jpg")?;
+    let stored = preview.poster_path.as_ref()?;
+    if let Some(expected) = &preview.poster_proof {
+        // 兼容已保存过独立封面摘要的开发版本。
+        if poster_proof(&path, &asset.sha256_prefix).as_ref()? == expected {
+            return Some(path);
+        }
+        if preview.proof.is_none() {
+            return None;
+        }
+    }
+    if let (Some(expected), Some(_)) = (&preview.proof, &preview.filmstrip_path) {
+        if let Some(strip) = cached_strip_digest(&dir) {
+            let mut local = preview.clone();
+            local.poster_path = Some(path.clone());
+            if preview_digest(&local, &asset.sha256_prefix, Some(&strip)).as_ref() == Some(expected)
+            {
+                return Some(path);
+            }
+        }
+    }
+    if preview.proof.is_none() {
+        // 旧版无摘要的缓存仅限本工程已登记的原路径。
+        return (dunce::canonicalize(stored).ok()? == Path::new(&path)).then_some(path);
+    }
+    local_preview(cache, asset)?.poster_path
+}
+
+pub(super) fn rebase_previews(path: &Path, project: &mut ProjectFile) {
+    let cache = super::rpc::project_work_dir(path);
+    super::graphics::rebase_contact_sheets(&cache, &mut project.last_contact_sheets);
+    for snapshot in project.undo_stack.iter_mut().chain(&mut project.redo_stack) {
+        if let Some(timing) = &mut snapshot.timing {
+            super::graphics::rebase_contact_sheets(&cache, &mut timing.sheets);
+        }
+    }
+    // 撤销换片时也只使用本工程的预览。已由整组校验覆盖的临时字段不再写回旧格式。
+    let archived = project
+        .undo_stack
+        .iter_mut()
+        .chain(&mut project.redo_stack)
+        .filter_map(|snapshot| snapshot.source_state.as_mut())
+        .flat_map(|state| &mut state.media);
+    for asset in project.source_media.iter_mut().chain(archived) {
+        let Some(preview) = &asset.preview else {
+            continue;
+        };
+        if preview.poster_proof.is_some()
+            || preview
+                .poster_path
+                .iter()
+                .chain(&preview.filmstrip_path)
+                .any(|p| !Path::new(p).starts_with(&cache))
+        {
+            if let Some(mut local) = local_preview(&cache, asset) {
+                local.poster_proof = None;
+                asset.preview = Some(local);
+            }
+        }
+    }
+}
+
+// 缓存只复制已核实的图片，副本独立持有文件，登记最终路径而非临时目录。
+pub(super) fn copy_preview(
+    from: &Path,
+    staged: &Path,
+    dest: &Path,
+    asset: &MediaAsset,
+    prepare_cover: bool,
+) -> Result<Option<PreviewAssets>, EditorError> {
+    use super::{rpc::project_work_dir, workspace as ws};
+    let existing = local_preview(&project_work_dir(from), asset);
+    let mut preview = if let Some(verified) = existing {
+        verified
+    } else if prepare_cover && asset.sha256_prefix.len() == 64 && Path::new(&asset.path).is_file() {
+        // 尚未打开过或预览已丢失的工程，只在副本内生成首镜预览，不写原工程。
+        let Ok(tools) = resolve_ffmpeg_tools() else {
+            return Ok(None);
+        };
+        let mut temp = asset.clone();
+        temp.preview = None;
+        ensure_media_previews(
+            &tools,
+            std::slice::from_mut(&mut temp),
+            &project_work_dir(staged),
+        );
+        let Some(ready) = temp.preview else {
+            return Ok(None);
+        };
+        ready
+    } else {
+        return Ok(None);
+    };
+    let dir = preview_dir(&project_work_dir(staged), asset).ok_or_else(ws::conflict)?;
+    let target = project_work_dir(dest).join("preview").join(&asset.media_id);
+    ws::dir(&dir)?;
+    for (item, name) in [
+        (&mut preview.poster_path, "poster.jpg"),
+        (&mut preview.filmstrip_path, "filmstrip.jpg"),
+    ] {
+        if let Some(source) = item {
+            let file = dir.join(name);
+            if Path::new(source) != dunce::simplified(&file) {
+                if file.exists() || file.is_symlink() {
+                    return Err(ws::conflict());
+                }
+                fs::copy(&*source, &file).map_err(ws::io_error)?;
+            }
+            *source = dunce::simplified(&file).display().to_string();
+        }
+    }
+    if preview_proof(&preview, &asset.sha256_prefix) != preview.proof {
+        return Err(ws::conflict());
+    }
+    preview.poster_proof = None;
+    if preview.filmstrip_path.is_some() {
+        cache_strip_digest(&dir);
+    }
+    if preview.poster_path.is_some() {
+        preview.poster_path = Some(
+            dunce::simplified(&target.join("poster.jpg"))
+                .display()
+                .to_string(),
+        );
+    }
+    if preview.filmstrip_path.is_some() {
+        preview.filmstrip_path = Some(
+            dunce::simplified(&target.join("filmstrip.jpg"))
+                .display()
+                .to_string(),
+        );
+    }
+    Ok(Some(preview))
+}
+
+// 先写临时文件再替换。解码失败不能把旧图或写到一半的文件登记给新素材。
+fn write_preview(cmd: &mut Command, path: &Path) -> bool {
+    if path.is_symlink() {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Ok(file) = tempfile::Builder::new().suffix(".jpg").tempfile_in(dir) else {
+        return false;
+    };
+    let tmp = file.into_temp_path();
+    cmd.arg(dunce::simplified(&tmp))
+        .status()
+        .is_ok_and(|s| s.success())
+        && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+        && tmp.persist(path).is_ok()
 }
 
 pub fn ensure_preview_assets(
@@ -569,25 +835,43 @@ pub fn ensure_preview_assets(
     project: &mut ProjectFile,
     cache_dir: &Path,
 ) -> bool {
+    ensure_media_previews(tools, &mut project.source_media, cache_dir)
+}
+
+pub(super) fn ensure_media_previews(
+    tools: &FfmpegTools,
+    media: &mut [MediaAsset],
+    cache_dir: &Path,
+) -> bool {
     const FILMSTRIP_FRAMES: usize = 16;
     const WAVEFORM_BARS: usize = 160;
     let mut changed = false;
 
-    for asset in &mut project.source_media {
+    for asset in media {
         let media_path = Path::new(&asset.path);
-        if !media_path.is_file() {
+        let local = local_preview(cache_dir, asset);
+        let before = super::av_sync::stamp(media_path).ok();
+        let Ok(sha) = super::delivery::fingerprint(media_path) else {
+            // 原片离线仍可查看已核实的随片缓存，不能转而读取另一份工程的图。
+            asset.preview = local;
             continue;
-        }
-
-        let Ok(sha)=super::delivery::fingerprint(media_path) else{continue};
-        if sha!=asset.sha256_prefix || super::workspace::checked_id(&asset.media_id).is_err(){
+        };
+        let Some(out_dir) = preview_dir(cache_dir, asset).filter(|_| sha == asset.sha256_prefix)
+        else {
             changed |= asset.preview.take().is_some();
             continue;
-        }
-        let mut preview = asset.preview.clone().unwrap_or_default();
-        if preview.proof.is_none()||preview.proof!=preview_proof(&preview,&sha){
-            preview=Default::default();
-        }
+        };
+        let mut preview = local.unwrap_or_else(|| {
+            let mut partial = PreviewAssets::default();
+            if asset
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.proof.is_some() || p.poster_proof.is_some())
+            {
+                partial.poster_path = local_poster(cache_dir, asset);
+            }
+            partial
+        });
         let has_poster = preview
             .poster_path
             .as_deref()
@@ -600,11 +884,14 @@ pub fn ensure_preview_assets(
         let has_waveform = !asset.has_audio || !preview.waveform_peaks.is_empty();
 
         if has_poster && has_filmstrip && has_waveform {
+            cache_strip_digest(&out_dir);
+            preview.poster_proof = None;
+            asset.preview = Some(preview);
             continue;
         }
 
-        let out_dir = cache_dir.join("preview").join(&asset.media_id);
-        if fs::create_dir_all(&out_dir).is_err() {
+        if super::workspace::dir(&out_dir).is_err() {
+            asset.preview = None;
             continue;
         }
 
@@ -618,18 +905,20 @@ pub fn ensure_preview_assets(
                     .max(0.0)
             };
             let ss_arg = format!("{poster_sec:.3}");
-            let status = make_command(&tools.ffmpeg_bin)
-                .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &ss_arg, "-i"])
-                .arg(dunce::simplified(media_path))
-                .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
-                .arg(dunce::simplified(&poster_path))
-                .status();
-            if status.is_ok_and(|s| s.success())
-                && fs::metadata(&poster_path).is_ok_and(|m| m.len() > 0)
-            {
-                preview.poster_path =
-                    Some(dunce::simplified(&poster_path).display().to_string());
-                changed = true;
+            let mut cmd = make_command(&tools.ffmpeg_bin);
+            cmd.args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                &ss_arg,
+                "-i",
+            ])
+            .arg(dunce::simplified(media_path))
+            .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"]);
+            if write_preview(&mut cmd, &poster_path) {
+                preview.poster_path = Some(dunce::simplified(&poster_path).display().to_string());
             }
         }
 
@@ -638,19 +927,14 @@ pub fn ensure_preview_assets(
             let dur_sec = (asset.duration_ms as f64 / 1000.0).max(0.5);
             let fps_val = (FILMSTRIP_FRAMES as f64 + 0.4) / dur_sec;
             let vf = format!("fps={fps_val:.4},scale=160:-2,tile={FILMSTRIP_FRAMES}x1");
-            let status = make_command(&tools.ffmpeg_bin)
-                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            let mut cmd = make_command(&tools.ffmpeg_bin);
+            cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
                 .arg(dunce::simplified(media_path))
-                .args(["-an", "-vf", &vf, "-frames:v", "1", "-q:v", "6"])
-                .arg(dunce::simplified(&filmstrip_path))
-                .status();
-            if status.is_ok_and(|s| s.success())
-                && fs::metadata(&filmstrip_path).is_ok_and(|m| m.len() > 0)
-            {
+                .args(["-an", "-vf", &vf, "-frames:v", "1", "-q:v", "6"]);
+            if write_preview(&mut cmd, &filmstrip_path) {
                 preview.filmstrip_path =
                     Some(dunce::simplified(&filmstrip_path).display().to_string());
                 preview.filmstrip_frames = FILMSTRIP_FRAMES;
-                changed = true;
             }
         }
 
@@ -670,14 +954,23 @@ pub fn ensure_preview_assets(
                     let peaks = compute_waveform_peaks(&samples, WAVEFORM_BARS);
                     if !peaks.is_empty() {
                         preview.waveform_peaks = peaks;
-                        changed = true;
                     }
                 }
             }
         }
 
-        preview.proof=preview_proof(&preview,&sha);
-        asset.preview = Some(preview);
+        if before.is_none() || super::av_sync::stamp(media_path).ok() != before {
+            changed |= asset.preview.take().is_some();
+            continue;
+        }
+        preview.poster_proof = None;
+        preview.proof = preview_proof(&preview, &sha);
+        if preview.proof.is_some() && preview.filmstrip_path.is_some() {
+            cache_strip_digest(&out_dir);
+        }
+        let next = preview.proof.is_some().then_some(preview);
+        changed |= asset.preview != next;
+        asset.preview = next;
     }
 
     changed

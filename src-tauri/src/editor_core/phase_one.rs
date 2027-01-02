@@ -291,6 +291,7 @@ fn sealed_output_crops_and_grants() {
     assert!(!out.exists());
     save_project_atomic(&path, &p).unwrap();
     let a = call(&mut p, &path, "version.seal", json!({}));
+    let first_sha = super::delivery::fingerprint(&out).unwrap();
     let note = call(
         &mut p,
         &path,
@@ -354,8 +355,17 @@ fn sealed_output_crops_and_grants() {
     );
     assert_eq!(p.review_notes[0].status, "addressed");
     save_project_atomic(&path, &p).unwrap();
-    call(&mut p, &path, "render.mp4", json!({"output_path":out}));
+    let rerendered = call(&mut p, &path, "render.mp4", json!({"output_path":out}));
     save_project_atomic(&path, &p).unwrap();
+    let actual = Path::new(rerendered["output_path"].as_str().unwrap());
+    assert_eq!(actual.file_name().unwrap(), "review (2).mp4");
+    assert_eq!(super::delivery::fingerprint(&out).unwrap(), first_sha);
+    let receipt = p.last_delivery.as_ref().unwrap();
+    assert_eq!(rerendered["output_path"], receipt.output_path);
+    assert_eq!(receipt.sha256, super::delivery::fingerprint(actual).unwrap());
+    assert_ne!(receipt.sha256,first_sha);
+    assert_ne!(a["artifact_id"], receipt.artifact_id);
+    assert!(json!(receipt)["av_passed"].is_null());
     let b = call(&mut p, &path, "version.seal", json!({}));
     save_project_atomic(&path, &p).unwrap();
     let mut p = load_project(&path).unwrap();
@@ -370,11 +380,54 @@ fn sealed_output_crops_and_grants() {
         "{} {} {}",
         report["issues"][0], report["gaps"], report["warnings"]
     );
+    // 总混及外部分轨必须逐窗覆盖。分轨不能用非零计数冒充整段完成。
+    let left = d.path().join("left.mkv");
+    let right = d.path().join("right.mkv");
+    movie(&left, "null", "anull", 2);
+    fs::copy(&left, &right).unwrap();
+    let mut sound_report = super::regression::compare_files(&json!({
+        "before":left, "after":right, "expect":{"visual":[], "audio":[],
+        "tracks":[{"track_id":"a3", "before":left, "after":right, "changes":[]}]}
+    })).unwrap();
+    let mut audio_version = v.clone();
+    audio_version.has_audio = Some(true);
+    let validate = |r: &Value| super::regression::validate_coverage(r, &audio_version, &audio_version);
+    validate(&sound_report).unwrap();
+    sound_report["track_reports"][0]["report"]["samples_compared"] = json!(1);
+    assert!(validate(&sound_report).is_err());
     let joint =
         json!({"version_id":b["id"],"comparison_id":report["comparison_id"],"standalone":true});
     let choices =
         super::joint_qc::comparison_choices(&p, &path, b["id"].as_str().unwrap()).unwrap();
     assert_eq!(choices["ids"], json!([report["comparison_id"]]));
+    let comparison = ws::root(&path).join("comparisons").join(format!(
+        "{}.json",
+        report["comparison_id"].as_str().unwrap()
+    ));
+    let original: Value = ws::read(&comparison).unwrap();
+    let mut damaged = original.clone();
+    damaged["coverage"][0]["windows"] = json!(1);
+    damaged["frames_compared"] = json!(1);
+    assert!(super::regression::validate_coverage(&damaged, &v, &p.workspace.versions[1]).is_err());
+    damaged = original.clone();
+    damaged["comparison_id"] = json!("wrong");
+    ws::write(&comparison, &damaged).unwrap();
+    assert_eq!(
+        super::joint_qc::comparison_choices(&p, &path, b["id"].as_str().unwrap()).unwrap()["ids"],
+        json!([])
+    );
+    ws::write(&comparison, &original).unwrap();
+    let sealed = super::render_store::sealed_clock(&p, &path, p.last_delivery.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(sealed.is_file());
+    let archived = d.path().join("archived.mov");
+    fs::rename(&sealed, &archived).unwrap();
+    assert!(
+        super::render_store::sealed_clock(&p, &path, p.last_delivery.as_ref().unwrap()).is_err()
+    );
+    assert!(super::joint_qc::comparison_choices(&p, &path, b["id"].as_str().unwrap()).is_err());
+    fs::rename(archived, sealed).unwrap();
     // 同一份仅含画面的对照不能为有声版本提供完整的签收依据。
     let mut with_audio = p.clone();
     with_audio.workspace.versions.last_mut().unwrap().has_audio = Some(true);
@@ -413,6 +466,25 @@ fn sealed_output_crops_and_grants() {
     );
     assert!(reexported.review_notes[0].verification.is_none());
     call(&mut p, &path, "review.verify", verify);
+    save_project_atomic(&path, &p).unwrap();
+    let mut p = load_project(&path).unwrap();
+    let mut stale = p.clone();
+    let key = format!("review:{}", stale.review_notes[0].note_id);
+    stale.workspace.acceptance.get_mut(&key).unwrap()["update_seq"] = json!(0);
+    let rejected = call(&mut stale, &path, "qc.joint", joint.clone());
+    assert!(rejected["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["code"] == "issue_not_verified"));
+    let mut unbound = p.clone();
+    unbound.workspace.acceptance.remove(&key);
+    let rejected = call(&mut unbound, &path, "qc.joint", joint.clone());
+    assert!(rejected["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["code"] == "issue_not_verified"));
     let reviewed = call(&mut p, &path, "qc.joint", joint);
     assert_eq!(reviewed["regression"]["status"], "passed");
     assert!(reviewed["gaps"]

@@ -31,40 +31,40 @@ pub(super) fn comparison(p: &ProjectFile, path: &Path, v: &review::Version, args
     Ok(json!({"status":"passed","before":parent,"after":v.id,"comparison_id":id}))
 }
 
-fn check_comparison_record(
+pub(super) fn check_comparison_record(
     path: &Path,
     old: &review::Version,
     v: &review::Version,
     id: &str,
-) -> Result<()> {
+) -> Result<Value> {
     let dir = ws::root(path).join("comparisons");
     if dir.is_symlink()
-        || old.width != v.width
-        || old.height != v.height
-        || (old.fps - v.fps).abs() > 0.001
+        || id.len() != 64
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || old.id == v.id
     {
         return Err(ws::conflict());
     }
     let mut report: Value = ws::read(&dir.join(format!("{id}.json")))?;
+    if report["comparison_id"] != id
+        || report["before"] != old.id
+        || report["after"] != v.id
+        || report["digests"] != json!([old.sha256, v.sha256])
+    {
+        return Err(ws::conflict());
+    }
     report
         .as_object_mut()
         .ok_or_else(ws::conflict)?
         .remove("comparison_id");
-    if ws::digest(&report)? != id
-        || report["before"] != old.id
-        || report["after"] != v.id
-        || report["digests"] != json!([old.sha256, v.sha256])
-        || report["status"] != "passed"
-        || report["frames_compared"].as_u64().unwrap_or(0) == 0
-        || ((old.has_audio != Some(false) || v.has_audio != Some(false))
-            && report["samples_compared"].as_u64().unwrap_or(0) == 0)
-    {
+    if ws::digest(&report)? != id {
         return Err(ws::conflict());
     }
-    Ok(())
+    super::regression::validate_coverage(&report, old, v)?;
+    Ok(report)
 }
 
-/// 只提供候选编号。正式联合质检仍会重新核对工程、两份成片和所选记录。
+/// 候选记录须匹配两份完整封存。正式联合质检仍会重新核对工程、成片和所选记录。
 pub(crate) fn comparison_choices(p: &ProjectFile, path: &Path, id: &str) -> Result<Value> {
     let v = review::version(p, id)?;
     let Some(parent) = &v.parent else {
@@ -93,6 +93,10 @@ pub(crate) fn comparison_choices(p: &ProjectFile, path: &Path, id: &str) -> Resu
                 ids.push(code.to_string());
             }
         }
+    }
+    if !ids.is_empty() {
+        review::movie(path, old)?;
+        review::movie(path, v)?;
     }
     ids.sort();
     Ok(json!({"ids":ids, "before":parent,"after":v.id}))
@@ -406,11 +410,75 @@ fn audit(p: &ProjectFile, path: &Path, args: &Value, raw: &Value) -> Result<Valu
             }
         }
     }
+    // 一条意见实际复核的报告与整片最终选用的报告可能不同。签收时须同时成立。
+    let mut note_proofs = std::collections::BTreeMap::new();
+    let mut reports = std::collections::BTreeMap::new();
+    let mut checked_versions = BTreeSet::new();
+    if regression["status"] == "passed" {
+        if let Some(parent) = v.parent.as_deref() {
+            checked_versions.insert(parent);
+        }
+    }
+    // 没有逐条证据的旧批注只接受原质检记录中的同一对照，不能由后来选择的报告补签。
+    let legacy = p.workspace.acceptance.get(&v.artifact_id).filter(|record| {
+        let saved = &record["report"];
+        saved["version_id"] == v.id
+            && saved["sha256"] == v.sha256
+            && saved["regression"]["status"] == "passed"
+            && saved["regression"] == regression
+            && saved["gaps"].is_array()
+    });
     for note in &p.review_notes {
-        if note.status == "open"
-            || note.status == "addressed"
-                && note.verification.as_deref() != Some(&format!("{}:passed", v.id))
-        {
+        let mut verified = note.verification.as_deref() == Some(&format!("{}:passed", v.id));
+        if note.status == "addressed" && verified {
+            if let Some(before) = note
+                .region
+                .as_ref()
+                .map(|r| r.version_id.as_str())
+                .or(v.parent.as_deref())
+            {
+                let proof = p
+                    .workspace
+                    .acceptance
+                    .get(&format!("review:{}", note.note_id));
+                let proof_id = if let Some(saved) = proof {
+                    note_proofs.insert(&note.note_id, saved);
+                    (saved["version_id"] == v.id
+                        && saved["before"] == before
+                        && saved["update_seq"] == note.update_seq)
+                        .then(|| saved["comparison_id"].as_str())
+                        .flatten()
+                } else {
+                    legacy.and_then(|record| {
+                        let prior = &record["report"];
+                        if prior["review_comparisons"].get(&note.note_id).is_some()
+                            || prior["gaps"].as_array()?.iter().any(|gap| {
+                                gap["code"] == "issue_not_verified" && gap["evidence"] == note.note_id
+                            })
+                        {
+                            return None;
+                        }
+                        prior["regression"]["comparison_id"].as_str()
+                    })
+                };
+                verified = proof_id.is_some_and(|id| {
+                    let data = reports.entry((before, id)).or_insert_with(|| {
+                        let old = review::version(p, before).ok()?;
+                        if !checked_versions.contains(before) {
+                            review::movie(path, old).ok()?;
+                            checked_versions.insert(before);
+                        }
+                        check_comparison_record(path, old, v, id).ok()
+                    });
+                    data.as_ref().is_some_and(|report| {
+                        note.region
+                            .as_ref()
+                            .is_none_or(|r| super::regression::covers_region(report, r))
+                    })
+                });
+            }
+        }
+        if note.status == "open" || note.status=="addressed" && !verified {
             let gain = review::gain_review_range(p, note);
             let layer = match note.category.as_str() {
                 _ if gain.is_some() => "music",
@@ -590,6 +658,9 @@ fn audit(p: &ProjectFile, path: &Path, args: &Value, raw: &Value) -> Result<Valu
     let mut result = json!({"schema":2,"artifact_id":v.artifact_id,"project_id":p.project_id,"revision":p.revision,"version_id":v.id,"sha256":v.sha256,
         "status":status,"layers":layers,"defects":defects,"suspicions":doubts,"gaps":gaps,"regression":regression,"adjacent":adjacent,
         "range":range,"events":mapped_events,"inputs":ws::digest(&(&p.review_notes,&p.workspace.edits,&p.script_context,&p.workspace.guidance,raw))?});
+    if !note_proofs.is_empty() {
+        result["review_comparisons"]=json!(note_proofs);
+    }
     if !p.workspace.sound_style.empty() {
         result["sound_style"] = json!(ws::digest(&p.workspace.sound_style)?);
     }
@@ -739,7 +810,7 @@ pub fn register_package(p: &mut ProjectFile, kind: &str) -> Result<Value> {
         let staged = p.staged.0.lock().map_err(|_| ws::conflict())?;
         let output = staged
             .iter()
-            .find(|o| dunce::simplified(&o.target) == Path::new(&path))
+            .find(|o| dunce::simplified(&o.target) == dunce::simplified(Path::new(&path)))
             .ok_or_else(ws::conflict)?;
         if output.directory != (kind == "jianying" || super::nle_export::is_format(kind)) {
             return Err(ws::conflict());
@@ -817,7 +888,7 @@ pub(super) fn check_publication(p: &ProjectFile, out: &ws::Output) -> Result<()>
         let Ok((file, manifest)) = package(p, kind) else {
             continue;
         };
-        if Path::new(&file) != target {
+        if dunce::simplified(Path::new(&file)) != target {
             continue;
         }
         let Some(record) = p.workspace.acceptance.get(&format!("package:{kind}")) else {

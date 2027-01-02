@@ -1,3 +1,4 @@
+import { ContactSheetImage, MediaImage } from "./MediaImage";
 import { ModelCenter } from "./TimedTools";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -28,7 +29,7 @@ import {
   type StorageOverview,
 } from "./editorTools";
 import ContextMenu, { type ContextMenuEntry } from "./ContextMenu";
-import { computeDeleteFreedBytes, getRevealInFolderLabel } from "./contextMenuModel";
+import { computeDeleteFreedBytes, currentMenuProject, getRevealInFolderLabel } from "./contextMenuModel";
 import StyleGallery from "./StyleGallery";
 import { AvSync } from "./AvSync";
 import { packs, type StyleChoice } from "./TimelineStyle";
@@ -94,13 +95,14 @@ export interface ProjectHubProps {
   projects: ProjectSummary[];
   recentVideos: RecentFileItem[];
   activeProjectPath: string | null;
+  activeProjectId?: string;
   activeProjectName?: string | null;
   onRefreshProjects: () => Promise<void>;
   onStartCreation: () => void;
   onStartWithStyle: (choice: StyleChoice) => void;
   onAutoCleanCreation: () => void;
   onResumeStudio: () => void;
-  onOpenProjectPath: (projectPath: string) => void;
+  onOpenProjectPath: (project: ProjectSummary) => void;
   onOpenProjectPicker: () => void;
   onOpenArchiveVideo: (videoPath: string) => void;
   onOpenAgentModal: () => void;
@@ -109,9 +111,13 @@ export interface ProjectHubProps {
   onLibraryMutated?: () => void;
   deepLinkTarget?: DeepLinkTargetState | null;
   deepLinkOpenSeq?: number;
-  onProjectsUpdated: (next: ProjectSummary[]) => void;
   onNotifyOk: (msg: string) => void;
   onNotifyError: (msg: string) => void;
+}
+
+function ProjectPoster({item, base, token}: {item: ProjectSummary; base: string; token: string}) {
+  return <MediaImage base={base} token={token} path={item.poster_path} alt={item.name} draggable={false}
+    fallback={<div className="hm-proj-thumb-fallback">{item.aspect_ratio} · 暂无封面</div>} />;
 }
 
 export default function ProjectHub({
@@ -125,6 +131,7 @@ export default function ProjectHub({
   projects,
   recentVideos,
   activeProjectPath,
+  activeProjectId,
   activeProjectName,
   onRefreshProjects,
   onStartCreation,
@@ -140,7 +147,6 @@ export default function ProjectHub({
   onLibraryMutated,
   deepLinkTarget,
   deepLinkOpenSeq,
-  onProjectsUpdated,
   onNotifyOk,
   onNotifyError,
 }: ProjectHubProps) {
@@ -170,7 +176,7 @@ export default function ProjectHub({
   const [deleteError, setDeleteError] = useState<string>("");
   const deleteInspectSeqRef = useRef<number>(0);
   const [ctxMenu, setCtxMenu] = useState<
-    | { kind: "project"; item: ProjectSummary; x: number; y: number }
+    | { kind: "project"; project_id: string; project_path: string; x: number; y: number }
     | { kind: "archive"; item: RecentFileItem; x: number; y: number }
     | null
   >(null);
@@ -365,11 +371,12 @@ export default function ProjectHub({
         setStorageError("");
       }
     } catch (err) {
-      if (storageSeqRef.current === seq && !silent) {
+      if (storageSeqRef.current === seq) {
+        setStorageOverview(null);
         setStorageError(publicErr(err, "扫描本地存储占用失败"));
       }
     } finally {
-      if (storageSeqRef.current === seq && !silent) {
+      if (storageSeqRef.current === seq) {
         setStorageLoading(false);
       }
     }
@@ -400,6 +407,31 @@ export default function ProjectHub({
     return list;
   }, [projects, filter, sortBy, searchQuery]);
 
+  const activeProject = projects.find(item =>
+    item.project_path === activeProjectPath && item.project_id === activeProjectId);
+  const managedActive = useRef<string | undefined>(undefined);
+  const activeKey = JSON.stringify([activeProjectPath, activeProjectId]);
+  useEffect(() => {
+    if (activeProject) managedActive.current = activeKey;
+  }, [activeProject, activeKey]);
+  const resumeName = activeProject?.name ?? (managedActive.current === activeKey || projects.some(item =>
+    item.project_path === activeProjectPath || item.project_id === activeProjectId) ? null : activeProjectName);
+
+  const matchesList = (item: ProjectSummary) =>
+    !!item.snapshot_id && currentMenuProject(projects,item)?.snapshot_id === item.snapshot_id;
+  const renameStale = !!renameTarget && !matchesList(renameTarget);
+  const deleteStale = !!deleteTarget && !matchesList(deleteTarget);
+  const openItem = (item: ProjectSummary) => {
+    if (!busyTask && !localBusy && matchesList(item)) onOpenProjectPath(item);
+  };
+  const revealProject = useCallback((item: ProjectSummary) => {
+    void invoke("editor_reveal_path", {path: item.project_dir, expectedSnapshot: item.snapshot_id})
+      .catch(err => {
+        onNotifyError(publicErr(err, "工程目录已变化，请刷新后重试"));
+        void onRefreshProjects();
+      });
+  }, [onNotifyError, onRefreshProjects]);
+
   const openRenameModal = useCallback((item: ProjectSummary) => {
     setRenameTarget(item);
     setRenameInput(item.name);
@@ -408,11 +440,11 @@ export default function ProjectHub({
 
   async function submitRename(e: FormEvent) {
     e.preventDefault();
-    if (!renameTarget || !renameInput.trim()) return;
+    if (!renameTarget || renameStale || localBusy || !renameInput.trim()) return;
     setLocalBusy("重命名工程");
     try {
       await invoke<ProjectSummary>("editor_rename_project", {
-        projectPath: renameTarget.project_path,
+        projectPath: renameTarget.project_path, expectedSnapshot: renameTarget.snapshot_id,
         newName: renameInput.trim(),
       });
       await onRefreshProjects();
@@ -420,6 +452,7 @@ export default function ProjectHub({
       onNotifyOk(`已重命名为「${renameInput.trim()}」`);
     } catch (err) {
       onNotifyError(publicErr(err, "重命名工程失败"));
+      void onRefreshProjects();
     } finally {
       setLocalBusy(null);
     }
@@ -430,13 +463,14 @@ export default function ProjectHub({
       setLocalBusy("创建副本");
       try {
         const dup = await invoke<ProjectSummary>("editor_duplicate_project", {
-          projectPath: item.project_path,
+          projectPath: item.project_path, expectedSnapshot: item.snapshot_id,
           newName: null,
         });
         await onRefreshProjects();
         onNotifyOk(`已创建工程副本「${dup.name}」（共享外部原片，工程内素材随副本保留）`);
       } catch (err) {
         onNotifyError(publicErr(err, "复制工程失败"));
+        void onRefreshProjects();
       } finally {
         setLocalBusy(null);
       }
@@ -454,7 +488,7 @@ export default function ProjectHub({
     deleteDialogRef.current?.showModal();
     const seq = ++deleteInspectSeqRef.current;
     void invoke<ProjectDeletePlan>("editor_inspect_project_delete", {
-      projectPath: item.project_path,
+      projectPath: item.project_path, expectedSnapshot: item.snapshot_id,
     })
       .then((plan) => {
         if (deleteInspectSeqRef.current === seq) {
@@ -474,7 +508,7 @@ export default function ProjectHub({
   }, []);
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !deletePlan || deleteStale || deletePlanLoading || localBusy || deleteError) return;
     const targetName = deleteTarget.name;
     const purgeCloud = Boolean(
       deletePlan &&
@@ -486,10 +520,10 @@ export default function ProjectHub({
     setLocalBusy("删除工程");
     try {
       const res = await invoke<DeleteProjectResponse>("editor_delete_project", {
-        projectPath: deleteTarget.project_path,
-        deleteCloudCache: purgeCloud,
+        projectPath: deleteTarget.project_path, expectedSnapshot: deleteTarget.snapshot_id,
+        deleteCloudCache: purgeCloud, expectedPlan: deletePlan,
       });
-      onProjectsUpdated(res.projects);
+      await onRefreshProjects();
       deleteDialogRef.current?.close();
       if (storageOverview) void refreshStorageOverview(true);
       const cloudNote =
@@ -501,6 +535,7 @@ export default function ProjectHub({
       );
     } catch (err) {
       setDeleteError(publicErr(err, "删除工程失败"));
+      void onRefreshProjects();
     } finally {
       setLocalBusy(null);
     }
@@ -511,9 +546,9 @@ export default function ProjectHub({
       setLocalBusy("清理缓存");
       try {
         const res = await invoke<ClearProjectCacheResponse>("editor_clear_project_cache", {
-          projectPath: item.project_path,
+          projectPath: item.project_path, expectedSnapshot: item.snapshot_id,
         });
-        onProjectsUpdated(res.projects);
+        await onRefreshProjects();
         if (storageOverview) void refreshStorageOverview(true);
         if (res.freed_bytes > 0 || res.removed_entries > 0) {
           onNotifyOk(`已清理「${item.name}」缓存，释放 ${formatBytes(res.freed_bytes)}`);
@@ -522,15 +557,17 @@ export default function ProjectHub({
         }
       } catch (err) {
         onNotifyError(publicErr(err, "清理工程缓存失败"));
+        void onRefreshProjects();
       } finally {
         setLocalBusy(null);
       }
     },
-    [onProjectsUpdated, onNotifyOk, onNotifyError, refreshStorageOverview, storageOverview],
+    [onRefreshProjects, onNotifyOk, onNotifyError, refreshStorageOverview, storageOverview],
   );
 
   async function handleCleanupStorage() {
-    if (!storageOverview || selectedCleanupBytes <= 0) return;
+    if (!storageOverview || storageLoading || localBusy || selectedCleanupBytes <= 0) return;
+    const cleanupSeq = ++storageSeqRef.current;
     const effectiveRequest: StorageCleanupRequest = {
       clear_project_caches:
         cleanupSelection.clear_project_caches && storageOverview.projects_cache_bytes > 0,
@@ -544,13 +581,19 @@ export default function ProjectHub({
     setLocalBusy("释放空间");
     try {
       const res = await invoke<StorageCleanupResponse>("editor_cleanup_storage", {
-        request: effectiveRequest,
+        request: effectiveRequest, expectedProjects: storageOverview.projects_snapshot,
       });
-      onProjectsUpdated(res.projects);
-      setStorageOverview(res.overview);
+      await onRefreshProjects();
+      if (storageSeqRef.current === cleanupSeq) {
+        setStorageLoading(false);
+        setStorageError("");
+        setStorageOverview(res.overview);
+      }
       onNotifyOk(`已释放 ${formatBytes(res.freed_bytes)}（清理 ${res.removed_entries} 项）`);
     } catch (err) {
       onNotifyError(publicErr(err, "清理本地存储失败"));
+      if (storageSeqRef.current === cleanupSeq) void refreshStorageOverview(true);
+      void onRefreshProjects();
     } finally {
       setLocalBusy(null);
     }
@@ -559,7 +602,8 @@ export default function ProjectHub({
   function openProjectContextMenu(e: ReactMouseEvent, item: ProjectSummary) {
     e.preventDefault();
     e.stopPropagation();
-    setCtxMenu({ kind: "project", item, x: e.clientX, y: e.clientY });
+    setCtxMenu({ kind: "project", project_id: item.project_id, project_path: item.project_path,
+      x: e.clientX, y: e.clientY });
   }
 
   function openArchiveContextMenu(e: ReactMouseEvent, item: RecentFileItem) {
@@ -569,6 +613,11 @@ export default function ProjectHub({
   }
 
   const closeContextMenu = useCallback(() => setCtxMenu(null), []);
+
+  const menuProject = ctxMenu?.kind === "project" ? currentMenuProject(filteredProjects, ctxMenu) : undefined;
+  useEffect(() => {
+    if (ctxMenu?.kind === "project" && !menuProject) closeContextMenu();
+  }, [ctxMenu, menuProject, closeContextMenu]);
 
   const contextMenuItems = useMemo<ContextMenuEntry[]>(() => {
     if (!ctxMenu) return [];
@@ -591,7 +640,8 @@ export default function ProjectHub({
         },
       ];
     }
-    const item = ctxMenu.item;
+    if (!menuProject) return [];
+    const item = menuProject;
     const cacheBytes = item.cache_bytes || 0;
     return [
       {
@@ -599,7 +649,7 @@ export default function ProjectHub({
         label: "打开剪辑",
         primary: true,
         disabled,
-        onSelect: () => onOpenProjectPath(item.project_path),
+        onSelect: () => onOpenProjectPath(item),
       },
       { kind: "separator", id: "sep-1" },
       {
@@ -617,7 +667,8 @@ export default function ProjectHub({
       {
         id: "reveal",
         label: revealLabel,
-        onSelect: () => void invoke("editor_reveal_path", { path: item.project_dir }),
+        disabled,
+        onSelect: () => revealProject(item),
       },
       { kind: "separator", id: "sep-2" },
       {
@@ -637,11 +688,13 @@ export default function ProjectHub({
     ];
   }, [
     ctxMenu,
+    menuProject,
     busyTask,
     localBusy,
     revealLabel,
     onOpenArchiveVideo,
     onOpenProjectPath,
+    revealProject,
     openRenameModal,
     handleDuplicate,
     openDeleteConfirm,
@@ -752,7 +805,7 @@ export default function ProjectHub({
           type="button"
           className="hm-proj-action-btn is-primary"
           disabled={disabled}
-          onClick={() => onOpenProjectPath(item.project_path)}
+          onClick={() => openItem(item)}
         >
           打开剪辑
         </button>
@@ -770,14 +823,15 @@ export default function ProjectHub({
           className="hm-proj-action-btn"
           disabled={disabled}
           onClick={() => void handleDuplicate(item)}
-          title="复制一份工程配置（不复制原视频）"
+          title="创建独立副本，复制工程内素材，共享外部原片"
         >
           副本
         </button>
         <button
           type="button"
           className="hm-proj-action-btn"
-          onClick={() => void invoke("editor_reveal_path", { path: item.project_dir })}
+          disabled={disabled}
+          onClick={() => revealProject(item)}
           title="在访达 / 文件管理器中查看"
         >
           目录
@@ -899,10 +953,7 @@ export default function ProjectHub({
         ) : viewStyle === "grid" ? (
           <div className="hm-proj-grid">
             {filteredProjects.map((item) => {
-              const isEditing = activeProjectPath === item.project_path;
-              const thumbUrl = item.poster_path
-                ? buildMediaUrl(mediaBaseUrl, mediaToken, item.poster_path)
-                : "";
+              const isEditing = activeProject === item;
               return (
                 <article
                   key={item.project_path}
@@ -911,13 +962,10 @@ export default function ProjectHub({
                 >
                   <div
                     className="hm-proj-thumb"
-                    onClick={() => onOpenProjectPath(item.project_path)}
+                    onClick={() => openItem(item)}
                   >
-                    {thumbUrl ? (
-                      <img src={thumbUrl} alt={item.name} draggable={false} />
-                    ) : (
-                      <div className="hm-proj-thumb-fallback">{item.aspect_ratio}</div>
-                    )}
+                    <ProjectPoster key={JSON.stringify([mediaBaseUrl, item.poster_path, item.modified_secs])}
+                      item={item} base={mediaBaseUrl} token={mediaToken} />
                     {isEditing && <span className="hm-proj-active-pill">正在编辑</span>}
                     <span className="hm-proj-dur-pill">
                       {formatDurationShort(item.duration_ms)}
@@ -928,7 +976,7 @@ export default function ProjectHub({
                     <div className="hm-proj-title-row">
                       <h3
                         className="hm-proj-title"
-                        onClick={() => onOpenProjectPath(item.project_path)}
+                        onClick={() => openItem(item)}
                         title={item.name}
                       >
                         {item.name}
@@ -977,10 +1025,7 @@ export default function ProjectHub({
         ) : (
           <div className="hm-proj-list">
             {filteredProjects.map((item) => {
-              const isEditing = activeProjectPath === item.project_path;
-              const thumbUrl = item.poster_path
-                ? buildMediaUrl(mediaBaseUrl, mediaToken, item.poster_path)
-                : "";
+              const isEditing = activeProject === item;
               return (
                 <article
                   key={item.project_path}
@@ -989,19 +1034,16 @@ export default function ProjectHub({
                 >
                   <div
                     className="hm-proj-row-thumb"
-                    onClick={() => onOpenProjectPath(item.project_path)}
+                    onClick={() => openItem(item)}
                   >
-                    {thumbUrl ? (
-                      <img src={thumbUrl} alt={item.name} draggable={false} />
-                    ) : (
-                      <div className="hm-proj-thumb-fallback">{item.aspect_ratio}</div>
-                    )}
+                    <ProjectPoster key={JSON.stringify([mediaBaseUrl, item.poster_path, item.modified_secs])}
+                      item={item} base={mediaBaseUrl} token={mediaToken} />
                   </div>
                   <div className="hm-proj-row-info">
                     <div className="hm-proj-title-row">
                       <h3
                         className="hm-proj-title"
-                        onClick={() => onOpenProjectPath(item.project_path)}
+                        onClick={() => openItem(item)}
                       >
                         {item.name} {isEditing ? "（正在编辑）" : ""}
                       </h3>
@@ -1207,9 +1249,9 @@ export default function ProjectHub({
                   <span>☁</span>
                   <span>云端拉取项目</span>
                 </button>
-                {activeProjectPath && activeProjectName && (
-                  <button type="button" className="hm-hub-cta-resume" onClick={onResumeStudio}>
-                    继续编辑：{activeProjectName} →
+                {activeProjectPath && resumeName && (
+                  <button type="button" className="hm-hub-cta-resume" disabled={Boolean(localBusy || busyTask)} onClick={onResumeStudio}>
+                    继续编辑：{resumeName} →
                   </button>
                 )}
               </div>
@@ -1570,7 +1612,7 @@ export default function ProjectHub({
 
                   {storageOverview.unreadable_projects > 0 && (
                     <p className="hm-storage-note is-warn">
-                      检测到 {storageOverview.unreadable_projects} 个无法读取的工程文件，为防止误删，已暂缓清理孤儿云端素材、配乐缓存与小工具输出。
+                      检测到 {storageOverview.unreadable_projects} 个无法读取的工程文件，为防止误删，已暂缓自动清理工程缓存、孤儿云端素材、配乐缓存与小工具输出。
                     </p>
                   )}
                   {storageOverview.samples_total_bytes > 0 && (
@@ -1605,7 +1647,7 @@ export default function ProjectHub({
       </main>
 
       {/* RENAME PROJECT DIALOG */}
-      <dialog ref={renameDialogRef} className="hm-tool-dialog" aria-labelledby="rename-dlg-title">
+      <dialog ref={renameDialogRef} onClose={() => setRenameTarget(null)} className="hm-tool-dialog" aria-labelledby="rename-dlg-title">
         <form className="hm-dialog-inner" onSubmit={(e) => void submitRename(e)}>
           <div className="hm-dialog-head">
             <h1 id="rename-dlg-title">重命名工程</h1>
@@ -1619,6 +1661,7 @@ export default function ProjectHub({
           </div>
           <label className="hm-field">
             <span>新工程名称</span>
+            {renameStale && <span role="alert">工程已移动、替换或更新，请关闭后重新选择。</span>}
             <input
               type="text"
               maxLength={80}
@@ -1631,7 +1674,7 @@ export default function ProjectHub({
             <button
               type="submit"
               className="hm-btn hm-btn-primary hm-flex-1"
-              disabled={!renameInput.trim() || Boolean(localBusy)}
+              disabled={!renameInput.trim() || renameStale || Boolean(localBusy)}
             >
               保存名称
             </button>
@@ -1640,7 +1683,11 @@ export default function ProjectHub({
       </dialog>
 
       {/* SAFE DELETE CONFIRMATION DIALOG */}
-      <dialog ref={deleteDialogRef} className="hm-tool-dialog" aria-labelledby="delete-dlg-title">
+      <dialog ref={deleteDialogRef} onClose={() => {
+        ++deleteInspectSeqRef.current;
+        setDeleteTarget(null);
+        setDeletePlan(null);
+      }} className="hm-tool-dialog" aria-labelledby="delete-dlg-title">
         <div className="hm-dialog-inner">
           <div className="hm-dialog-head">
             <h1 id="delete-dlg-title">删除本地工程</h1>
@@ -1672,6 +1719,7 @@ export default function ProjectHub({
               {deletePlan?.project_dir || deleteTarget?.project_dir}
             </div>
 
+            {deleteStale && <p role="alert">工程已移动、替换或更新，请关闭后重新核对。</p>}
             {deletePlanLoading && (
               <p className="hm-delete-note">正在扫描关联云端缓存与导出文件…</p>
             )}
@@ -1711,9 +1759,8 @@ export default function ProjectHub({
                   <button
                     type="button"
                     className="hm-btn hm-btn-sm"
-                    onClick={() =>
-                      void invoke("editor_reveal_path", { path: deletePlan.project_dir })
-                    }
+                    disabled={deleteStale || !deleteTarget || Boolean(localBusy)}
+                    onClick={() => deleteTarget && revealProject(deleteTarget)}
                   >
                     打开目录
                   </button>
@@ -1756,7 +1803,7 @@ export default function ProjectHub({
             <button
               type="button"
               className="hm-btn hm-btn-danger hm-flex-1"
-              disabled={Boolean(localBusy) || deletePlanLoading || Boolean(deleteError && !deletePlan)}
+              disabled={Boolean(localBusy) || !deletePlan || deleteStale || deletePlanLoading || Boolean(deleteError)}
               onClick={() => void confirmDelete()}
             >
               {deletePlan && !deletePlanLoading
@@ -1768,7 +1815,7 @@ export default function ProjectHub({
       </dialog>
 
       <ContextMenu
-        open={Boolean(ctxMenu)}
+        open={contextMenuItems.length > 0}
         x={ctxMenu?.x ?? 0}
         y={ctxMenu?.y ?? 0}
         ariaLabel={ctxMenu?.kind === "archive" ? "归档视频操作菜单" : "本地工程操作菜单"}
@@ -2003,15 +2050,10 @@ export default function ProjectHub({
                 )}
               {toolResult.sheets && toolResult.sheets.length > 0 && (
                 <div className="hm-tool-sheet-grid">
-                  {toolResult.sheets.map((s) => (
-                    <img
-                      key={s.sheet_path}
-                      src={buildMediaUrl(mediaBaseUrl, mediaToken, s.sheet_path)}
-                      alt="9 宫格接触表"
-                      onClick={() =>
-                        void invoke("editor_reveal_path", { path: s.sheet_path })
-                      }
-                    />
+                  {toolResult.sheets.map((s, i) => (
+                    <div key={s.sheet_path}>
+                      <ContactSheetImage number={i+1} base={mediaBaseUrl} token={mediaToken} path={s.sheet_path} />
+                    </div>
                   ))}
                 </div>
               )}

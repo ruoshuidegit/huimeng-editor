@@ -756,6 +756,21 @@ pub fn execute_on_loaded_project(
             super::templates::enforce(project,&candidate)?;
         }
         if super::sound_style::used(&candidate){super::sound_style::mark(&mut candidate);}
+        // 只为本次重连、派生或换片真正新增的素材准备图片，避免操作后必须重开才出现预览。
+        if matches!(method, "media.relink" | "candidate.attach" | "candidate.replace" |
+            "clip.reverse" | "clip.freeze_frame" | "history.revert" | "draft.undo" | "draft.redo" |
+            "cloud.sync_apply" | "draft.apply") {
+            let mut tools = None;
+            for media in &mut candidate.source_media {
+                if project.find_media(&media.media_id).is_some_and(|old| {
+                    old.path == media.path && old.sha256_prefix == media.sha256_prefix
+                }) { continue; }
+                if let Some(engine) = tools.get_or_insert_with(||resolve_ffmpeg_tools().ok()) {
+                    super::ffmpeg::ensure_media_previews(engine, std::slice::from_mut(media),
+                        &project_work_dir(project_path));
+                }
+            }
+        }
         super::model::check_project_capacity(&candidate)?;
         if let Some(key)=key{candidate.workspace.requests.insert(key.into(),ws::Request{digest:signature,result:data.clone()});}
         *project=candidate;
@@ -1019,7 +1034,8 @@ fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path
             let tools = resolve_ffmpeg_tools()?;
             let frames_dir = opt_str(params, "out_dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| work_dir.join("contact_sheets"));
+                // 每次抽帧独立存放，保留上次结果直到新一批全部成功并保存。
+                .unwrap_or_else(|| work_dir.join("contact_sheets").join(uuid::Uuid::new_v4().to_string()));
             let (sheets, tiles) = if let (Some(s_ms), Some(e_ms)) =
                 (params["start_ms"].as_u64(), params["end_ms"].as_u64())
             {
@@ -1056,7 +1072,7 @@ fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path
                 .unwrap_or_else(|| work_dir.join("asr_audio_16k.mp3"));
             let (written, size_bytes) =
                 extract_project_light_audio(&tools, project, &out_mp3)?;
-            super::music_audit::record_audition_raw(&project.project_id, 0, project.total_duration_ms());
+            super::music_audit::record_audition_raw(&project.project_id, 0, project.total_duration_ms())?;
             Ok(json!({
                 "audio_path": written.display().to_string(),
                 "size_bytes": size_bytes,
@@ -2608,7 +2624,7 @@ fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path
             let (tmp,dest)=super::workspace::stage(&output_path)?;
             let mut report = render_project_mp4(&tools, project, &tmp, &work_dir, target_lufs)?;
             super::workspace::enqueue(project,&tmp,&dest)?;
-            report.output_path=dest.display().to_string();
+            report.output_path=dunce::simplified(&dest).display().to_string();
             if let Some(r)=project.last_delivery.as_mut(){r.output_path=report.output_path.clone();}
             project.last_render=Some(report.clone());
             serde_json::to_value(report)
@@ -2652,13 +2668,13 @@ fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path
             )?;
             let mut receipt=super::delivery::DeliveryReceipt::record(project,"render.post_finish",&tmp,report.passed,report.music_audit.as_ref())?;
             super::workspace::enqueue(project,&tmp,&dest)?;
-            receipt.output_path=dest.display().to_string();
+            receipt.output_path=dunce::simplified(&dest).display().to_string();
             report.output_path=receipt.output_path.clone();
             let staged_report=report.verified_json_path.clone().map(PathBuf::from);
             if let Some(old)=report.verified_json_path.clone(){
                 let side=dest.with_extension("verified.json");
                 if side.exists(){return Err(super::workspace::conflict())}
-                report.verified_json_path=Some(side.display().to_string());
+                report.verified_json_path=Some(dunce::simplified(&side).display().to_string());
                 super::workspace::write(Path::new(&old),&report)?;
                 super::workspace::enqueue(project,Path::new(&old),&side)?;
             }
@@ -2833,10 +2849,10 @@ fn execute_inner(method:&str,params:&Value,project:&mut ProjectFile,project_path
             let scratch=tmp.parent().ok_or_else(super::workspace::conflict)?;
             let report=if method=="export.stems"{
                 let mut r=stems::export_project_stems(&tools,project,project_path,scratch,&config)?;
-                r.zip_path=dest.display().to_string();project.last_stems_export=Some(r.clone());json!(r)
+                r.zip_path=dunce::simplified(&dest).display().to_string();project.last_stems_export=Some(r.clone());json!(r)
             }else{
                 let mut r=stems::export_project_clips_zip(&tools,project,project_path,scratch,&config)?;
-                r.zip_path=dest.display().to_string();project.last_clips_zip_export=Some(r.clone());json!(r)
+                r.zip_path=dunce::simplified(&dest).display().to_string();project.last_clips_zip_export=Some(r.clone());json!(r)
             };
             super::workspace::enqueue(project,&tmp,&dest)?;
             Ok(report)
@@ -3057,7 +3073,7 @@ fn handle_audio_audition_join(project: &ProjectFile, params: &Value) -> Result<V
     if !out.status.success() || !out_path.is_file() {
         return Err(EditorError::io_error("生成跨集接缝试听失败（请确认两集均包含音轨）"));
     }
-    super::music_audit::record_audition_join(&project.project_id, project.revision);
+    super::music_audit::record_audition_join(&project.project_id, project.revision)?;
     let mut res = json!({
         "output_path": dunce::simplified(&out_path).display().to_string(),
         "prev_path": dunce::simplified(&prev_path).display().to_string(),

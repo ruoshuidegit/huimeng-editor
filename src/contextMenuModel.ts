@@ -1,3 +1,13 @@
+import type { ProjectSummary } from "./editorTools";
+
+// 刷新后只用同一工程在原位置的最新信息。移动、替换和同名副本都不复用旧菜单。
+export function currentMenuProject(
+  projects: readonly ProjectSummary[],
+  target: Pick<ProjectSummary, "project_id" | "project_path">,
+): ProjectSummary | undefined {
+  return projects.find(p => p.project_id === target.project_id && p.project_path === target.project_path);
+}
+
 export interface ContextMenuTargetLike {
   tagName?: string;
   type?: string;

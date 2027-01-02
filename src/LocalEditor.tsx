@@ -1,5 +1,6 @@
+import { ContactSheetImage, MediaImage, useMediaImage } from "./MediaImage";
 import { reviewGain } from "./reviewNoteParser";
-import { alreadyLoaded, analysisMessage } from "./projectUpdates";
+import { alreadyLoaded, analysisMessage, editorTarget, LatestRequest, sameEditor } from "./projectUpdates";
 import type { WordAnchor } from "./TimedTools";
 import { Interchange, AgentStatus, targets, type Operation } from "./Interchange";
 import { ReviewWorkspace, workspaceAction, proposeFix, acceptFix, type Workspace } from "./ReviewWorkspace";
@@ -930,14 +931,16 @@ function TimeRulerCanvas({
 }
 
 function ClipFilmstripCanvas({
-  spriteUrl,
+  spritePath, posterPath, bootstrap,
   frameCount,
   assetDurationMs,
   sourceInMs,
   sourceSpanMs,
   clipWidthPx,
 }: {
-  spriteUrl: string;
+  spritePath?: string | null;
+  posterPath?: string | null;
+  bootstrap: EditorBootstrap;
   frameCount: number;
   assetDurationMs: number;
   sourceInMs: number;
@@ -945,26 +948,19 @@ function ClipFilmstripCanvas({
   clipWidthPx: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
-
+  const server = { base: bootstrap.media_base_url, token: bootstrap.media_token };
+  const { url: spriteUrl, onError } = useMediaImage({ ...server, path: spritePath });
+  const [loaded, setLoaded] = useState<{ url: string; image: HTMLImageElement }>();
+  const loadedImg = loaded?.url === spriteUrl ? loaded.image : undefined;
   useEffect(() => {
-    if (!spriteUrl) {
-      setLoadedImg(null);
-      return;
-    }
-    let cancelled = false;
+    setLoaded(undefined);
+    if (!spriteUrl) return;
     const img = new Image();
-    img.onload = () => {
-      if (!cancelled) setLoadedImg(img);
-    };
-    img.onerror = () => {
-      if (!cancelled) setLoadedImg(null);
-    };
+    img.onload = () => setLoaded({ url: spriteUrl, image: img });
+    img.onerror = onError;
     img.src = spriteUrl;
-    return () => {
-      cancelled = true;
-    };
-  }, [spriteUrl]);
+    return () => { img.onload = null; img.onerror = null; };
+  }, [spriteUrl, onError]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1007,7 +1003,10 @@ function ClipFilmstripCanvas({
     }
   }, [loadedImg, frameCount, assetDurationMs, sourceInMs, sourceSpanMs, clipWidthPx]);
 
-  if (!spriteUrl || !loadedImg) return null;
+  if (!loadedImg || frameCount <= 0 || assetDurationMs <= 0) {
+    return <MediaImage {...server} path={posterPath} alt="" className="hm-clip-filmstrip"
+      style={{objectFit:"cover"}} />;
+  }
   return <canvas ref={canvasRef} className="hm-clip-filmstrip" aria-hidden="true" />;
 }
 
@@ -1145,6 +1144,7 @@ export default function LocalEditor() {
   }, [cutPreview, project, projectPath, viewMode]);
   const [redoPolishId, setRedoPolishId] = useState<string | null>(null);
   const polishRunning = useRef(false);
+  const editTarget = useMemo(() => editorTarget(project, projectPath), [project, projectPath]);
   const currentEditor = useRef({ project, projectPath, viewMode });
   useLayoutEffect(() => {
     currentEditor.current = { project, projectPath, viewMode };
@@ -1278,6 +1278,12 @@ export default function LocalEditor() {
   const [selectedLiveVersionId, setSelectedLiveVersionId] = useState<string | null>(null);
   const [liveVersionPreview, setLiveVersionPreview] = useState<{ entry: LiveVersionEntry; path: string } | null>(null);
   const liveVersionDialogRef = useRef<HTMLDialogElement>(null);
+  const versionReads = useRef(new LatestRequest());
+  useEffect(() => {
+    versionReads.current.begin();
+    setSelectedLiveVersionId(null);
+    setLiveVersionPreview(null);
+  }, [projectPath, project?.project_id, project?.revision, viewMode]);
   useLayoutEffect(() => {
     if (!liveVersionPreview) return;
     if (!liveVersionDialogRef.current?.open) liveVersionDialogRef.current?.showModal();
@@ -1353,23 +1359,32 @@ export default function LocalEditor() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const projectLists = useRef(new LatestRequest());
+  const bootRequests = useRef(new LatestRequest());
+  const projectChanges = useRef(0);
   const refreshProjects = useCallback(async () => {
+    const latest = projectLists.current.begin();
     try {
       const items = await invoke<ProjectSummary[]>("editor_list_projects");
-      setProjects(items);
-    } catch {
-      // preserve current cached list
+      if (latest()) setProjects(items);
+    } catch (err) {
+      if (latest()) notifyError(publicErr(err, "工程列表刷新失败，请重试"));
     }
-  }, []);
+  }, [notifyError]);
 
   const loadBootstrap = useCallback(async () => {
+    const latestBoot = bootRequests.current.begin();
+    const atBoot = projectChanges.current;
+    const latestList = projectLists.current.begin();
     try {
       const data = await invoke<EditorBootstrap>("editor_get_bootstrap");
+      if (!latestBoot()) return;
       registerMediaHandles(data.media_handles);
       setBootstrap(data);
+      if (latestList()) setProjects(data.projects || []);
+      if (currentEditor.current.project || projectChanges.current !== atBoot) return;
       setProject(data.project);
       setProjectPath(data.project_path);
-      setProjects(data.projects || []);
       setLivePointer(data.live_pointer ?? null);
       if (data.project) {
         setTargetLufs(data.project.target_lufs);
@@ -1380,7 +1395,7 @@ export default function LocalEditor() {
       document.title =
         data.locale === "en" ? "Local Auto Editor · Huimeng" : "本地自动剪辑 · 慧梦";
     } catch (err) {
-      notifyError(publicErr(err, "初始化本地剪辑工作台失败"));
+      if (latestBoot()) notifyError(publicErr(err, "初始化本地剪辑工作台失败"));
     }
   }, [notifyError]);
 
@@ -1528,6 +1543,8 @@ export default function LocalEditor() {
     }>(
       "local-editor-updated",
       (event) => {
+        if (!active) return;
+        ++projectChanges.current;
         registerMediaHandles(event.payload.media_handles);
         const cur = currentEditor.current;
         const incoming = event.payload.project;
@@ -1535,8 +1552,12 @@ export default function LocalEditor() {
         // 若用户停留在首页、存在未保存混音草稿、或正在拖拽，不抢焦点、不冲掉草稿，改为顶部非阻塞提示。
         const busyInteracting =
           Boolean(dragOpRef.current) || Boolean(mixDraftRef.current) || trimActiveRef.current;
-        const sameProject = incomingPath && cur.projectPath && incomingPath === cur.projectPath;
-        if (alreadyLoaded({ project: cur.project, project_path: cur.projectPath }, event.payload)) return;
+        const current = { project: cur.project, project_path: cur.projectPath };
+        const sameProject = sameEditor(current, event.payload);
+        if (alreadyLoaded(current, event.payload)) {
+          if (cur.viewMode === "home") void refreshProjects();
+          return;
+        }
         if (incoming && (cur.viewMode === "home" || busyInteracting || (cur.project && !sameProject))) {
           setPendingExternalUpdate(prev => prev && alreadyLoaded(prev, event.payload) ? prev : event.payload);
           void refreshProjects();
@@ -1669,7 +1690,7 @@ export default function LocalEditor() {
     if (!project || project.source_media.length === 0) return null;
     const clip = videoClips[activeClipIndex] || videoClips[0];
     return (
-      project.source_media.find((m) => m.media_id === clip?.media_id) || project.source_media[0]
+      clip ? project.source_media.find((m) => m.media_id === clip.media_id) ?? null : project.source_media[0]
     );
   }, [project, videoClips, activeClipIndex]);
 
@@ -1678,14 +1699,10 @@ export default function LocalEditor() {
     return buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, primaryAsset.path);
   }, [bootstrap, primaryAsset]);
 
-  const posterUrl = useMemo(() => {
-    if (!bootstrap || !primaryAsset?.preview?.poster_path) return "";
-    return buildMediaUrl(
-      bootstrap.media_base_url,
-      bootstrap.media_token,
-      primaryAsset.preview.poster_path,
-    );
-  }, [bootstrap, primaryAsset]);
+  const {url: posterUrl, onError: posterError} = useMediaImage({
+    base: bootstrap?.media_base_url ?? "", token: bootstrap?.media_token ?? "",
+    path: primaryAsset?.preview?.poster_path,
+  });
 
   // 修剪期间及保存后保持同一像素/毫秒比例，只有“适配”才重新铺满视口。
   const scaleWidth = Math.max(320, tlViewportWidth) * tlZoom;
@@ -2189,18 +2206,29 @@ export default function LocalEditor() {
   const runAction = useCallback(
     async <T,>(label: string, fn: () => Promise<T>, onSuccess?: (res: T) => void) => {
       const seq = ++actionSeq.current;
+      const from = currentEditor.current;
       setBusyTask(label);
       setToast(null);
       try {
         const res = await fn();
+        const live = currentEditor.current;
+        if (from.viewMode === "studio" && live.viewMode === "home") {
+          void refreshProjects();
+          return;
+        }
+        if (from.projectPath !== live.projectPath || from.project?.project_id !== live.project?.project_id) {
+          const target = res as Partial<EditorActionResult> | null;
+          if (!target?.project || target.project_path !== live.projectPath ||
+              target.project.project_id !== live.project?.project_id) return;
+        }
         onSuccess?.(res);
       } catch (err) {
-        notifyError(formatSecurityErrorHint(publicErr(err, `${label}失败`)));
+        if (seq === actionSeq.current) notifyError(formatSecurityErrorHint(publicErr(err, `${label}失败`)));
       } finally {
         if (seq === actionSeq.current) setBusyTask(null);
       }
     },
-    [notifyError],
+    [notifyError, refreshProjects],
   );
 
   const applyResult = useCallback(
@@ -2208,8 +2236,9 @@ export default function LocalEditor() {
       const cur = currentEditor.current;
       if (cur.project && cur.projectPath === res.project_path && cur.project.project_id === res.project.project_id &&
           (cur.project.write_seq ?? 0) > (res.project.write_seq ?? 0)) return;
+      ++projectChanges.current;
       currentEditor.current = { project: res.project, projectPath: res.project_path, viewMode: "studio" };
-      setPendingExternalUpdate(prev => prev && alreadyLoaded(res, prev) ? null : prev);
+      setPendingExternalUpdate(prev => prev && sameEditor(res, prev) && !alreadyLoaded(res, prev) ? prev : null);
       registerMediaHandles(res.media_handles);
       setProject(res.project);
       setProjectPath(res.project_path);
@@ -2291,12 +2320,13 @@ export default function LocalEditor() {
       "分割片段",
       () =>
         invoke<EditorActionResult>("editor_split_clip", {
+          target: editTarget,
           clipId: clipUnderPlayhead.clip_id,
           atMs,
         }),
       (res) => applyResult(res, `已在 ${formatClock(atMs)} 分割片段`),
     );
-  }, [clipUnderPlayhead, vTrack?.locked, busyTask, playheadMs, runAction, applyResult]);
+  }, [editTarget, clipUnderPlayhead, vTrack?.locked, busyTask, playheadMs, runAction, applyResult]);
 
   const handleRemoveSelectedOverlay = useCallback(() => {
     if (!selectedOverlay || busyTask) return;
@@ -2304,13 +2334,13 @@ export default function LocalEditor() {
     const label = selectedOverlay.text;
     void runAction(
       "删除包装",
-      () => invoke<EditorActionResult>("editor_remove_overlay", { overlayId: id }),
+      () => invoke<EditorActionResult>("editor_remove_overlay", { target: editTarget, overlayId: id }),
       (res) => {
         setSelection(null);
         applyResult(res, `已删除包装「${label}」`);
       },
     );
-  }, [selectedOverlay, busyTask, runAction, applyResult]);
+  }, [editTarget, selectedOverlay, busyTask, runAction, applyResult]);
 
   const handleRemoveSelectedAudio = useCallback(() => {
     if (!selectedAudioClip || selectedAudioClip.locked || busyTask) return;
@@ -2332,7 +2362,7 @@ export default function LocalEditor() {
     undoRunning.current = true;
     void runAction(
       "撤销上一步",
-      () => invoke<EditorActionResult>("editor_undo"),
+      () => invoke<EditorActionResult>("editor_undo", { target: editTarget }),
       (res) => {
         const restored = res.project.pending_drafts.find(d => d.status === "pending" &&
           d.base_revision === res.project.revision && smartPlan(d) &&
@@ -2342,7 +2372,7 @@ export default function LocalEditor() {
         applyResult(res, restored ? "已恢复原时间轴，可重做精剪，无需再次分析" : "已撤销至 rev " + res.project.revision);
       },
     ).finally(() => { undoRunning.current = false; });
-  }, [project, busyTask, runAction, applyResult]);
+  }, [editTarget, project, busyTask, runAction, applyResult]);
 
   const selectedId = selection && "id" in selection ? selection.id : null;
   const handleSaveScorePlan = useCallback(
@@ -2518,6 +2548,7 @@ export default function LocalEditor() {
       let latest: EditorActionResult | null = null;
       for (const atMs of cuts) {
         latest = await invoke<EditorActionResult>("editor_split_clip", {
+          target: latest ? editorTarget(latest.project, latest.project_path) : editTarget,
           clipId: currentClipId,
           atMs,
         });
@@ -2526,12 +2557,12 @@ export default function LocalEditor() {
     }, (res) => {
       if (res) applyResult(res, `已完成 ${cuts.length} 处智能分割`);
     });
-  }, [smartSplitTargetClip, project, busyTask, smartSplitCandidates, smartSplitDisabled, runAction, applyResult]);
+  }, [editTarget, smartSplitTargetClip, project, busyTask, smartSplitCandidates, smartSplitDisabled, runAction, applyResult]);
 
   const liveVuLevel = useMemo(() => {
     const active = videoClips[activeClipIndex] || videoClips[0];
     if (!active) return 0;
-    const asset = project?.source_media.find((m) => m.media_id === active.media_id) || primaryAsset;
+    const asset = primaryAsset;
     const muted = auditionMode === "original"
       ? Boolean(active.muted)
       : resolveEffectiveAudioMuted(project?.audio_tracks, "a1", Boolean(active.muted || vTrack?.muted || effectiveMix.mute_original_audio));
@@ -2546,7 +2577,7 @@ export default function LocalEditor() {
       muted,
       isPlaying,
     );
-  }, [videoClips, activeClipIndex, project?.source_media, project?.audio_tracks, primaryAsset, auditionMode, vTrack, effectiveMix, playheadMs, isPlaying]);
+  }, [videoClips, activeClipIndex, project?.audio_tracks, primaryAsset, auditionMode, vTrack, effectiveMix, playheadMs, isPlaying]);
 
   const startClipReorder = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>, clip: TrackClip, fromIdx: number) => {
@@ -2914,7 +2945,7 @@ export default function LocalEditor() {
       undoRunning.current = true;
       void runAction(
         "重做上一步",
-        () => invoke<EditorActionResult>("editor_redo"),
+        () => invoke<EditorActionResult>("editor_redo", { target: editTarget }),
         (res) => {
           setRedoPolishId(null);
           pendingSeek.current = playheadMsRef.current;
@@ -2926,7 +2957,7 @@ export default function LocalEditor() {
     if (redoPolish) {
       applyPolish(redoPolish);
     }
-  }, [project, busyTask, redoPolish, applyPolish, runAction, applyResult]);
+  }, [editTarget, project, busyTask, redoPolish, applyPolish, runAction, applyResult]);
   const clipBounds = useMemo(() => new Map(videoClips.map((c, i) => {
     const prev = videoClips[i - 1];
     return [c.clip_id, {
@@ -3278,10 +3309,15 @@ export default function LocalEditor() {
     notifyOk,
   ]);
 
-  async function handleOpenProjectPath(path: string) {
+  const openingProject = useRef(false);
+  async function handleOpenProjectPath(item: ProjectSummary) {
+    if (busyTask || openingProject.current) return;
+    openingProject.current = true;
     await runAction(
       "加载工程",
-      () => invoke<EditorActionResult>("editor_open_project", { projectPath: path }),
+      () => invoke<EditorActionResult>("editor_open_project", {
+        projectPath: item.project_path, expectedSnapshot: item.snapshot_id,
+      }),
       (res) => {
         setPlayheadMs(0);
         setSelection(null);
@@ -3290,7 +3326,21 @@ export default function LocalEditor() {
         setLightAudioInfo(null);
         applyResult(res, `已打开工程「${res.project.name}」`);
       },
-    );
+    ).finally(() => {
+      openingProject.current = false;
+      if (currentEditor.current.viewMode === "home") void refreshProjects();
+    });
+  }
+
+  async function resumeStudio() {
+    if (!project || !projectPath || busyTask || openingProject.current) return;
+    openingProject.current = true;
+    await runAction("继续编辑", () => invoke<EditorActionResult>("editor_resume_project", {
+      projectId: project.project_id, projectPath,
+    }), res => applyResult(res, `继续编辑「${res.project.name}」`)).finally(() => {
+      openingProject.current = false;
+      if (currentEditor.current.viewMode === "home") void refreshProjects();
+    });
   }
 
   async function runAutoClean(opened: ProjectFile) {
@@ -3331,6 +3381,7 @@ export default function LocalEditor() {
     videoRef.current?.pause();
     setIsPlaying(false);
     syncAudioPool(playheadMsRef.current, false);
+    currentEditor.current = { ...currentEditor.current, viewMode: "home" };
     setViewMode("home");
     void refreshProjects();
   }
@@ -3382,7 +3433,7 @@ export default function LocalEditor() {
         if (picked.length === 0) return;
         void runAction(
           "追加片段",
-          () => invoke<EditorActionResult>("editor_append_videos", { videoPaths: picked }),
+          () => invoke<EditorActionResult>("editor_append_videos", { target: editTarget, videoPaths: picked }),
           (res) => {
             const totalClips =
               res.project.tracks.find((t) => t.kind === "video")?.clips.length ?? 0;
@@ -3452,7 +3503,7 @@ export default function LocalEditor() {
           .filter(Boolean);
         void runAction(
           "导入字幕",
-          () => invoke<EditorActionResult>("editor_import_srt", { srtPath: picked, glossaryTerms }),
+          () => invoke<EditorActionResult>("editor_import_srt", { target: editTarget, srtPath: picked, glossaryTerms }),
           (res) => {
             const typos = Number(res.data.typo_candidates || 0);
             applyResult(
@@ -3482,7 +3533,7 @@ export default function LocalEditor() {
   function savePackaging(packaging: Packaging, platformSafeZone: string) {
     void runAction(
       "应用工程样式",
-      () => invoke<EditorActionResult>("editor_set_packaging", { packaging, platformSafeZone }),
+      () => invoke<EditorActionResult>("editor_set_packaging", { target: editTarget, packaging, platformSafeZone }),
       (res) => applyResult(res, "已更新工程主题与字幕样式"),
     );
   }
@@ -3499,6 +3550,7 @@ export default function LocalEditor() {
       "套用样式库主题",
       async () => {
         const res = await invoke<EditorActionResult>("editor_set_packaging", {
+          target: editTarget,
           packaging: nextPackaging,
           platformSafeZone: safeZone,
         });
@@ -3511,6 +3563,7 @@ export default function LocalEditor() {
         }
         const before = new Set(res.project.overlays.map((o) => o.overlay_id));
         const withCard = await invoke<EditorActionResult>("editor_upsert_overlay", {
+          target: editorTarget(res.project, res.project_path),
           item: { ...insertItem, overlay_id: "", start_ms: startMs, end_ms: endMs },
         });
         const added = withCard.project.overlays.find((o) => !before.has(o.overlay_id));
@@ -3563,7 +3616,7 @@ export default function LocalEditor() {
     const before = new Set(project?.overlays.map((o) => o.overlay_id));
     void runAction(
       "保存包装",
-      () => invoke<EditorActionResult>("editor_upsert_overlay", { item }),
+      () => invoke<EditorActionResult>("editor_upsert_overlay", { target: editTarget, item }),
       (res) => {
         const added = res.project.overlays.find((o) => !before.has(o.overlay_id));
         applyResult(res, (added ? "已添加" : "已更新") + "包装「" + item.text + "」");
@@ -3584,7 +3637,7 @@ export default function LocalEditor() {
     }
     await runAction(
       "保存字幕",
-      () => invoke<EditorActionResult>("editor_replace_subtitle", { cueId, newText: trimmed, role: role ?? null }),
+      () => invoke<EditorActionResult>("editor_replace_subtitle", { target: editTarget, cueId, newText: trimmed, role: role ?? null }),
       (res) => applyResult(res, `已更新字幕「${trimmed}」`),
     );
   }
@@ -4295,12 +4348,13 @@ export default function LocalEditor() {
           projects={projects}
           recentVideos={bootstrap?.recent_videos || []}
           activeProjectPath={projectPath}
+          activeProjectId={project?.project_id}
           activeProjectName={project?.name}
           onRefreshProjects={refreshProjects}
           onStartCreation={() => void handlePickVideo()}
           onStartWithStyle={startWithStyle}
           onAutoCleanCreation={() => void handleAutoCleanCreation()}
-          onResumeStudio={() => setViewMode("studio")}
+          onResumeStudio={() => void resumeStudio()}
           onOpenProjectPath={(p) => void handleOpenProjectPath(p)}
           onOpenProjectPicker={() => void handlePickProject()}
           onOpenArchiveVideo={(p) => void handleOpenVideoPath(p)}
@@ -4323,7 +4377,6 @@ export default function LocalEditor() {
           }}
           deepLinkTarget={deepLinkTarget}
           deepLinkOpenSeq={deepLinkOpenSeq}
-          onProjectsUpdated={setProjects}
           onNotifyOk={notifyOk}
           onNotifyError={notifyError}
         /></Suspense>
@@ -4569,7 +4622,7 @@ export default function LocalEditor() {
                     setExportMenuOpen(false);
                     void runAction(
                       "导出成片 MP4",
-                      () => invoke<EditorActionResult>("editor_render_mp4", { outputPath: null, targetLufs }),
+                      () => invoke<EditorActionResult>("editor_render_mp4", { target: editTarget, outputPath: null, targetLufs }),
                       (res) => {
                         if (res.project_path === projectPath && res.project.project_id === project?.project_id &&
                           res.project.revision === project?.revision && res.project.last_render?.output_path) {
@@ -4594,6 +4647,7 @@ export default function LocalEditor() {
                       `${postFinishConfig.targetFps} fps 切点隔离精修导出`,
                       () =>
                         invoke<EditorActionResult>("editor_post_finish", {
+                          target: editTarget,
                           outputPath: null,
                           targetFps: postFinishConfig.targetFps,
                           denoiseStrength: postFinishConfig.denoiseStrength,
@@ -4717,15 +4771,22 @@ export default function LocalEditor() {
         pendingRevision={pendingExternalUpdate?.project?.revision ?? null}
         selectedVersionId={selectedLiveVersionId}
         onSelectVersion={(entry) => {
+          const latest = versionReads.current.begin();
           setSelectedLiveVersionId(entry.version_id);
+          setLiveVersionPreview(null);
           if (entry.preview_path) {
             const p = entry.preview_path;
             void invoke<string | null>("editor_register_media_handle", { path: p })
               .then((handle) => {
-                if (handle) registerMediaHandles({ [p]: handle });
+                if (!latest()) return;
+                if (!handle) {
+                  notifyError("版本预览文件不可用，请检查文件位置");
+                  return;
+                }
+                registerMediaHandles({ [p]: handle });
                 setLiveVersionPreview({ entry, path: p });
               })
-              .catch(() => notifyError("无法注册版本预览媒体句柄"));
+              .catch(() => { if (latest()) notifyError("无法注册版本预览媒体句柄"); });
           } else {
             notifyOk(`已切换到版本摘要：${entry.label} · rev ${entry.revision}`);
           }
@@ -4736,14 +4797,22 @@ export default function LocalEditor() {
             setPendingExternalUpdate(null);
             return;
           }
-          registerMediaHandles(pendingExternalUpdate.media_handles);
-          if (pendingExternalUpdate.project) {
-            setProject(pendingExternalUpdate.project);
-            setProjectPath(pendingExternalUpdate.project_path);
-            setTargetLufs(pendingExternalUpdate.project.target_lufs);
-            setViewMode("studio");
+          if (pendingExternalUpdate.project && pendingExternalUpdate.project_path) {
+            const projectPath = pendingExternalUpdate.project_path;
+            const projectId = pendingExternalUpdate.project.project_id;
+            void runAction("载入工程更新", () => invoke<EditorActionResult>("editor_resume_project", {
+              projectId, projectPath,
+            }), res => {
+              if (!sameEditor(res, {project, project_path: currentEditor.current.projectPath})) {
+                setSelection(null);
+                setPlayheadMs(0);
+                setLoopRange(null);
+                setLoopEnabled(false);
+                setLightAudioInfo(null);
+              }
+              applyResult(res, "已核对并载入最新工程");
+            });
           }
-          setPendingExternalUpdate(null);
         }}
         onDismissPendingUpdate={() => setPendingExternalUpdate(null)}
         onClearStaleJob={() => {
@@ -4887,33 +4956,21 @@ export default function LocalEditor() {
                     currentId={selection?.kind === "clip" ? selection.id : videoClips[activeClipIndex]?.clip_id}
                     select={selectClip} busy={!!busyTask} append={handleAppendVideos} />
                 )}
-                {bootstrap && bootstrap.recent_projects.length > 0 && (
+                {projects.length > 0 && (
                   <details className="hm-media-fold">
-                    <summary>最近工程 <span>{bootstrap.recent_projects.length}</span></summary>
+                    <summary>最近工程 <span>{Math.min(projects.length, 10)}</span></summary>
                     <ul className="hm-compact-list">
-                      {bootstrap.recent_projects.map((item) => (
-                        <li key={item.path}>
+                      {projects.slice(0, 10).map((item) => (
+                        <li key={item.project_path}>
                           <button
                             type="button"
-                            className={`hm-list-row ${projectPath === item.path ? "is-active" : ""}`}
-                            onClick={() =>
-                              void runAction(
-                                "加载工程",
-                                () =>
-                                  invoke<EditorActionResult>("editor_open_project", {
-                                    projectPath: item.path,
-                                  }),
-                                (res) => {
-                                  setPlayheadMs(0);
-                                  setSelection(null);
-                                  applyResult(res, `已切换至「${res.project.name}」`);
-                                },
-                              )
-                            }
+                            className={`hm-list-row ${projectPath === item.project_path && project?.project_id === item.project_id ? "is-active" : ""}`}
+                            disabled={Boolean(busyTask)}
+                            onClick={() => void handleOpenProjectPath(item)}
                           >
                             <span className="hm-ellipsis">{item.name}</span>
                             <span className="hm-meta-chip">
-                              {projectPath === item.path ? "当前" : "打开"}
+                              {projectPath === item.project_path && project?.project_id === item.project_id ? "当前" : "打开"}
                             </span>
                           </button>
                         </li>
@@ -5830,7 +5887,7 @@ export default function LocalEditor() {
                     onClick={() =>
                       void runAction(
                         "9 宫格抽帧",
-                        () => invoke<EditorActionResult>("editor_extract_frames", { maxFrames: 16 }),
+                        () => invoke<EditorActionResult>("editor_extract_frames", { target: editTarget, maxFrames: 16 }),
                         (res) =>
                           applyResult(
                             res,
@@ -5846,26 +5903,8 @@ export default function LocalEditor() {
                     <div className="hm-sheet-gallery">
                       {project.last_contact_sheets.map((sheet, idx) => (
                         <div key={sheet.sheet_path} className="hm-sheet-item">
-                          <img
-                            src={buildMediaUrl(
-                              bootstrap.media_base_url,
-                              bootstrap.media_token,
-                              sheet.sheet_path,
-                            )}
-                            alt={`9宫格接触表 ${idx + 1}`}
-                            onClick={() =>
-                              void invoke("editor_reveal_path", { path: sheet.sheet_path })
-                            }
-                          />
-                          <button
-                            type="button"
-                            className="hm-link-btn"
-                            onClick={() =>
-                              void invoke("editor_reveal_path", { path: sheet.sheet_path })
-                            }
-                          >
-                            打开接触表 {idx + 1}
-                          </button>
+                          <ContactSheetImage number={idx + 1} base={bootstrap.media_base_url}
+                            token={bootstrap.media_token} path={sheet.sheet_path} />
                         </div>
                       ))}
                     </div>
@@ -5969,6 +6008,7 @@ export default function LocalEditor() {
                       "30 fps 切点隔离精修导出",
                       () =>
                         invoke<EditorActionResult>("editor_post_finish", {
+                          target: editTarget,
                           outputPath: null,
                           targetFps: cfg.targetFps,
                           denoiseStrength: cfg.denoiseStrength,
@@ -6189,7 +6229,7 @@ export default function LocalEditor() {
             </div>
           </div>
           <div className="hm-monitor-viewport">
-            {posterUrl && <div className="hs-ambient" aria-hidden="true"><img src={posterUrl} alt="" /></div>}
+            {posterUrl && <div className="hs-ambient" aria-hidden="true"><img key={posterUrl} src={posterUrl} alt="" onError={posterError} /></div>}
             {project && primaryMediaUrl ? (
               <div className="hm-video-stage hs-film"
                 style={{ "--ratio": project.width / project.height } as CSSProperties}
@@ -6197,7 +6237,7 @@ export default function LocalEditor() {
                   if (e.target === videoRef.current) setPreviewExpanded((v) => !v);
                 }}
               >
-                {/* 只准备下一处需要换源或跳转的入点。切换时复用同一个已解码的 video 节点。 */}
+                {/* 封面取自片中，只用于背景。监视器始终显示实际视频帧，换镜复用已预载节点。 */}
                 {[0, 1].map((slot) => {
                   const active = slot === run?.slot;
                   const first = active ? run?.first : standbyClip;
@@ -6208,7 +6248,6 @@ export default function LocalEditor() {
                       key={slot}
                       ref={active ? videoRef : standbyRef}
                       src={url}
-                      poster={active && !isPlaying ? posterUrl || undefined : undefined}
                       playsInline
                       preload="auto"
                       muted={!active}
@@ -6967,6 +7006,7 @@ export default function LocalEditor() {
                           "切换片段锁",
                           () =>
                             invoke<EditorActionResult>("editor_toggle_clip_lock", {
+                              target: editTarget,
                               clipId: selectedClip.clip_id,
                               locked: !selectedClip.locked,
                             }),
@@ -7260,6 +7300,7 @@ export default function LocalEditor() {
                   "切换轨道锁",
                   () =>
                     invoke<EditorActionResult>("editor_toggle_track_lock", {
+                      target: editTarget,
                       trackId: vTrack.track_id,
                       locked: !vTrack.locked,
                     }),
@@ -7662,16 +7703,7 @@ export default function LocalEditor() {
                   const widthPx = totalDurationMs
                     ? (effDurationMs / totalDurationMs) * trackCanvasWidth
                     : trackCanvasWidth;
-                  const asset =
-                    project?.source_media.find((m) => m.media_id === clip.media_id) || primaryAsset;
-                  const spriteUrl =
-                    bootstrap && asset?.preview?.filmstrip_path
-                      ? buildMediaUrl(
-                          bootstrap.media_base_url,
-                          bootstrap.media_token,
-                          asset.preview.filmstrip_path,
-                        )
-                      : "";
+                  const asset = project?.source_media.find((m) => m.media_id === clip.media_id);
                   const canTrim = !clip.locked && !vTrack?.locked && (!busyTask || isTrimming);
 
                   return (
@@ -7699,9 +7731,11 @@ export default function LocalEditor() {
                         selectClip(clip);
                       }}
                     >
-                      {spriteUrl && asset && asset.preview && (
+                      {bootstrap && asset?.preview && (
                         <ClipFilmstripCanvas
-                          spriteUrl={spriteUrl}
+                          bootstrap={bootstrap}
+                          spritePath={asset.preview.filmstrip_path}
+                          posterPath={asset.preview.poster_path}
                           frameCount={asset.preview.filmstrip_frames || 16}
                           assetDurationMs={asset.duration_ms}
                           sourceInMs={effSourceInMs}
@@ -7726,6 +7760,7 @@ export default function LocalEditor() {
                               "切换片段锁",
                               () =>
                                 invoke<EditorActionResult>("editor_toggle_clip_lock", {
+                                  target: editTarget,
                                   clipId: clip.clip_id,
                                   locked: !clip.locked,
                                 }),
@@ -7819,7 +7854,7 @@ export default function LocalEditor() {
                     ? (clip.duration_ms / totalDurationMs) * trackCanvasWidth
                     : trackCanvasWidth;
                   const asset =
-                    project?.source_media.find((m) => m.media_id === clip.media_id) || primaryAsset;
+                    project?.source_media.find((m) => m.media_id === clip.media_id);
                   const peaks = asset?.preview?.waveform_peaks || [];
 
                   return (
@@ -8231,7 +8266,7 @@ export default function LocalEditor() {
                 onSelect: () => {
                   void runAction(
                     "切换片段锁",
-                    () => invoke<EditorActionResult>("editor_toggle_clip_lock", { clipId: vc.clip_id, locked: !vc.locked }),
+                    () => invoke<EditorActionResult>("editor_toggle_clip_lock", { target: editTarget, clipId: vc.clip_id, locked: !vc.locked }),
                     (res) => applyResult(res, vc.locked ? "已解锁片段" : "已锁定片段"),
                   );
                 },

@@ -118,6 +118,31 @@ pub struct EditorRuntimeState {
     pub project: Option<ProjectFile>,
 }
 
+// 不能仅用路径区分活动工程：同一位置可能已经换成另一份工程。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveKey(Option<PathBuf>, Option<(String, u64, Option<String>)>);
+
+impl ActiveKey {
+    pub(crate) fn from_parts(path: Option<&Path>, file: Option<&ProjectFile>) -> Self {
+        Self(
+            path.map(Path::to_path_buf),
+            file.map(|p| {
+                (
+                    p.project_id.clone(),
+                    p.write_seq.get(),
+                    p.write_seq.digest(),
+                )
+            }),
+        )
+    }
+}
+
+impl EditorRuntimeState {
+    pub(crate) fn active_key(&self) -> ActiveKey {
+        ActiveKey::from_parts(self.project_path.as_deref(), self.project.as_ref())
+    }
+}
+
 const MAX_MEDIA_HANDLES: usize = 4096;
 
 #[derive(Default)]
@@ -273,19 +298,54 @@ impl LocalServerHandle {
         }
     }
 
-    pub(crate) fn publish_render_status(&self, path: &Path, project: &ProjectFile, receipt: &super::delivery::DeliveryReceipt) {
-        let verified=super::delivery::inspect_at(project,path);
-        let (phase, audit_status) = super::delivery::live_state(verified["status"].as_str().unwrap_or("pending"));
-        let result = live::publish_live_version(path, &project.project_id, LiveVersionEntry {
-            version_id: receipt.artifact_id.clone(),
-            label: "最新导出".into(),
-            revision: project.revision,
-            kind: receipt.kind.clone(),
-            created_at: now_iso(),
-            preview_path: Some(receipt.output_path.clone()),
-        }, phase, audit_status, None, false);
+    pub(crate) fn publish_render_status(
+        &self,
+        path: &Path,
+        project: &ProjectFile,
+        receipt: &super::delivery::DeliveryReceipt,
+    ) {
+        let verified = super::delivery::inspect_at(project, path);
+        // 复核可能读完整部成片。写回前再核实工程和回执，防止旧导出覆盖后续返修状态。
+        if project.last_delivery.as_ref() != Some(receipt) || !path.is_file() {
+            return;
+        }
+        let Ok(lock) = super::workspace::lock(&super::workspace::root(path).join("write.lock"))
+        else {
+            return;
+        };
+        if super::workspace::check_base(path, project).is_err() {
+            return;
+        }
+        let (phase, audit_status) =
+            super::delivery::live_state(verified["status"].as_str().unwrap_or("pending"));
+        let result = live::publish_live_version(
+            path,
+            &project.project_id,
+            LiveVersionEntry {
+                version_id: receipt.artifact_id.clone(),
+                label: "最新导出".into(),
+                revision: project.revision,
+                kind: receipt.kind.clone(),
+                created_at: now_iso(),
+                preview_path: Some(receipt.output_path.clone()),
+            },
+            phase,
+            audit_status,
+            None,
+            false,
+        );
+        drop(lock);
         match result {
-            Ok(ptr) => self.emit_live_pointer(&ptr),
+            Ok(ptr) => {
+                let key = ActiveKey::from_parts(Some(path), Some(project));
+                if self
+                    .state
+                    .lock()
+                    .is_ok_and(|state| state.active_key() == key)
+                {
+                    self.emit_live_pointer(&ptr);
+                }
+            }
             Err(e) => eprintln!("写入成片进度失败: {}", e.message),
         }
     }
@@ -488,9 +548,29 @@ impl LocalServerHandle {
     }
 
     pub fn set_active_project(&self, project_path: PathBuf, project: ProjectFile) {
+        self.install_project(project_path, project, None);
+    }
+
+    pub(crate) fn install_project(
+        &self,
+        project_path: PathBuf,
+        project: ProjectFile,
+        previous: Option<&ActiveKey>,
+    ) -> bool {
         {
             let mut guard = self.state.lock().unwrap();
-            if guard.project_path.as_ref()!=Some(&project_path)||guard.project.as_ref().is_none_or(|p|p.project_id!=project.project_id){super::review::revoke_all();self.recent.lock().unwrap().clear();}
+            if previous.is_some_and(|key| key != &guard.active_key()) {
+                return false;
+            }
+            if guard.project_path.as_ref() != Some(&project_path)
+                || guard
+                    .project
+                    .as_ref()
+                    .is_none_or(|p| p.project_id != project.project_id)
+            {
+                super::review::revoke_all();
+                self.recent.lock().unwrap().clear();
+            }
             guard.project_path = Some(project_path.clone());
             guard.project = Some(project.clone());
         }
@@ -501,6 +581,7 @@ impl LocalServerHandle {
                 self.emit_live_pointer(&ptr);
             }
         }
+        true
     }
 
     pub fn snapshot(&self) -> (Option<PathBuf>, Option<ProjectFile>) {
@@ -522,15 +603,23 @@ impl LocalServerHandle {
     }
 
     pub fn clear_active_project(&self) {
-        self.recent.lock().unwrap().clear();
-        super::review::revoke_all();
+        self.clear_if_current(None);
+    }
+
+    pub(crate) fn clear_if_current(&self, expected: Option<&ActiveKey>) -> bool {
         {
             let mut guard = self.state.lock().unwrap();
+            if expected.is_some_and(|key| key != &guard.active_key()) {
+                return false;
+            }
+            self.recent.lock().unwrap().clear();
+            super::review::revoke_all();
             guard.project_path = None;
             guard.project = None;
         }
         self.sync_session_file_if_enabled();
         (self.on_change)(None, None);
+        true
     }
 
     pub fn stop(&self) {
@@ -1774,8 +1863,8 @@ pub(super) fn dispatch_live_rpc(
                 .project_path
                 .as_ref()
                 .is_some_and(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == c_tgt);
-            if matches_active {
-                guard.project = Some(load_project(&target_path)?);
+            if matches_active && guard.project.as_ref().is_some_and(|p|p.project_id == summary.project_id) {
+                guard.project = Some(super::projects::load_selection(&target_path,Some(&summary.snapshot_id))?);
             }
         }
         server.notify_change();
@@ -1805,22 +1894,20 @@ pub(super) fn dispatch_live_rpc(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| EditorError::invalid_input("缺少 project_path"))?;
         let target_path = PathBuf::from(proj_raw);
-        let matches_active = {
+        let active_key = {
             let guard = server.state.lock().unwrap();
-            guard.project_path.as_ref().is_some_and(|active_path| {
-                let c_act = fs::canonicalize(active_path).unwrap_or_else(|_| active_path.clone());
+            guard.project_path.as_ref().filter(|active_path| {
+                let c_act = fs::canonicalize(active_path).unwrap_or_else(|_| active_path.to_path_buf());
                 let c_tgt = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
                 c_act == c_tgt
-            })
+            }).map(|_|guard.active_key())
         };
         let purge_cloud = params["delete_cloud_cache"].as_bool().unwrap_or(false);
-        if matches_active {
+        if active_key.is_some() {
             server.notify_before_cache_cleanup();
         }
         let deleted = super::storage::delete_project_with_options(&target_path, purge_cloud)?;
-        if matches_active {
-            server.clear_active_project();
-        } else {
+        if !active_key.as_ref().is_some_and(|key|server.clear_if_current(Some(key))) {
             server.notify_change();
         }
         return serde_json::to_value(deleted)
@@ -1895,13 +1982,17 @@ pub(super) fn dispatch_live_rpc(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| EditorError::invalid_input("缺少 project_path"))?;
         let target_path = PathBuf::from(proj_raw);
-        let mut proj = load_project(&target_path)?;
+        let previous = server.state.lock().unwrap().active_key();
+        let mut proj = super::projects::load_selection(&target_path, params["expected_snapshot"].as_str())?;
         if let Ok(tools) = resolve_ffmpeg_tools() {
             if proj.schema_version==super::model::SCHEMA_VERSION && ensure_preview_assets(&tools, &mut proj, &project_work_dir(&target_path)) {
                 save_project_atomic(&target_path, &proj)?;
             }
         }
-        server.set_active_project(target_path.clone(), proj.clone());
+        super::workspace::check_base(&target_path,&proj)?;
+        if !server.install_project(target_path.clone(), proj.clone(), Some(&previous)) {
+            return Err(super::workspace::conflict());
+        }
         if params["focus"].as_bool().unwrap_or(true) {
             server.wake_editor_window();
         }
@@ -2965,6 +3056,56 @@ fn write_json_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delayed_publication_cannot_restore_an_old_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.hmproj.json");
+        let video = dir.path().join("old.mp4");
+        fs::write(&video, b"fixture").unwrap();
+        let mut p = super::super::phase_one::init(dir.path());
+        let receipt =
+            super::super::delivery::DeliveryReceipt::record(&p, "render.mp4", &video, true, None)
+                .unwrap();
+        p.last_delivery = Some(receipt.clone());
+        save_project_atomic(&path, &p).unwrap();
+        let server = start_local_server_ephemeral(Arc::new(|_, _| {})).unwrap();
+        server.set_active_project(path.clone(), p.clone());
+        server.publish_render_status(&path, &p, &receipt);
+        let file = live::live_pointer_path_for(&path);
+        assert!(file.is_file());
+        let mut next = p.clone();
+        next.revision += 1;
+        next.last_delivery = None;
+        save_project_atomic(&path, &next).unwrap();
+        server.set_active_project(path.clone(), next);
+        fs::rename(&file, dir.path().join("old-progress.json")).unwrap();
+        server.publish_render_status(&path, &p, &receipt);
+        assert!(!file.exists());
+        server.stop();
+    }
+
+    #[test]
+    fn stale_open_and_close_cannot_replace_a_later_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = super::super::phase_one::init(dir.path());
+        let server = start_local_server_ephemeral(Arc::new(|_, _| {})).unwrap();
+        let a = dir.path().join("a.json");
+        let b = dir.path().join("b.json");
+        server.set_active_project(a.clone(), p.clone());
+        let previous = server.state.lock().unwrap().active_key();
+        server.set_active_project(b.clone(), p.clone());
+        assert!(!server.install_project(a.clone(), p.clone(), Some(&previous)));
+        assert!(!server.clear_if_current(Some(&previous)));
+        assert_eq!(server.snapshot().0, Some(b.clone()));
+        let current = server.state.lock().unwrap().active_key();
+        let mut other = p.clone();
+        other.project_id = "replacement".into();
+        server.set_active_project(b.clone(), other);
+        assert!(!server.clear_if_current(Some(&current)));
+        assert_eq!(server.snapshot().1.unwrap().project_id, "replacement");
+        server.stop();
+    }
+
     #[test]
     fn phase_three_jobs_survive_timeout_eviction_switch_and_restart(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("p.json");

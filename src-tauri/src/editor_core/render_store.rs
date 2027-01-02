@@ -106,6 +106,8 @@ pub(super) fn acquire(
     let _guard = RENDER
         .lock()
         .map_err(|_| EditorError::io_error("无法读取渲染状态"))?;
+    // 首次合成尚无 receipt 时，清理器也必须保留正在编码的中间文件。
+    let _cache_lock = super::workspace::lock(&dir.join("render.lock"))?;
     let dir = folder(project, dir);
     let master = dir.join("master.mp4");
     let basis = dir.join("clock.mov");
@@ -372,6 +374,37 @@ mod tests {
         assert_eq!(key(&project,&tools,-14.).unwrap_err().code,"SOURCE_CHANGED");
         assert!(acquire(&tools,&project,dir,None).is_err());
     }
+}
+
+/// 封存后以产物自己的编码前时钟为准。缓存和编码器升级均不得改变已有版本的复检输入。
+pub(super) fn sealed_clock(
+    project: &ProjectFile,
+    path: &Path,
+    r: &super::delivery::DeliveryReceipt,
+) -> Result<Option<PathBuf>, EditorError> {
+    let Some(v) = project
+        .workspace
+        .versions
+        .iter()
+        .find(|v| v.artifact_id == r.artifact_id)
+    else {
+        return Ok(None);
+    };
+    if v.sha256 != r.sha256
+        || v.revision != project.revision
+        || !r.matches(project)
+        || v.timeline != hex::encode(timeline_key(project)?)
+        || v.sources != super::media_index::sources(project)?
+    {
+        return Err(super::workspace::conflict());
+    }
+    let (movie, clock) = super::review::movie_with_clock(path, v)?;
+    let dir = movie.parent().ok_or_else(super::workspace::conflict)?;
+    let Some(hash) = clock else { return Ok(None) };
+    if hash == r.sha256 || r.clock_digest().is_some_and(|expected| hash != expected) {
+        return Err(super::workspace::conflict());
+    }
+    Ok(Some(dir.join("clock.mov")))
 }
 
 /// 精修与普通成片即使同一 revision 也不能混用参考。缓存清理后只认同一产物的封存时钟。

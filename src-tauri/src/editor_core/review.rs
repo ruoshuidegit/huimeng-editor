@@ -74,6 +74,10 @@ pub fn version<'a>(p: &'a ProjectFile, id: &str) -> Result<&'a Version> {
         .ok_or_else(|| EditorError::not_found("未找到对应的封存版本"))
 }
 pub fn movie(path: &Path, v: &Version) -> Result<PathBuf> {
+    movie_with_clock(path, v).map(|(media, _)| media)
+}
+
+pub(super) fn movie_with_clock(path: &Path, v: &Version) -> Result<(PathBuf, Option<String>)> {
     let d = version_dir(path, &v.id)?;
     let media = d.join("movie.mp4");
     let manifest = d.join("manifest.json");
@@ -101,6 +105,7 @@ pub fn movie(path: &Path, v: &Version) -> Result<PathBuf> {
         || info["width"] != v.width
         || info["height"] != v.height
         || info["duration_ms"] != v.duration_ms
+        || (info.get("has_audio").is_some() && info["has_audio"] != json!(v.has_audio))
         || (v.fps > 0. && (info["fps"] != v.fps || info["time_jumps"] != json!(v.time_jumps)))
     {
         return Err(ws::conflict());
@@ -114,7 +119,7 @@ pub fn movie(path: &Path, v: &Version) -> Result<PathBuf> {
             return Err(ws::conflict());
         }
     }
-    Ok(media)
+    Ok((media, info["clock"].as_str().map(str::to_owned)))
 }
 pub fn copy_version(from: &Path, to: &Path, v: &Version) -> Result<()> {
     movie(from, v)?;
@@ -165,12 +170,12 @@ fn seal(path: &Path, p: &mut ProjectFile, args: &Value) -> Result<Value> {
         "decisions":p.workspace.decisions,"editorial":p.workspace.edits,"sound_style":p.workspace.sound_style,"episodes":p.workspace.episodes,"project_fps":p.fps,
         "guidance":p.workspace.guidance,"analysis":p.last_analysis,"review":p.review_notes,"render":p.last_render,
         "source_maps":p.pending_drafts.iter().filter(|d|d.status==DraftStatus::Applied).collect::<Vec<_>>(),"clock":clock,"timeline":timeline,"sources":sources,"media":p.source_media,
-        "fps":meta.fps,"width":meta.width,"height":meta.height,"duration_ms":meta.duration_ms,
+        "fps":meta.fps,"width":meta.width,"height":meta.height,"duration_ms":meta.duration_ms,"has_audio":meta.has_audio,
         "tracks":p.tracks,"overlays":p.overlays,"subtitles":p.subtitles,"audio_clips":p.audio_clips,
         "time_jumps":p.time_jump_shifts_ms(),"timing":super::post_finish::plan_cut_isolated_segments(p),
         "packaging":p.packaging,"audio_mix":p.audio_mix,"target_lufs":p.target_lufs,
         "engine":env!("CARGO_PKG_VERSION"),"encoder":tools.encoder,"ffmpeg":super::render_store::digest(&tools.ffmpeg_bin)?,
-        "score_rules":ws::hash(include_bytes!("score_rules.json")),"expect":args["expect"]});
+        "score_rules":super::scoring::SCORE_RULES_SHA256,"expect":args["expect"]});
     ws::write(&d.join("manifest.json"), &manifest)?;
     let v = Version {
         id,
@@ -318,7 +323,7 @@ pub fn crop(path: &Path, p: &ProjectFile, r: &Region) -> Result<Vec<u8>> {
             &format!("{:.6}", (pts * 1e6).floor() / 1e6),
             "-i",
         ])
-        .arg(media)
+        .arg(dunce::simplified(&media))
         .args([
             "-frames:v",
             "1",
@@ -491,7 +496,7 @@ fn dependency_key(p: &ProjectFile) -> String {
             p.fps,
             p.width,
             p.height,
-            ws::hash(include_bytes!("score_rules.json"))
+            super::scoring::SCORE_RULES_SHA256
         ])
         .to_string()
         .as_bytes(),
@@ -994,45 +999,30 @@ pub fn handle(method: &str, args: &Value, p: &mut ProjectFile, path: &Path) -> R
             }
             let label = format!("{}:{result}", v.id);
             let region = note(p, args)?.region.as_ref();
-            if result == "passed" && region.is_some() && args["comparison_id"].as_str().is_none() {
-                return Err(EditorError::invalid_input(
-                    "区域批注须先完成与原封存版的画面对照",
-                ));
-            }
-            if result == "passed" && region.is_none() && v.parent.is_some() {
-                super::joint_qc::comparison(p,path,v,args)
-                    .map_err(|_|EditorError::invalid_input("请先完成本版与上一封存版的画面和声音对照，再复核返修。"))?;
-            } else if result == "passed" && args.get("comparison_id").is_some() {
-                let id = ws::checked_id(required(args, "comparison_id")?)?;
-                let mut report: Value = ws::read(
-                    &ws::root(path)
-                        .join("comparisons")
-                        .join(format!("{id}.json")),
-                )?;
-                report
-                    .as_object_mut()
-                    .ok_or_else(ws::conflict)?
-                    .remove("comparison_id");
-                if let Some(r) = region {
-                    let baseline = version(p, &r.version_id)?;
-                    movie(path, baseline)?;
-                    if !super::regression::covers_region(&report, r) {
-                        return Err(EditorError::invalid_input("对照结果没有覆盖批注的原帧和区域，请核对预期变化范围"));
+            let baseline = region
+                .map(|r| r.version_id.as_str())
+                .or(v.parent.as_deref());
+            let proof = match (result, baseline) {
+                ("passed", Some(before)) => {
+                    let comparison_id = required(args, "comparison_id")?;
+                    let old = version(p, before)?;
+                    movie(path, old)?;
+                    let report = super::joint_qc::check_comparison_record(path, old, v, comparison_id)
+                        .map_err(|_| {
+                            EditorError::invalid_input(
+                                "请先完成指定封存版的完整画面与声音对照，再复核返修。",
+                            )
+                        })?;
+                    if region.is_some_and(|r| !super::regression::covers_region(&report, r)) {
+                        return Err(EditorError::invalid_input(
+                            "对照结果没有覆盖批注的原帧和区域，请核对预期变化范围",
+                        ));
                     }
-                    if report["before"] != r.version_id
-                        || report["frames_compared"].as_u64().unwrap_or(0) == 0
-                        || report["digests"] != json!([baseline.sha256, v.sha256])
-                    {
-                        return Err(ws::conflict());
-                    }
+                    Some(json!({"version_id":v.id,"before":before,"comparison_id":comparison_id}))
                 }
-                if report["after"] != v.id
-                    || report["status"] != "passed"
-                    || ws::digest(&report)? != id
-                {
-                    return Err(ws::conflict());
-                }
-            }
+                ("passed", None) if !args["comparison_id"].is_null() => return Err(ws::conflict()),
+                _ => None,
+            };
             let n = p
                 .review_notes
                 .iter_mut()
@@ -1050,6 +1040,13 @@ pub fn handle(method: &str, args: &Value, p: &mut ProjectFile, path: &Path) -> R
                 n.resolved_by_draft_id = None;
             }
             let note = n.clone();
+            let key = format!("review:{id}");
+            if let Some(mut proof)=proof {
+                proof["update_seq"]=json!(note.update_seq);
+                p.workspace.acceptance.insert(key,proof);
+            } else {
+                p.workspace.acceptance.remove(&key);
+            }
             if let Some(draft) = &note.resolved_by_draft_id {
                 advance_resolution(p, draft, id, prior_seq, note.update_seq);
             }

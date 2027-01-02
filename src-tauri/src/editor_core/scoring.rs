@@ -284,41 +284,50 @@ pub struct ScoreRules {
     pub music_guardrails: MusicGuardrails,
 }
 
+fn score_rule_bytes() -> zeroize::Zeroizing<Vec<u8>> {
+    use flate2::read::DeflateDecoder;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use std::io::Read;
+    use zeroize::Zeroize;
+
+    let mut key_bytes = [0u8; 32];
+    for i in 0..32 {
+        key_bytes[i] = SCORE_RULES_KEY_MASK_A[i] ^ SCORE_RULES_KEY_MASK_B[i];
+    }
+    let unbound =
+        UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("配乐规则密钥无效");
+    key_bytes.zeroize();
+    let key = LessSafeKey::new(unbound);
+
+    let mut buf = include_bytes!(concat!(env!("OUT_DIR"), "/score_rules.enc")).to_vec();
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(SCORE_RULES_NONCE),
+            Aad::from(b"hm-score-rules-v1"),
+            &mut buf,
+        )
+        .expect("内置配乐规则校验失败");
+
+    let mut json_bytes = Vec::new();
+    DeflateDecoder::new(&*plain)
+        .read_to_end(&mut json_bytes)
+        .expect("内置配乐规则解压失败");
+    buf.zeroize();
+
+    zeroize::Zeroizing::new(json_bytes)
+}
+
+// 0.5.7 的 content-v2 回执按规则原始字节计算。改用十六进制摘要会使旧回执全部过期。
+pub(super) fn update_delivery_rules(hash: &mut sha2::Sha256) {
+    use sha2::Digest;
+    hash.update(score_rule_bytes().as_slice());
+}
+
 pub fn score_rules() -> &'static ScoreRules {
     static RULES: OnceLock<ScoreRules> = OnceLock::new();
     RULES.get_or_init(|| {
-        use flate2::read::DeflateDecoder;
-        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-        use std::io::Read;
-        use zeroize::Zeroize;
-
-        let mut key_bytes = [0u8; 32];
-        for i in 0..32 {
-            key_bytes[i] = SCORE_RULES_KEY_MASK_A[i] ^ SCORE_RULES_KEY_MASK_B[i];
-        }
-        let unbound =
-            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("配乐规则密钥无效");
-        key_bytes.zeroize();
-        let key = LessSafeKey::new(unbound);
-
-        let mut buf = include_bytes!(concat!(env!("OUT_DIR"), "/score_rules.enc")).to_vec();
-        let plain = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(SCORE_RULES_NONCE),
-                Aad::from(b"hm-score-rules-v1"),
-                &mut buf,
-            )
-            .expect("内置配乐规则校验失败");
-
-        let mut json_bytes = Vec::new();
-        DeflateDecoder::new(&*plain)
-            .read_to_end(&mut json_bytes)
-            .expect("内置配乐规则解压失败");
-        buf.zeroize();
-
         let parsed: ScoreRules =
-            serde_json::from_slice(&json_bytes).expect("内置配乐规则解析失败");
-        json_bytes.zeroize();
+            serde_json::from_slice(&score_rule_bytes()).expect("内置配乐规则解析失败");
         assert_eq!(parsed.schema_version, 1, "score_rules schema_version 不匹配");
         parsed
     })
@@ -6848,6 +6857,10 @@ mod tests {
 
     #[test]
     fn score_rules_enc_decrypts_and_matches_profiles() {
+        use sha2::{Digest, Sha256};
+        let mut hash=Sha256::new();
+        update_delivery_rules(&mut hash);
+        assert_eq!(hex::encode(hash.finalize()), SCORE_RULES_SHA256);
         let rules = score_rules();
         assert_eq!(rules.schema_version, 1);
         assert_eq!(rules.profiles.len(), scoring_profiles().len());

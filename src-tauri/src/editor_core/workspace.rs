@@ -35,7 +35,7 @@ impl WriteSeq {
     pub fn bind(&self, raw: &str) {
         self.0.lock().unwrap().1 = Some(hash(raw.as_bytes()));
     }
-    fn digest(&self) -> Option<String> {
+    pub(crate) fn digest(&self) -> Option<String> {
         self.0.lock().unwrap().1.clone()
     }
 }
@@ -192,7 +192,7 @@ pub fn checked_id(s: &str) -> Result<&str, EditorError> {
     }
     Ok(s)
 }
-pub fn lock(path: &Path) -> Result<fs::File, EditorError> {
+fn lock_file(path: &Path) -> Result<fs::File, EditorError> {
     dir(path.parent().unwrap_or(Path::new(".")))?;
     if path.is_symlink() {
         return Err(EditorError::invalid_input("锁文件不能是符号链接"));
@@ -204,9 +204,22 @@ pub fn lock(path: &Path) -> Result<fs::File, EditorError> {
         .write(true)
         .open(path)
         .map_err(io_error)?;
+    Ok(f)
+}
+
+pub fn lock(path: &Path) -> Result<fs::File, EditorError> {
+    let f = lock_file(path)?;
     f.lock().map_err(io_error)?;
     Ok(f)
 }
+
+// 清理只尝试获取一次，不能等渲染结束后继续使用先前的缓存清单。
+pub(super) fn try_cache_lock(dir: &Path) -> Result<fs::File, EditorError> {
+    let f = lock_file(&dir.join("render.lock"))?;
+    f.try_lock().map_err(|_| EditorError::io_error("工程正在合成或清理，请稍后重试"))?;
+    Ok(f)
+}
+
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<(), EditorError> {
     let parent = path
         .parent()
@@ -293,7 +306,7 @@ pub fn stage(target: &Path) -> Result<(PathBuf, PathBuf), EditorError> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(io_error)?;
-    let parent = parent.canonicalize().map_err(io_error)?;
+    let parent = dunce::canonicalize(parent).map_err(io_error)?;
     let name = target
         .file_name()
         .ok_or_else(|| EditorError::invalid_input("缺少导出文件名"))?;
@@ -370,11 +383,8 @@ pub(super) fn enqueue_directory(
     target: &Path,
 ) -> Result<(), EditorError> {
     let sha256 = directory_digest(staged)?;
-    let staged = staged.canonicalize().map_err(io_error)?;
-    let target = target
-        .parent()
-        .ok_or_else(conflict)?
-        .canonicalize()
+    let staged = dunce::canonicalize(staged).map_err(io_error)?;
+    let target = dunce::canonicalize(target.parent().ok_or_else(conflict)?)
         .map_err(io_error)?
         .join(target.file_name().ok_or_else(conflict)?);
     p.staged.0.lock().unwrap().push(Output {
@@ -427,7 +437,9 @@ fn publish(j: &Output) -> Result<(), EditorError> {
         if super::delivery::fingerprint(&j.staged)? != j.sha256 {
             return Err(conflict());
         }
-        fs::File::open(&j.staged)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&j.staged)
             .and_then(|f| f.sync_all())
             .map_err(io_error)?;
         fs::hard_link(&j.staged, &j.target).map_err(io_error)?;
@@ -486,14 +498,15 @@ fn finish(path: &Path, j: &mut Journal, record: &Path) -> Result<(), EditorError
     checked_id(&j.id)?;
     if current.as_deref() != Some(&j.next_hash) {
         if let Some(r) = &p.last_delivery {
+            let output_target = dunce::simplified(Path::new(&r.output_path));
             if j.outputs
                 .iter()
-                .any(|v| v.target == Path::new(&r.output_path))
+                .any(|v| dunce::simplified(&v.target) == output_target)
                 && (!r.inputs_match(&p)
                     || !j
                         .outputs
                         .iter()
-                        .any(|v| v.target == Path::new(&r.output_path) && v.sha256 == r.sha256))
+                        .any(|v| dunce::simplified(&v.target) == output_target && v.sha256 == r.sha256))
             {
                 return Err(conflict());
             }
@@ -614,9 +627,10 @@ pub fn commit(path: &Path, p: &ProjectFile) -> Result<(), EditorError> {
     } else {
         check_outputs(p,&outputs,false)?;
         if let Some(r) = &p.last_delivery {
+            let output_target = dunce::simplified(Path::new(&r.output_path));
             if outputs
                 .iter()
-                .any(|v| v.target == Path::new(&r.output_path))
+                .any(|v| dunce::simplified(&v.target) == output_target)
                 && !r.inputs_match(p)
             {
                 return Err(conflict());

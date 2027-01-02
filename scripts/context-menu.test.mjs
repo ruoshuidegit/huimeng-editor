@@ -3,9 +3,23 @@ import assert from "node:assert/strict";
 import {
   clampContextMenuPosition,
   computeDeleteFreedBytes,
+  currentMenuProject,
   getRevealInFolderLabel,
   shouldAllowNativeContextMenu,
 } from "../src/contextMenuModel.ts";
+
+import { formatBytes } from "../src/editorTools.ts";
+
+test("刷新时菜单使用当前缓存量，移动或同路径换工程后不沿用旧操作", () => {
+  const opened = { project_id: "a", project_path: "/projects/一", cache_bytes: 0 };
+  const updated = { ...opened, cache_bytes: 18 * 1024 };
+  const moved = { ...updated, project_path: "/projects/二" };
+  const replacement = { ...updated, project_id: "b" };
+  assert.equal(formatBytes(opened.cache_bytes), "0 B");
+  assert.equal(formatBytes(currentMenuProject([replacement, moved, updated], opened).cache_bytes), "18 KB");
+  assert.equal(currentMenuProject([replacement, moved], opened), undefined);
+  assert.equal(currentMenuProject([], opened), undefined);
+});
 
 function el(tagName, attrs = {}, parentElement = null) {
   return {

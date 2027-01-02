@@ -690,11 +690,16 @@ fn media_field(k: &str) -> bool {
 }
 /// 换机后只重定位随片媒体，不在其他目录按文件名猜测。
 pub fn rebase_copy(path: &Path, p: ProjectFile) -> Result<ProjectFile> {
-    fn visit(data: &mut Value, home: &Path) -> Result<()> {
+    fn visit(
+        data: &mut Value,
+        home: &Path,
+        portable: bool,
+        verified: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
         match data {
             Value::Array(a) => {
                 for v in a {
-                    visit(v, home)?;
+                    visit(v, home, portable, verified)?;
                 }
             }
             Value::Object(o) => {
@@ -716,12 +721,27 @@ pub fn rebase_copy(path: &Path, p: ProjectFile) -> Result<ProjectFile> {
                             continue;
                         }
                         let file = home.join("Media").join(name);
+                        if !portable
+                            && (!file.is_file() || dunce::simplified(Path::new(val)) == file)
+                        {
+                            continue;
+                        }
                         if file.is_symlink() || home.join("Media").is_symlink() {
                             return Err(ws::conflict());
                         }
+                        // 普通副本只重连随目录移动、由复制器按完整摘要命名的文件。
+                        // 不接管外部原片，不把同名替换当成已验证的随片媒体。
+                        if !portable && !verified.contains(&file) {
+                            if !super::delivery::fingerprint(&file)
+                                .is_ok_and(|digest| digest == sha)
+                            {
+                                continue;
+                            }
+                            verified.insert(file.clone());
+                        }
                         *v = json!(file);
                     } else {
-                        visit(v, home)?;
+                        visit(v, home, portable, verified)?;
                     }
                 }
             }
@@ -729,15 +749,46 @@ pub fn rebase_copy(path: &Path, p: ProjectFile) -> Result<ProjectFile> {
         }
         Ok(())
     }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !p.workspace.portable && !parent.join("Media").is_dir() {
+        return Ok(p);
+    }
     let mut raw = json!(p);
-    visit(
-        &mut raw,
-        path.parent()
-            .unwrap_or(Path::new("."))
-            .canonicalize()
-            .map_err(ws::io_error)?
-            .as_path(),
-    )?;
+    let mut verified = BTreeSet::new();
+    if p.workspace.portable {
+        // 随片副本沿用写出时的规范路径格式，避免 Windows 重开后工程摘要改变。
+        visit(
+            &mut raw,
+            &parent.canonicalize().map_err(ws::io_error)?,
+            true,
+            &mut verified,
+        )?;
+    } else {
+        let home = dunce::canonicalize(parent).map_err(ws::io_error)?;
+        // 普通工程只重定位剪辑素材，保留历史签收、封存与交接文件的原始路径。
+        for key in [
+            "source_media",
+            "audio_clips",
+            "ending_preset",
+            "cloud_characters",
+            "score_plan",
+            "undo_stack",
+            "redo_stack",
+        ] {
+            if let Some(value) = raw.get_mut(key) {
+                visit(value, &home, false, &mut verified)?;
+            }
+        }
+        if let Some(picture) = raw.pointer_mut("/workspace/edits/picture") {
+            visit(picture, &home, false, &mut verified)?;
+        }
+        if verified.is_empty() {
+            return Ok(p);
+        }
+    }
     serde_json::from_value(raw).map_err(|_| ws::conflict())
 }
 
@@ -901,6 +952,13 @@ pub fn copy_project(path: &Path, p: &ProjectFile, args: &Value, portable: bool) 
         next.workspace.identities.insert(m.media_id.clone(), hash);
     }
     let dst = home.join("project.hmproj.json");
+    for asset in &mut next.source_media {
+        asset.preview = match p.find_media(&asset.media_id) {
+            Some(src) if src.sha256_prefix == asset.sha256_prefix =>
+                super::ffmpeg::copy_preview(path, &dst, &dst, src, false)?,
+            _ => None,
+        };
+    }
     for version in &next.workspace.versions {
         super::review::copy_version(path, &dst, version)?;
     }

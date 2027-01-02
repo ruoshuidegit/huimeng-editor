@@ -5,7 +5,7 @@ use super::{
     styles::{Config, Frame, Motion, SubtitleStyle},
 };
 use ab_glyph::{point, Font, FontRef, ScaleFont};
-use std::{fs, sync::OnceLock};
+use std::sync::OnceLock;
 
 const CLEAR: Rgba = Rgba::new(0, 0, 0, 0);
 fn rgb(s: &str) -> Rgba {
@@ -16,9 +16,9 @@ fn alpha(c: Rgba, a: u8) -> Rgba {
 }
 
 fn font(token: &str) -> Result<FontRef<'static>, EditorError> {
-    static SERIF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    static LIGHT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    static BOLD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static SERIF: OnceLock<Vec<u8>> = OnceLock::new();
+    static LIGHT: OnceLock<Vec<u8>> = OnceLock::new();
+    static BOLD: OnceLock<Vec<u8>> = OnceLock::new();
     let serif = token.starts_with("serif");
     let bold = token.ends_with("_bold");
     let (store, path, index) = if cfg!(target_os = "macos") {
@@ -35,11 +35,11 @@ fn font(token: &str) -> Result<FontRef<'static>, EditorError> {
         }
     } else if cfg!(target_os = "windows") {
         if serif {
-            (&SERIF, r"C:\Windows\Fonts\simsun.ttc", 0)
+            (&SERIF, "simsun.ttc", 0)
         } else if bold {
-            (&BOLD, r"C:\Windows\Fonts\msyhbd.ttc", 0)
+            (&BOLD, "msyhbd.ttc", 0)
         } else {
-            (&LIGHT, r"C:\Windows\Fonts\msyh.ttc", 0)
+            (&LIGHT, "msyh.ttc", 0)
         }
     } else if serif {
         (
@@ -60,9 +60,13 @@ fn font(token: &str) -> Result<FontRef<'static>, EditorError> {
             2,
         )
     };
-    store
-        .get_or_init(|| fs::read(path).ok())
-        .as_ref()
+    // 未安装或损坏的字体不缓存失败结果，允许修复字体后直接重试。
+    let bytes = store.get().or_else(|| {
+        let data = super::graphics::read_font_file(path).ok()?;
+        FontRef::try_from_slice_and_index(&data, index).ok()?;
+        Some(store.get_or_init(|| data))
+    });
+    bytes
         .and_then(|f| FontRef::try_from_slice_and_index(f, index).ok())
         .filter(|f| f.glyph_id('梦').0 != 0)
         .or_else(system_font)

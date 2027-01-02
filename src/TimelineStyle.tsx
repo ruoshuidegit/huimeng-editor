@@ -203,10 +203,18 @@ const artworkCache = new Map<string, Promise<Layer[]>>();
 function getArtwork(key: string) {
   let result = artworkCache.get(key);
   if (!result) {
-    result = invoke<Layer[]>("editor_preview_style", JSON.parse(key));
+    result = invoke<Layer[]>("editor_preview_style", JSON.parse(key)).then(layers => {
+      if (!layers.length || layers.some(layer => !layer.url?.startsWith("data:image/png;base64,") ||
+          !(layer.w > 0 && layer.h > 0 && layer.start_ms < layer.end_ms))) {
+        throw new Error("没有可显示的图层，请检查文案和时间范围");
+      }
+      return layers;
+    });
     if (artworkCache.size >= 128) artworkCache.delete(artworkCache.keys().next().value!);
     artworkCache.set(key, result);
-    result.catch(() => artworkCache.delete(key));
+    result.catch(() => {
+      if (artworkCache.get(key) === result) artworkCache.delete(key);
+    });
   }
   return result;
 }
@@ -219,13 +227,14 @@ export function Artwork({ frame, item, cue, time, overlaps = false, fit = false,
   const source: Source = item ? { kind: "card", item, overlaps_subtitle: overlaps } : { kind: "subtitle", cue: cue! };
   const { width, height, packaging, platform_safe_zone } = frame;
   const key = JSON.stringify({ frame: { width: width & ~1, height: height & ~1, packaging, platform_safe_zone }, source });
-  const [state, setState] = useState<{ key: string; layers?: Layer[]; error?: string }>();
+  const [state, setState] = useState<{ key: string; layers?: Layer[]; request?: Promise<Layer[]>; error?: string }>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
     const timer = window.setTimeout(() => {
-      getArtwork(key).then(
-        (layers) => { if (active) setState({ key, layers }); },
+      const request = getArtwork(key);
+      request.then(
+        (layers) => { if (active) setState({ key, layers, request }); },
         (err) => { if (active) setState({ key, error: publicErr(err, "图层预览失败") }); },
       );
     }, fit ? 60 : 0);
@@ -233,11 +242,20 @@ export function Artwork({ frame, item, cue, time, overlaps = false, fit = false,
   }, [key, fit, retry]);
 
   if (state?.key !== key) return null;
-  if (state.error) return <button type="button" className="hs-error" title={state.error} onClick={() => setRetry(retry + 1)}>预览失败 · 重试</button>;
+  if (state.error) return <button type="button" className="hs-error" title={state.error}
+    onClick={event => {
+      event.stopPropagation();
+      setState(undefined);
+      setRetry(n => n+1);
+    }}>{item ? "包装" : "字幕"}预览失败 · 重试</button>;
   const layer = time === undefined ? state.layers?.[0] : state.layers?.find((l) => l.start_ms <= time && time < l.end_ms);
   if (!layer) return null;
   const label = item?.text ?? cue?.text;
-  if (fit) return <img className="hs-fit" src={layer.url} draggable={false} alt={label} />;
+  const imageFailed = () => {
+    if (artworkCache.get(key) === state.request) artworkCache.delete(key);
+    setState(previous => previous === state ? {key, error: "图层图像不可用，请重新生成预览"} : previous);
+  };
+  if (fit) return <img key={layer.start_ms} className="hs-fit" onError={imageFailed} src={layer.url} draggable={false} alt={label} />;
   const t = time === undefined ? (layer.end_ms - layer.start_ms) / 2 : time - layer.start_ms;
   const { fade_in_ms: entry, fade_out_ms: exit, dx, dy } = layer.motion;
   const progress = entry ? Math.min(1, Math.max(0, t / entry)) : 1;
@@ -248,7 +266,7 @@ export function Artwork({ frame, item, cue, time, overlaps = false, fit = false,
     top: ((layer.y + Math.round(dy * offset)) * 100) / (height & ~1) + "%",
     width: (layer.w * 100) / (width & ~1) + "%",
   };
-  const image = <img src={layer.url} onLoad={onReady} draggable={false} alt={label} />;
+  const image = <img key={layer.start_ms} src={layer.url} onError={imageFailed} onLoad={onReady} draggable={false} alt={label} />;
   return onSelect ? (
     <button type="button" className={"hs-layer" + (selected ? " is-selected" : "")}
       onClick={onSelect} title="在属性面板中编辑" style={style}>{image}</button>

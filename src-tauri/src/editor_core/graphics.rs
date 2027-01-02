@@ -14,43 +14,57 @@ struct LoadedFontData {
     index: u32,
 }
 
-static CJK_FONT_DATA: OnceLock<Option<LoadedFontData>> = OnceLock::new();
+static CJK_FONT_DATA: OnceLock<LoadedFontData> = OnceLock::new();
+
+pub(super) fn read_font_file(name: &str) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        let system = ["SystemRoot", "WINDIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(std::path::PathBuf::from)
+            .find(|root| root.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        fs::read(system.join("Fonts").join(name))
+    }
+    #[cfg(not(target_os = "windows"))]
+    fs::read(name)
+}
 
 fn load_system_font_data() -> Option<&'static LoadedFontData> {
-    CJK_FONT_DATA
-        .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            let candidates: &[(&str, u32)] = &[
-                ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
-                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
-                ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
-                ("/System/Library/Fonts/STHeiti Light.ttc", 0),
-                ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
-            ];
-            #[cfg(target_os = "windows")]
-            let candidates: &[(&str, u32)] = &[
-                ("C:\\Windows\\Fonts\\msyhbd.ttc", 0),
-                ("C:\\Windows\\Fonts\\msyh.ttc", 0),
-                ("C:\\Windows\\Fonts\\simhei.ttf", 0),
-                ("C:\\Windows\\Fonts\\arial.ttf", 0),
-            ];
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let candidates: &[(&str, u32)] = &[
-                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
-                ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
-                ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
-            ];
+    if let Some(data) = CJK_FONT_DATA.get() {
+        return Some(data);
+    }
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+    ];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, u32)] = &[
+        ("msyhbd.ttc", 0),
+        ("msyh.ttc", 0),
+        ("simhei.ttf", 0),
+        ("arial.ttf", 0),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let candidates: &[(&str, u32)] = &[
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ];
 
-            for &(path, index) in candidates {
-                if let Ok(bytes) = fs::read(path) {
-                    if FontRef::try_from_slice_and_index(&bytes, index).is_ok() {
-                        return Some(LoadedFontData { bytes, index });
-                    }
-                }
+    for &(path, index) in candidates {
+        if let Ok(bytes) = read_font_file(path) {
+            if FontRef::try_from_slice_and_index(&bytes, index).is_ok() {
+                return Some(CJK_FONT_DATA.get_or_init(|| LoadedFontData { bytes, index }));
             }
-            None
-        })
-        .as_ref()
+        }
+    }
+    None
 }
 
 pub fn system_font() -> Option<FontRef<'static>> {
@@ -415,6 +429,44 @@ pub struct ContactSheetTile {
     pub row: usize,
 }
 
+// 只定位托管缓存内的接触表，显式导出目录不改。兼容旧扁平目录和跨平台路径。
+fn sheet_cache_suffix(raw: &str) -> Option<std::path::PathBuf> {
+    let mut parts = raw.rsplit(['/', char::from(92)]);
+    let file = parts.next()?;
+    let number = file.strip_prefix("contact_sheet_")?.strip_suffix(".png")?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut suffix = std::path::PathBuf::from("contact_sheets");
+    let parent = parts.next()?;
+    if parent != "contact_sheets" {
+        uuid::Uuid::parse_str(parent).ok()?;
+        if parts.next()? != "contact_sheets" {
+            return None;
+        }
+        suffix.push(parent);
+    }
+    let mut cache = parts.next()?;
+    if cache.len() == 24 && cache.bytes().all(|b| b.is_ascii_hexdigit()) {
+        cache = parts.next()?;
+    }
+    (cache == ".hm_cache").then(|| suffix.join(file))
+}
+
+pub(super) fn rebase_contact_sheets(cache: &Path, sheets: &mut [super::model::ContactSheetInfo]) {
+    for sheet in sheets {
+        let Some(suffix) = sheet_cache_suffix(&sheet.sheet_path) else {
+            continue;
+        };
+        let local = cache.join(suffix);
+        sheet.sheet_path = dunce::simplified(&local).display().to_string();
+        sheet.index_json_path =
+            dunce::simplified(&local.with_file_name("contact_sheet_index.json"))
+                .display()
+                .to_string();
+    }
+}
+
 /// Extract per-shot keyframes across all timeline clips, draw safe-zone + 9-grid ruler (`UL..LR`), and compose contact sheets.
 pub fn extract_contact_sheets(
     tools: &FfmpegTools,
@@ -432,11 +484,11 @@ pub fn extract_contact_sheets(
     let mut ordered_clips = video_track.clips.clone();
     ordered_clips.sort_by_key(|c| c.start_ms);
 
-    fs::create_dir_all(out_dir)
-        .map_err(|err| EditorError::io_error(format!("创建抽帧目录失败: {err}")))?;
+    super::workspace::dir(out_dir)?;
 
-    let mut sampled: Vec<ShotSegment> = if shots.is_empty() {
-        ordered_clips
+    let fallback: Vec<ShotSegment>;
+    let shots = if shots.is_empty() {
+        fallback = ordered_clips
             .iter()
             .enumerate()
             .map(|(idx, clip)| ShotSegment {
@@ -446,11 +498,17 @@ pub fn extract_contact_sheets(
                 duration_ms: clip.duration_ms,
                 mid_ms: clip.start_ms + clip.duration_ms / 2,
             })
-            .collect()
-    } else if shots.len() <= max_frames.max(1) {
-        shots.to_vec()
+            .collect();
+        fallback.as_slice()
     } else {
-        let cap = max_frames.max(2);
+        shots
+    };
+    let cap = max_frames.clamp(1, 48);
+    let mut sampled: Vec<ShotSegment> = if shots.len() <= cap {
+        shots.to_vec()
+    } else if cap == 1 {
+        vec![shots[0].clone()]
+    } else {
         let step = (shots.len() - 1) as f64 / (cap - 1) as f64;
         (0..cap)
             .map(|i| shots[((i as f64 * step).round() as usize).min(shots.len() - 1)].clone())
@@ -459,8 +517,7 @@ pub fn extract_contact_sheets(
     sampled.dedup_by_key(|s| s.shot_index);
 
     let tile_dir = out_dir.join("tiles");
-    fs::create_dir_all(&tile_dir)
-        .map_err(|err| EditorError::io_error(format!("创建单帧缓存目录失败: {err}")))?;
+    super::workspace::dir(&tile_dir)?;
 
     let mut tile_canvases: Vec<(ShotSegment, Canvas)> = Vec::with_capacity(sampled.len());
     for shot in sampled {
@@ -482,9 +539,15 @@ pub fn extract_contact_sheets(
             .ok_or_else(|| EditorError::not_found(format!("缺少源媒体 {}", clip.media_id)))?;
         let media_path = Path::new(&asset.path);
         if !media_path.is_file() {
-            return Err(EditorError::not_found(format!("源视频不存在: {}", asset.path)));
+            return Err(EditorError::not_found(format!(
+                "源视频不存在: {}",
+                asset.path
+            )));
         }
-        let rel_ms = shot.mid_ms.saturating_sub(clip.start_ms).min(clip.duration_ms);
+        let rel_ms = shot
+            .mid_ms
+            .saturating_sub(clip.start_ms)
+            .min(clip.duration_ms);
         let src_ms = clip
             .source_in_ms
             .saturating_add(((rel_ms as f64) * clip.speed.max(0.1)).round() as u64);
@@ -502,13 +565,27 @@ pub fn extract_contact_sheets(
                 "-i",
             ])
             .arg(dunce::simplified(media_path))
-            .args(["-frames:v", "1", "-vf", "scale=360:-2"])
-            .arg(dunce::simplified(&tile_path))
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=360:-2",
+                "-c:v",
+                "png",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ])
             .output()
             .map_err(|err| EditorError::io_error(format!("抽帧失败: {err}")))?;
-        if !out.status.success() || !tile_path.is_file() {
-            continue;
+        // FFmpeg 在片尾取不到帧也可能返回 0，不得复用同名旧图或漏掉失败的镜头。
+        if !out.status.success() || !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(EditorError::io_error(format!(
+                "第 {} 个镜头未取得有效画面，请检查素材和时间范围",
+                shot.shot_index
+            )));
         }
+        super::workspace::atomic(&tile_path, &out.stdout)?;
         let mut canvas = Canvas::load_png(&tile_path)?;
         annotate_tile_with_nine_grid(&mut canvas, &shot, &project.platform_safe_zone);
         tile_canvases.push((shot, canvas));
@@ -519,8 +596,9 @@ pub fn extract_contact_sheets(
     }
 
     let columns = 4usize.min(tile_canvases.len());
-    let tile_w = tile_canvases[0].1.width;
-    let tile_h = tile_canvases[0].1.height;
+    // 横竖素材混排时保留每个镜头的完整画面。
+    let tile_w = tile_canvases.iter().map(|(_, c)| c.width).max().unwrap();
+    let tile_h = tile_canvases.iter().map(|(_, c)| c.height).max().unwrap();
     let per_sheet = 12usize;
     let gap = 12u32;
 
@@ -540,21 +618,27 @@ pub fn extract_contact_sheets(
             let row = i / columns;
             let dx = gap + (col as u32) * (tile_w + gap);
             let dy = gap + (row as u32) * (tile_h + gap);
-            sheet.blit(dx as i32, dy as i32, tile);
+            sheet.blit(
+                (dx + (tile_w - tile.width) / 2) as i32,
+                (dy + (tile_h - tile.height) / 2) as i32,
+                tile,
+            );
             tile_records.push(ContactSheetTile {
                 shot_index: shot.shot_index,
                 start_ms: shot.start_ms,
                 end_ms: shot.end_ms,
                 mid_ms: shot.mid_ms,
-                sheet_path: sheet_path.display().to_string(),
+                sheet_path: dunce::simplified(&sheet_path).display().to_string(),
                 col,
                 row,
             });
         }
-        sheet.save_png(&sheet_path)?;
+        let mut png = Vec::new();
+        sheet.write_png(&mut png)?;
+        super::workspace::atomic(&sheet_path, &png)?;
         sheet_infos.push(super::model::ContactSheetInfo {
-            sheet_path: sheet_path.display().to_string(),
-            index_json_path: index_json_path.display().to_string(),
+            sheet_path: dunce::simplified(&sheet_path).display().to_string(),
+            index_json_path: dunce::simplified(&index_json_path).display().to_string(),
             shot_count: chunk.len(),
             columns,
             tile_width: tile_w,
@@ -569,8 +653,7 @@ pub fn extract_contact_sheets(
         "tiles": tile_records
     }))
     .map_err(|err| EditorError::io_error(format!("序列化接触表索引失败: {err}")))?;
-    fs::write(&index_json_path, idx_payload)
-        .map_err(|err| EditorError::io_error(format!("写入接触表索引失败: {err}")))?;
+    super::workspace::atomic(&index_json_path, idx_payload.as_bytes())?;
 
     Ok((sheet_infos, tile_records))
 }
@@ -595,12 +678,12 @@ pub fn extract_dense_window_sheet(
     let mut shots = Vec::new();
     let mut t = s;
     let mut idx = 1usize;
-    while t <= e && shots.len() < 48 {
+    while t < e && shots.len() < 48 {
         shots.push(ShotSegment {
             shot_index: idx,
             start_ms: t,
-            end_ms: (t + step_ms).min(e.max(t + 1)),
-            duration_ms: step_ms,
+            end_ms: (t + step_ms).min(e),
+            duration_ms: step_ms.min(e - t),
             mid_ms: t,
         });
         t = t.saturating_add(step_ms);
@@ -667,6 +750,105 @@ fn annotate_tile_with_nine_grid(canvas: &mut Canvas, shot: &ShotSegment, platfor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_sheet_cache_is_scoped_on_windows_and_unix() {
+        let id = "b48021b0-ac20-4d7d-b5f4-36780761ac7a";
+        let leaf = "contact_sheet_1.png";
+        for root in [
+            r"C:\剪辑 # 12%\项目",
+            r"\\?\C:\测试",
+            r"\\server\share\项目",
+            r"\\?\UNC\server\share\项目",
+            "/tmp/工程",
+        ] {
+            let old = format!(r"{root}\.hm_cache\contact_sheets\{leaf}");
+            assert_eq!(
+                sheet_cache_suffix(&old).unwrap(),
+                Path::new("contact_sheets").join(leaf)
+            );
+            let moved =
+                format!("{root}/.hm_cache/0123456789abcdef01234567/contact_sheets/{id}/{leaf}");
+            assert_eq!(
+                sheet_cache_suffix(&moved).unwrap(),
+                Path::new("contact_sheets").join(id).join(leaf)
+            );
+        }
+        for other in [
+            r"D:\contact_sheets\contact_sheet_1.png",
+            r"C:\.hm_cache\contact_sheets\..\contact_sheet_1.png",
+            "/x/.hm_cache/contact_sheets/contact_sheet_1.png:other",
+            "/x/.hm_cache/contact_sheets/foreign.png",
+        ] {
+            assert!(sheet_cache_suffix(other).is_none());
+        }
+    }
+
+    #[test]
+    fn contact_sheet_no_stale_tile_and_half_open_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = super::super::phase_one::init(dir.path());
+        let tools = super::super::ffmpeg::resolve_ffmpeg_tools().unwrap();
+        let out = dir.path().join("缓存 # 100%");
+        let (sheets, tiles) = extract_dense_window_sheet(&tools, &p, &out, 1750, 2000, 8).unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles.last().unwrap().end_ms, 2000);
+        assert!(Canvas::load_png(Path::new(&sheets[0].sheet_path)).is_ok());
+        let single = dir.path().join("单张");
+        let shots = [1750, 1875]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| ShotSegment {
+                shot_index: i + 1,
+                start_ms: t,
+                end_ms: t + 125,
+                duration_ms: 125,
+                mid_ms: t,
+            })
+            .collect::<Vec<_>>();
+        let (_, selected) = extract_contact_sheets(&tools, &p, &shots, &single, 1).unwrap();
+        assert_eq!(selected.len(), 1);
+        let before = fs::read(&sheets[0].sheet_path).unwrap();
+        p.tracks[0].clips[0].source_in_ms = 4_000;
+        assert!(extract_dense_window_sheet(&tools, &p, &out, 1750, 2000, 8).is_err());
+        assert_eq!(fs::read(&sheets[0].sheet_path).unwrap(), before);
+    }
+
+    #[test]
+    fn contact_sheet_regeneration_survives_project_move() {
+        use super::super::{
+            model::{load_project, save_project_atomic},
+            rpc,
+        };
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("source");
+        fs::create_dir_all(&from).unwrap();
+        let mut p = super::super::phase_one::init(dir.path());
+        let path = from.join("project.hmproj.json");
+        let mut extract = || {
+            rpc::execute_on_loaded_project(
+                "media.extract_frames",
+                &json!({"start_ms":0,"end_ms":200,"fps":1}),
+                &mut p,
+                &path,
+            )
+            .unwrap();
+            p.last_contact_sheets[0].clone()
+        };
+        let a = extract();
+        let b = extract();
+        assert_ne!(a.sheet_path, b.sheet_path);
+        assert!(Path::new(&a.sheet_path).is_file());
+        save_project_atomic(&path, &p).unwrap();
+        let to = dir.path().join("新位置 # 80%");
+        fs::rename(&from, &to).unwrap();
+        let read = load_project(&to.join("project.hmproj.json")).unwrap();
+        let sheet = &read.last_contact_sheets[0];
+        for file in [&sheet.sheet_path, &sheet.index_json_path] {
+            assert!(Path::new(file).starts_with(&to) && Path::new(file).is_file());
+        }
+    }
 
     #[test]
     fn styled_png_roundtrip() {

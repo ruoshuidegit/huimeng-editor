@@ -26,3 +26,18 @@ test("同一片段重复播放不增加覆盖，不跨版本复用",()=>{
   assert.deepEqual(p.spans(video([0,4]),12000),[[0,3000]]);
   assert.deepEqual(new ReviewPlayback().spans(video([0,4]),12000),[]);
 });
+test("隐藏、缓冲或无效时钟中断后不补计空档",()=>{
+  const p=new ReviewPlayback();
+  p.sample(0,0,true);
+  p.sample(792,792,true);
+  p.stop();
+  p.sample(4200,4200,true);
+  p.sample(NaN,4500,true);
+  p.sample(6000,6000,true);
+  p.sample(8000,Infinity,true);
+  p.sample(8500,8500,true);
+  p.sample(8750,8750,true);
+  assert.deepEqual(p.spans(video([0,12]),12000),[[0,792],[8500,8750]]);
+  assert.deepEqual(p.spans(video([0,12]),NaN),[]);
+  assert.deepEqual(p.spans(video([NaN,10]),12000),[]);
+});

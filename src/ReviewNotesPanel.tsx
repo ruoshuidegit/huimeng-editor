@@ -264,12 +264,12 @@ export function ReviewNotesPanel({
           {visibleNotes.map((n) => (
             <li key={n.note_id} className="hm-review-note-item">
               <div className="hm-review-note-item__head">
+                {n.region && <ReviewThumbnail project={project} note={n} onJump={() => onRegion(n)} />}
                 <button
                   type="button"
                   className="hm-review-note-jump"
                   onClick={() => n.region ? onRegion(n) : onJumpMs(reviewNoteTime(n,totalDurationMs))}
                 >
-                  {n.region && <ReviewThumbnail project={project} note={n} />}
                   {n.target_id && <small>{n.target_id} · </small>}
                   {fmtMs(reviewNoteTime(n,totalDurationMs))} · {CATEGORY_LABELS[n.category] || n.category}
                 </button>

@@ -378,27 +378,14 @@ fn differences(
     (peak, changed.then_some(rect))
 }
 
-fn compare_pair(
-    tools: &FfmpegTools,
-    paths: [&Path; 2],
-    meta: [&MediaAsset; 2],
-    plan: &Plan,
-    r: &mut Report,
-) -> Result<()> {
-    let [m, n] = meta;
-    validate(plan, m.duration_ms, n.duration_ms)?;
-    let mapping = spans(plan, m.duration_ms, n.duration_ms)?;
-    let fps = m.fps;
-    if m.duration_ms > 86_400_000 || n.duration_ms > 86_400_000 {
+const THRESHOLD_VERSION: &str = "rgb12-pcm48-v2";
+
+fn checked_mapping(plan: &Plan, old: u64, new: u64) -> Result<Vec<Mapping>> {
+    if old > 86_400_000 || new > 86_400_000 {
         return Err(error("对照片段时长超过单次预算"));
     }
-    if !(1.0..=240.).contains(&fps)
-        || (fps - n.fps).abs() > 0.001
-        || m.width != n.width
-        || m.height != n.height
-    {
-        return Err(error("帧率或画布不同，无法确认逐帧对照"));
-    }
+    validate(plan, old, new)?;
+    let mapping = spans(plan, old, new)?;
     if mapping.is_empty() {
         return Err(error("没有可比较区间"));
     }
@@ -427,12 +414,12 @@ fn compare_pair(
         ranges.sort();
         let mut cursor = 0;
         for [a, b] in ranges {
-            if a != cursor || b <= a || b > meta[side].duration_ms {
+            if a != cursor || b <= a || b > [old, new][side] {
                 return Err(error("映射缺段、重叠或越界"));
             }
             cursor = b;
         }
-        if cursor != meta[side].duration_ms {
+        if cursor != [old, new][side] {
             return Err(error("尾部未覆盖"));
         }
     }
@@ -454,6 +441,157 @@ fn compare_pair(
                 return Err(error("声明的新旧区间与时间映射不符"));
             }
         }
+    }
+    Ok(mapping)
+}
+
+/// 重开与签收时复算每个映射的帧数、音频窗口和采样数，不接受只有非零计数的局部检查。
+pub(super) fn validate_coverage(
+    report: &Value,
+    old: &review::Version,
+    new: &review::Version,
+) -> Result<()> {
+    if report["threshold_version"] != THRESHOLD_VERSION
+        || report["grid"] != json!([32, 18])
+        || report["status"] != "passed"
+        || report["unverified_required"] != false
+        || ["issues", "warnings", "gaps"]
+            .iter()
+            .any(|k| !report[*k].as_array().is_some_and(Vec::is_empty))
+        || !(1.0..=240.).contains(&old.fps)
+        || (old.fps - new.fps).abs() > 0.001
+        || old.width != new.width
+        || old.height != new.height
+    {
+        return Err(ws::conflict());
+    }
+    // 保存的分轨声明已剔除本地路径；它们不能替代总混对照。
+    let mut expect = report["expect"].clone();
+    let tracks = expect
+        .as_object_mut()
+        .ok_or_else(ws::conflict)?
+        .remove("tracks");
+    let tracks = match &tracks {
+        Some(Value::Array(rows)) if rows.len() <= 16 => rows.as_slice(),
+        None | Some(Value::Null) => &[],
+        _ => return Err(ws::conflict()),
+    };
+    let checked = report["track_reports"]
+        .as_array()
+        .ok_or_else(ws::conflict)?;
+    if tracks.len() != checked.len() {
+        return Err(ws::conflict());
+    }
+    let plan: Plan = serde_json::from_value(expect).map_err(|_| ws::conflict())?;
+    let sound = old.has_audio != Some(false) || new.has_audio != Some(false);
+    if plan.visual.is_none() || sound != plan.audio.is_some() {
+        return Err(ws::conflict());
+    }
+    let mapping = checked_mapping(&plan, old.duration_ms, new.duration_ms)?;
+    let mut track_ids = std::collections::BTreeSet::new();
+    for (declared, actual) in tracks.iter().zip(checked) {
+        let id = ws::checked_id(required(declared, "track_id")?)?;
+        let details = &actual["report"];
+        if !sound
+            || !track_ids.insert(id)
+            || actual["track_id"] != id
+            || !actual["digests"].as_array().is_some_and(|a| {
+                a.len() == 2
+                    && a.iter().all(|x| {
+                        x.as_str().is_some_and(|s| {
+                            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    })
+            })
+            || details["status"] != "passed"
+            || details["unverified_required"] != false
+            || ["issues", "gaps", "warnings", "track_reports"]
+                .iter()
+                .any(|k| !details[*k].as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(ws::conflict());
+        }
+        let changes =
+            serde_json::from_value(declared["changes"].clone()).map_err(|_| ws::conflict())?;
+        let sub = Plan {
+            audio: Some(changes),
+            mapping: mapping.clone(),
+            ..Default::default()
+        };
+        checked_mapping(&sub, old.duration_ms, new.duration_ms)?;
+        check_windows(details, &mapping, old.fps, false, true)?;
+    }
+    check_windows(report, &mapping, old.fps, true, sound)
+}
+
+fn check_windows(
+    report: &Value,
+    mapping: &[Mapping],
+    fps: f64,
+    visual: bool,
+    sound: bool,
+) -> Result<()> {
+    let (num, den) = super::time_map::rate_pair(fps);
+    let tick = |t| super::time_map::tick_at(t, num, den).ok_or_else(ws::conflict);
+    let mut frames = 0;
+    let mut samples = 0;
+    let mut rows = report["coverage"]
+        .as_array()
+        .ok_or_else(ws::conflict)?
+        .iter();
+    for kind in ["visual", "audio"] {
+        if (kind == "audio" && !sound) || (kind == "visual" && !visual) {
+            continue;
+        }
+        for item in mapping {
+            let [a, b] = item.after_range;
+            let windows = if kind == "visual" {
+                if tick(item.before_range[0])? >= tick(item.before_range[1])? {
+                    return Err(ws::conflict());
+                }
+                let n = tick(b)?.checked_sub(tick(a)?).ok_or_else(ws::conflict)?;
+                frames += n;
+                n
+            } else {
+                samples += (b - a) * 48;
+                (b - a).div_ceil(10)
+            };
+            let row = rows.next().ok_or_else(ws::conflict)?;
+            if windows == 0
+                || row["kind"] != kind
+                || row["windows"] != windows
+                || row["before_range"] != json!(item.before_range)
+                || row["after_range"] != json!(item.after_range)
+            {
+                return Err(ws::conflict());
+            }
+        }
+    }
+    if rows.next().is_some()
+        || report["frames_compared"] != frames
+        || report["samples_compared"] != samples
+    {
+        return Err(ws::conflict());
+    }
+    Ok(())
+}
+
+fn compare_pair(
+    tools: &FfmpegTools,
+    paths: [&Path; 2],
+    meta: [&MediaAsset; 2],
+    plan: &Plan,
+    r: &mut Report,
+) -> Result<()> {
+    let [m, n] = meta;
+    let mapping=checked_mapping(plan,m.duration_ms,n.duration_ms)?;
+    let fps=m.fps;
+    if !(1.0..=240.).contains(&fps)
+        || (fps - n.fps).abs() > 0.001
+        || m.width != n.width
+        || m.height != n.height
+    {
+        return Err(error("帧率或画布不同，无法确认逐帧对照"));
     }
     let scale = (1280. / m.width.max(m.height) as f64).min(1.);
     let (w, h) = (
@@ -816,7 +954,7 @@ fn compare_inputs(binding: Option<(&ProjectFile, &Path)>, args: &Value) -> Resul
     let mut value = json!(report);
     value["digests"] = json!(evidence);
     value["grid"] = json!([32, 18]);
-    value["threshold_version"] = json!("rgb12-pcm48-v2");
+    value["threshold_version"] = json!(THRESHOLD_VERSION);
     value["expect"] = args["expect"].clone();
     let Some((p, path)) = binding else {
         return Ok(value);
@@ -843,7 +981,9 @@ fn compare_inputs(binding: Option<(&ProjectFile, &Path)>, args: &Value) -> Resul
         let id = ws::digest(&value)?;
         value["comparison_id"] = json!(id);
         let record = dir.join(format!("{id}.json"));
-        if !record.exists() {
+        if record.is_symlink() {return Err(ws::conflict())}
+        // 记录按内容寻址；同一检查重新完成后可以修复损坏的缓存。
+        if ws::read::<Value>(&record).as_ref().ok()!=Some(&value) {
             ws::write(&record, &value)?;
         }
     }

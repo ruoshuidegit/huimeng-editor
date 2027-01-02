@@ -1,6 +1,53 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { alreadyLoaded, analysisMessage } from "../src/projectUpdates.ts";
+import { alreadyLoaded, analysisMessage, LatestRequest, sameEditor } from "../src/projectUpdates.ts";
+import { registeredMediaUrl, registerMediaHandle } from "../src/editorTools.ts";
+
+test("首页封面只用受控媒体句柄，新增与重取句柄后不携带缓存路径", () => {
+  const base = "http://127.0.0.1:1234/media";
+  const path = "/临时工程 #1/.hm_cache/preview/素材/poster.jpg";
+  assert.equal(registeredMediaUrl(base, "", path), "");
+  for (const handle of ["a".repeat(32), "b".repeat(32)]) {
+    registerMediaHandle(path, handle);
+    const url = new URL(registeredMediaUrl(base, "", path));
+    assert.equal(url.pathname, "/media/h/" + handle + "/poster.jpg");
+    assert.equal(url.searchParams.has("path"), false);
+  }
+});
+
+test("列表与启动快照乱序返回时只发布最新结果，最新读取失败也不能退回过期列表", async () => {
+  const requests = new LatestRequest();
+  let items = ["original"];
+  async function scan(reply) {
+    const current = requests.begin();
+    const value = await reply;
+    if (current()) items = value;
+  }
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const bootstrap = scan(first.promise);
+  const refresh = scan(second.promise);
+  second.resolve(["new"]);
+  await refresh;
+  first.resolve(["stale"]);
+  await bootstrap;
+  assert.deepEqual(items, ["new"]);
+  const delayed = Promise.withResolvers();
+  const prior = scan(delayed.promise);
+  await assert.rejects(scan(Promise.reject(new Error("read error"))));
+  delayed.resolve(["old path"]);
+  await prior;
+  assert.deepEqual(items, ["new"]);
+});
+
+test("工程身份同时核对标识和路径，同路径替换或移动均视作切换", () => {
+  const snap = (id,path) => ({project:{project_id:id,revision:1},project_path:path});
+  const a = snap("a","one");
+  assert.ok(sameEditor(a,snap("a","one")));
+  assert.ok(!sameEditor(a,snap("b","one")));
+  assert.ok(!sameEditor(a,snap("a","two")));
+  assert.ok(!sameEditor(a,{project:null,project_path:null}));
+});
 
 test("打开工程的回执消除同次通知，不覆盖同一版本的较新批注", () => {
   const update = (seq, revision = 1, id = "a", path = "a.json") => ({
@@ -37,4 +84,21 @@ test("联合质检分别解释实际响度、配乐源电平、试听和对照�
   assert.doesNotMatch(music,/成片对应区间电平不足/);
   assert.match(findingDetail("audition_receipt",0),/0 ms/);
   assert.equal(findingDetail("technical_passed",false),"");
+});
+
+test("Windows 盘符、UNC 与扩展路径的预览仅通过句柄请求，特殊字符不截断文件名", () => {
+  const base = "http://127.0.0.1:4321/media/";
+  const roots = [String.raw`D:\剪辑工程`, String.raw`\\server\share`,
+    String.raw`\\?\E:\工程`, String.raw`\\?\UNC\server\share`];
+  for (const [index, root] of roots.entries()) {
+    const leaf = "接触表 #100% & 1.png";
+    const path = [root, "移动后", ".hm_cache", "contact_sheets", leaf].join("\\");
+    const handle = String(index + 1).repeat(32);
+    assert.equal(registeredMediaUrl(base, "", path), "");
+    registerMediaHandle(path, handle);
+    const url = new URL(registeredMediaUrl(base, "", path));
+    assert.equal(decodeURIComponent(url.pathname), "/media/h/" + handle + "/" + leaf);
+    assert.equal(url.hash, "");
+    assert.equal(url.searchParams.has("path"), false);
+  }
 });

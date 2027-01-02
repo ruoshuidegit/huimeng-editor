@@ -12,7 +12,7 @@ use super::{
     dialogue::Ducking,
     draft::merge_intervals,
     ffmpeg::{make_command, FfmpegTools},
-    model::{editor_data_root, effective_audio_track_export_state, now_iso, EditorError, ProjectFile},
+    model::{effective_audio_track_export_state, now_iso, EditorError, ProjectFile},
     story_music::{self, MusicDensity, SoundRole},
 };
 
@@ -1030,7 +1030,13 @@ struct AuditionReceiptLedger {
 
 fn audition_receipt_path(project_id: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
-    let root = editor_data_root().ok()?;
+    #[cfg(not(test))]
+    let root = super::model::editor_data_root().ok()?;
+    #[cfg(test)]
+    let root = {
+        thread_local! {static HOME: tempfile::TempDir = tempfile::tempdir().expect("创建测试试听目录");}
+        HOME.with(|dir|dir.path().to_path_buf())
+    };
     let safe: String = project_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -1038,7 +1044,6 @@ fn audition_receipt_path(project_id: &str) -> Option<PathBuf> {
         .collect();
     let short_hash = hex::encode(&Sha256::digest(project_id.as_bytes())[..6]);
     let dir = root.join("audition-receipts");
-    let _ = fs::create_dir_all(&dir);
     Some(dir.join(format!("{safe}_{short_hash}.json")))
 }
 
@@ -1054,46 +1059,66 @@ fn file_stamp(path: &Path) -> (Option<u64>, Option<u64>) {
     (mtime, Some(meta.len()))
 }
 
-fn load_audition_ledger(project_id: &str) -> AuditionReceiptLedger {
-    let Some(path) = audition_receipt_path(project_id) else {
-        return AuditionReceiptLedger {
-            project_id: project_id.to_string(),
-            ..Default::default()
-        };
-    };
-    fs::read_to_string(&path)
+fn read_ledger(path: &Path, project_id: &str) -> AuditionReceiptLedger {
+    super::workspace::read::<AuditionReceiptLedger>(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|l| l.project_id == project_id)
         .unwrap_or_else(|| AuditionReceiptLedger {
-            project_id: project_id.to_string(),
+            project_id: project_id.to_owned(),
             ..Default::default()
         })
 }
 
-fn save_audition_ledger(ledger: &AuditionReceiptLedger) {
-    if let Some(path) = audition_receipt_path(&ledger.project_id) {
-        if let Ok(raw) = serde_json::to_string_pretty(ledger) {
-            let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-            if fs::write(&tmp, raw).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
-        }
+// 预览其他视频和工程混音不覆盖正式产物的试听记录。旧项目仍可读取原台账。
+fn mix_path(base: &Path, artifact: Option<&str>) -> PathBuf {
+    match artifact {
+        Some(id) => base.with_extension(format!(
+            "mix-{}.json",
+            super::workspace::hash(id.as_bytes())
+        )),
+        None => base.with_extension("preview.json"),
     }
 }
 
-pub fn record_audition_raw(project_id: &str, start_ms: u64, end_ms: u64) {
-    if end_ms <= start_ms {
-        return;
-    }
-    let mut ledger = load_audition_ledger(project_id);
-    ledger.raw_spans_ms.push((start_ms, end_ms));
-    ledger.raw_spans_ms = merge_intervals(ledger.raw_spans_ms);
+enum LedgerScope<'a> {
+    Source,
+    Mix(Option<&'a str>),
+}
+
+fn update_ledger(
+    project_id: &str,
+    scope: LedgerScope<'_>,
+    change: impl FnOnce(&mut AuditionReceiptLedger),
+) -> Result<(), EditorError> {
+    let base = audition_receipt_path(project_id)
+        .ok_or_else(|| EditorError::io_error("无法定位试听记录"))?;
+    let _guard = super::workspace::lock(&base.with_extension("lock"))?;
+    let file = match scope {
+        LedgerScope::Source => base.clone(),
+        LedgerScope::Mix(id) => mix_path(&base, id),
+    };
+    let mut ledger = if file.try_exists().map_err(super::workspace::io_error)? {
+        read_ledger(&file, project_id)
+    } else {
+        read_ledger(&base, project_id)
+    };
+    change(&mut ledger);
     ledger.updated_at = now_iso();
-    save_audition_ledger(&ledger);
+    super::workspace::write(&file, &ledger)
+}
+
+pub fn record_audition_raw(
+    project_id: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(), EditorError> {
+    if end_ms <= start_ms {
+        return Ok(());
+    }
+    update_ledger(project_id, LedgerScope::Source, |ledger| {
+        ledger.raw_spans_ms.push((start_ms, end_ms));
+        ledger.raw_spans_ms = merge_intervals(std::mem::take(&mut ledger.raw_spans_ms));
+    })
 }
 
 pub fn record_audition_mix(
@@ -1135,39 +1160,40 @@ fn record_mix_intervals(
     video_path: Option<&Path>,
     artifact_id: Option<String>,
 ) -> Result<(), EditorError> {
-    let file = audition_receipt_path(project_id)
-        .ok_or_else(|| EditorError::io_error("无法定位试听记录"))?;
-    let _guard = super::workspace::lock(&file.with_extension("lock"))?;
-    let mut ledger = load_audition_ledger(project_id);
+    let expected = artifact_id.clone();
     let canon_video = video_path.map(|p| super::render::canonical_path_key(p));
     let (v_mtime, v_size) = video_path.map(file_stamp).unwrap_or((None, None));
-    let digest = video_path.and_then(|path| super::delivery::fingerprint(path).ok());
+    let digest = video_path.map(super::delivery::fingerprint).transpose()?;
     let src_kind = if video_path.is_some() {
         "rendered_mp4".to_string()
     } else {
         "timeline_synth".to_string()
     };
-    let reset = ledger.mix_revision != Some(revision)
-        || ledger.mix_source_kind.as_deref() != Some(src_kind.as_str())
-        || ledger.mix_video_path != canon_video
-        || ledger.mix_video_mtime_ms != v_mtime
-        || ledger.mix_video_size_bytes != v_size
-        || ledger.mix_video_sha256 != digest
-        || ledger.mix_artifact_id != artifact_id;
-    if reset {
-        ledger.mix_spans_ms.clear();
-        ledger.mix_revision = Some(revision);
-        ledger.mix_video_path = canon_video;
-        ledger.mix_video_mtime_ms = v_mtime;
-        ledger.mix_video_size_bytes = v_size;
-        ledger.mix_video_sha256 = digest;
-        ledger.mix_artifact_id = artifact_id;
-        ledger.mix_source_kind = Some(src_kind);
-    }
-    ledger.mix_spans_ms.extend_from_slice(spans);
-    ledger.mix_spans_ms = merge_intervals(ledger.mix_spans_ms);
-    ledger.updated_at = now_iso();
-    super::workspace::write(&file, &ledger)
+    update_ledger(
+        project_id,
+        LedgerScope::Mix(expected.as_deref()),
+        |ledger| {
+            let reset = ledger.mix_revision != Some(revision)
+                || ledger.mix_source_kind.as_deref() != Some(src_kind.as_str())
+                || ledger.mix_video_path != canon_video
+                || ledger.mix_video_mtime_ms != v_mtime
+                || ledger.mix_video_size_bytes != v_size
+                || ledger.mix_video_sha256 != digest
+                || ledger.mix_artifact_id != artifact_id;
+            if reset {
+                ledger.mix_spans_ms.clear();
+                ledger.mix_revision = Some(revision);
+                ledger.mix_video_path = canon_video;
+                ledger.mix_video_mtime_ms = v_mtime;
+                ledger.mix_video_size_bytes = v_size;
+                ledger.mix_video_sha256 = digest;
+                ledger.mix_artifact_id = artifact_id;
+                ledger.mix_source_kind = Some(src_kind);
+            }
+            ledger.mix_spans_ms.extend_from_slice(spans);
+            ledger.mix_spans_ms = merge_intervals(std::mem::take(&mut ledger.mix_spans_ms));
+        },
+    )
 }
 
 /// 仅供桌面封存播放器使用。登记的是实际播放覆盖，不能替代人工听感或联合签收。
@@ -1175,7 +1201,39 @@ pub(crate) struct PlaybackView {
     pub id: String,
     pub version_id: String,
     pub opened: std::time::Instant,
-    pub spans: Vec<(u64,u64)>,
+    playing_since: Option<std::time::Instant>,
+    elapsed: std::time::Duration,
+    spans: Vec<(u64, u64)>,
+}
+
+impl PlaybackView {
+    pub(crate) fn new(version_id: String, opened: std::time::Instant) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            version_id,
+            opened,
+            playing_since: None,
+            elapsed: Default::default(),
+            spans: vec![],
+        }
+    }
+    // 不能以封存页停留时间替代播放时间。重复的播放或暂停事件均不增加时长。
+    pub(crate) fn mark(
+        &mut self,
+        id: &str,
+        playing: bool,
+        at: std::time::Instant,
+    ) -> Result<(), EditorError> {
+        if self.id != id || at < self.opened {
+            return Err(super::workspace::conflict());
+        }
+        if playing {
+            self.playing_since.get_or_insert(at);
+        } else if let Some(start) = self.playing_since.take() {
+            self.elapsed += at.saturating_duration_since(start);
+        }
+        Ok(())
+    }
 }
 
 fn checked_intervals(
@@ -1227,34 +1285,97 @@ pub(crate) fn register_playback(
         return Err(EditorError::invalid_input("尚未检测到有声播放"));
     }
     times.extend_from_slice(&view.spans);
-    let spans = checked_intervals(times, v.duration_ms, view.opened.elapsed().as_millis())?;
-    view.spans.clone_from(&spans);
+    if view.playing_since.is_some() {
+        return Err(EditorError::invalid_input("请先暂停再登记试听"));
+    }
+    let spans = checked_intervals(times, v.duration_ms, view.elapsed.as_millis())?;
     record_mix_intervals(
         &p.project_id,
         p.revision,
         &spans,
         Some(Path::new(&receipt.output_path)),
         Some(receipt.artifact_id.clone()),
-    )
+    )?;
+    view.spans = spans;
+    Ok(())
 }
 
-pub fn record_audition_join(project_id: &str, revision: u64) {
-    let mut ledger = load_audition_ledger(project_id);
-    ledger.join_heard = true;
-    ledger.join_revision = Some(revision);
-    ledger.updated_at = now_iso();
-    save_audition_ledger(&ledger);
+pub fn record_audition_join(project_id: &str, revision: u64) -> Result<(), EditorError> {
+    update_ledger(project_id, LedgerScope::Source, |ledger| {
+        ledger.join_revision = Some(revision);
+        ledger.join_heard = true;
+    })
+}
+
+fn current_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>) -> AuditionReceiptLedger {
+    let Some(base) = audition_receipt_path(&project.project_id) else {
+        return Default::default();
+    };
+    let common = read_ledger(&base, &project.project_id);
+    let bound = project.last_delivery.as_ref().filter(|r| {
+        rendered_mp4.is_some_and(|v| {
+            super::render::canonical_path_key(v)
+                == super::render::canonical_path_key(Path::new(&r.output_path))
+        })
+    });
+    let file = mix_path(&base, bound.map(|r| r.artifact_id.as_str()));
+    if file.try_exists().is_ok_and(|exists| !exists) {
+        return common;
+    }
+    let mut mix = read_ledger(&file, &project.project_id);
+    mix.raw_spans_ms = common.raw_spans_ms;
+    mix.join_revision = common.join_revision;
+    mix.join_heard = common.join_heard;
+    mix
 }
 
 pub fn evaluate_audition_receipt(project: &ProjectFile, rendered_mp4: Option<&Path>) -> Value {
-    let ledger = load_audition_ledger(&project.project_id);
+    let ledger=current_ledger(project, rendered_mp4);
     evaluate_ledger(project, rendered_mp4, &ledger)
 }
 
-fn evaluate_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>, ledger: &AuditionReceiptLedger) -> Value {
-    let total_ms = project.rendered_total_duration_ms().max(project.total_duration_ms()).max(1);
-    let raw_heard_ms: u64 = ledger
-        .raw_spans_ms
+#[cfg(test)]
+pub(super) fn record_fixture_mix(p: &ProjectFile) {
+    let r = p.last_delivery.as_ref().unwrap();
+    record_mix_intervals(
+        &p.project_id,
+        p.revision,
+        &[(0, p.rendered_total_duration_ms())],
+        Some(Path::new(&r.output_path)),
+        Some(r.artifact_id.clone()),
+    )
+    .unwrap();
+}
+
+pub(crate) fn required_listening_ms(duration_ms: u64) -> u64 {
+    duration_ms.max(1).div_ceil(4).min(15_000)
+}
+
+fn evaluate_ledger(
+    project: &ProjectFile,
+    rendered_mp4: Option<&Path>,
+    ledger: &AuditionReceiptLedger,
+) -> Value {
+    let mut total_ms = project
+        .rendered_total_duration_ms()
+        .max(project.total_duration_ms())
+        .max(1);
+    if let Some(r) = project.last_delivery.as_ref().filter(|r| {
+        rendered_mp4.is_some_and(|v| {
+            super::render::canonical_path_key(v)
+                == super::render::canonical_path_key(Path::new(&r.output_path))
+        })
+    }) {
+        if let Some(v) = project
+            .workspace
+            .versions
+            .iter()
+            .find(|v| v.artifact_id == r.artifact_id && v.sha256 == r.sha256)
+        {
+            total_ms = total_ms.max(v.duration_ms);
+        }
+    }
+    let raw_heard_ms: u64 = merge_intervals(ledger.raw_spans_ms.clone())
         .iter()
         .map(|&(s, e)| e.min(total_ms).saturating_sub(s.min(total_ms)))
         .sum();
@@ -1265,25 +1386,35 @@ fn evaluate_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>, ledger: &
         && if let Some(vp) = rendered_mp4 {
             let (mtime, size) = file_stamp(vp);
             let key = super::render::canonical_path_key(vp);
-            let bound = project.last_delivery.as_ref()
+            let bound = project
+                .last_delivery
+                .as_ref()
                 .filter(|r| super::render::canonical_path_key(Path::new(&r.output_path)) == key);
             ledger.mix_source_kind.as_deref() == Some("rendered_mp4")
                 && ledger.mix_video_path.as_deref() == Some(key.as_str())
-                && ledger.mix_video_mtime_ms == mtime && mtime.is_some()
+                && ledger.mix_video_mtime_ms == mtime
+                && mtime.is_some()
                 && ledger.mix_video_size_bytes == size
                 && ledger.mix_artifact_id.as_deref() == bound.map(|r| r.artifact_id.as_str())
                 && ledger.mix_video_sha256.as_ref().is_some_and(|expected| {
-                    bound.is_none_or(|r| r.revision == project.revision && r.project_id == project.project_id && &r.sha256 == expected)
-                        && super::delivery::fingerprint(vp).is_ok_and(|actual| &actual == expected)
+                    bound.is_none_or(|r| {
+                        r.revision == project.revision
+                            && r.project_id == project.project_id
+                            && &r.sha256 == expected
+                    }) && super::delivery::fingerprint(vp).is_ok_and(|actual| &actual == expected)
                 })
         } else {
             ledger.mix_source_kind.as_deref() == Some("timeline_synth")
         };
     let mix_spans = if revision_matched {
-        merge_intervals(ledger.mix_spans_ms.iter().filter_map(|&(a,b)| {
-            let end = b.min(total_ms);
-            (a < end).then_some((a,end))
-        }).collect())
+        merge_intervals(
+            ledger
+                .mix_spans_ms
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < b && b <= total_ms)
+                .collect(),
+        )
     } else {
         Vec::new()
     };
@@ -1292,8 +1423,7 @@ fn evaluate_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>, ledger: &
         .map(|&(s, e)| e.min(total_ms).saturating_sub(s.min(total_ms)))
         .sum();
     let mix_coverage_ratio = round3((mix_heard_ms as f64 / total_ms as f64).clamp(0.0, 1.0));
-    let ready_for_signoff =
-        revision_matched && (mix_heard_ms.saturating_mul(4) >= total_ms || mix_heard_ms >= 15_000.min(total_ms));
+    let ready_for_signoff = revision_matched && mix_heard_ms >= required_listening_ms(total_ms);
 
     json!({
         "raw_heard_ms": raw_heard_ms,
@@ -1305,7 +1435,7 @@ fn evaluate_ledger(project: &ProjectFile, rendered_mp4: Option<&Path>, ledger: &
         "mix_heard_ms": mix_heard_ms,
         "mix_coverage_ratio": mix_coverage_ratio,
         "mix_spans_ms": mix_spans,
-        "join_heard": ledger.join_heard,
+        "join_heard": ledger.join_heard && ledger.join_revision == Some(project.revision),
         "ready_for_signoff": ready_for_signoff
     })
 }
@@ -2346,6 +2476,79 @@ mod tests {
         assert!(checked_intervals(vec![(0, 12000)], 12000, 3000).is_err());
         assert!(checked_intervals(vec![(0, 12001)], 12000, 15000).is_err());
         assert!(checked_intervals(vec![(1000, 0)], 12000, 5000).is_err());
+    }
+
+    #[test]
+    fn t0_audition_excludes_idle_and_repeated_player_events() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(required_listening_ms(12_001), 3001);
+        assert_eq!(required_listening_ms(60_001), 15_000);
+        let mut view = PlaybackView::new("sealed".into(), start);
+        let id = view.id.clone();
+        assert!(view.mark("other", true, start).is_err());
+        view.mark(&id, false, at(12000)).unwrap();
+        assert_eq!(view.elapsed, Duration::ZERO);
+        view.mark(&id, true, at(13000)).unwrap();
+        view.mark(&id, true, at(13100)).unwrap();
+        view.mark(&id, false, at(13792)).unwrap();
+        view.mark(&id, false, at(18000)).unwrap();
+        assert_eq!(view.elapsed.as_millis(), 792);
+        assert!(checked_intervals(vec![(0, 3000)], 12000, view.elapsed.as_millis()).is_err());
+        view.mark(&id, true, at(20000)).unwrap();
+        view.mark(&id, false, at(22208)).unwrap();
+        assert_eq!(view.elapsed.as_millis(), 3000);
+    }
+
+    #[test]
+    fn t0_audition_rechecks_bound_ledger_after_reopen() {
+        use super::super::delivery;
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = super::super::phase_one::init(dir.path());
+        let out = dir.path().join("mix.mp4");
+        fs::write(&out, b"fixture").unwrap();
+        let mut receipt =
+            delivery::DeliveryReceipt::record(&p, "render.mp4", &out, true, None).unwrap();
+        let id = receipt.artifact_id.clone();
+        receipt.set_music(&json!({"passed":true,"stage_status":{"audio_rendered_ok":true,"audition_receipt_passed":true},
+            "audition_receipt":{"ready_for_signoff":true,"mix_heard_ms":500,"mix_spans_ms":[[0,500]]}}));
+        p.last_delivery = Some(receipt);
+        let heard = || delivery::inspect(&p)["audition_passed"].clone();
+        assert_eq!(heard(), false);
+        let write = |spans: &[(u64, u64)]| {
+            record_mix_intervals(
+                &p.project_id,
+                p.revision,
+                spans,
+                Some(&out),
+                Some(id.clone()),
+            )
+            .unwrap()
+        };
+        write(&[(0, 499), (0, 499)]);
+        assert_eq!(heard(), false);
+        write(&[(499, 500)]);
+        assert_eq!(heard(), true);
+        record_audition_mix(&p.project_id, p.revision, 0, 1500, None);
+        record_audition_raw(&p.project_id, 0, 50).unwrap();
+        record_audition_join(&p.project_id, p.revision).unwrap();
+        assert_eq!(heard(), true);
+        let audit = evaluate_audition_receipt(&p, Some(&out));
+        assert_eq!(audit["raw_heard_ms"], 50);
+        assert_eq!(audit["join_heard"], true);
+        let base = audition_receipt_path(&p.project_id).unwrap();
+        let file = mix_path(&base, Some(&id));
+        let mut ledger = read_ledger(&file, &p.project_id);
+        ledger.mix_spans_ms = vec![(500, 1000)];
+        super::super::workspace::write(&file, &ledger).unwrap();
+        assert_eq!(heard(), false);
+        ledger.mix_spans_ms = vec![(0, 500)];
+        ledger.mix_artifact_id = Some("other".into());
+        super::super::workspace::write(&file, &ledger).unwrap();
+        assert_eq!(heard(), false);
+        write(&[(0, 500)]);
+        assert_eq!(heard(), true);
     }
 
     #[test]

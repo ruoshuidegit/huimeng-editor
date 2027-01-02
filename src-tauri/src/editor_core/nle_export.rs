@@ -428,7 +428,7 @@ impl Timeline {
         Ok(())
     }
     fn asset(&mut self, ctx: &Context, path: &Path, alpha: bool, generated: bool) -> Result<usize> {
-        let path = path.canonicalize().map_err(ws::io_error)?;
+        let path = dunce::canonicalize(path).map_err(ws::io_error)?;
         let sha = delivery::fingerprint(&path)?;
         if let Some(i) = self.assets.iter().position(|v| v.sha256 == sha) {
             return Ok(i);

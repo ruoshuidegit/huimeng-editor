@@ -505,6 +505,7 @@ pub fn run() {
             editor_bridge::editor_export_stems,
             editor_bridge::editor_export_clips_zip,
             editor_bridge::editor_list_projects,
+            editor_bridge::editor_resume_project,
             editor_bridge::editor_rename_project,
             editor_bridge::editor_duplicate_project,
             editor_bridge::editor_inspect_project_delete,
@@ -546,6 +547,7 @@ pub fn run() {
             editor_bridge::editor_cloud_import_sound,
             editor_bridge::editor_cloud_sync_episode,
             editor_bridge::editor_workspace_action,
+            editor_bridge::editor_review_playback,
             editor_bridge::editor_model_action,
             editor_bridge::editor_open_platform_website
         ])
