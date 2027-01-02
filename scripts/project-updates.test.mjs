@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { alreadyLoaded, analysisMessage, LatestRequest, sameEditor } from "../src/projectUpdates.ts";
+import { alreadyLoaded, analysisMessage, editorTarget, LatestRequest, sameEditor } from "../src/projectUpdates.ts";
 import { registeredMediaUrl, registerMediaHandle } from "../src/editorTools.ts";
 
 test("首页封面只用受控媒体句柄，新增与重取句柄后不携带缓存路径", () => {
@@ -38,6 +38,17 @@ test("列表与启动快照乱序返回时只发布最新结果，最新读取�
   delayed.resolve(["old path"]);
   await prior;
   assert.deepEqual(items, ["new"]);
+});
+
+test("返修和导出绑定点击时的工程，后续写入使用新回执中的序号", () => {
+  const project = {project_id:"same", revision:2, write_seq:7};
+  const first = editorTarget(project, "/项目 A");
+  project.write_seq++;
+  assert.deepEqual(first, {project_id:"same", project_path:"/项目 A", revision:2, write_seq:7});
+  assert.equal(editorTarget(project, "/项目 A").write_seq, 8);
+  assert.notDeepEqual(first, editorTarget(project, "/项目 B"));
+  assert.equal(editorTarget(project, null), null);
+  assert.equal(editorTarget(null, "/项目 A"), null);
 });
 
 test("工程身份同时核对标识和路径，同路径替换或移动均视作切换", () => {
